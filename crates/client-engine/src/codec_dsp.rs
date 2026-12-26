@@ -438,7 +438,7 @@ pub(super) fn snap_trim_target_to_packet_boundary(
     sequencer: &ZeroJitterSequencer,
     opus_ring: &[OpusPacketSlot],
 ) -> u16 {
-    let max_forward = (latest_rx_seq.wrapping_sub(target) as i16).min((RING_SLOTS - 1) as i16);
+    let max_forward = (latest_rx_seq.wrapping_sub(target) as i16).min(3);
     if max_forward < 0 {
         return target;
     }

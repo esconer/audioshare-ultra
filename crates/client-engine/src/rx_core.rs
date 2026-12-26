@@ -34,7 +34,7 @@ use super::clock_sync::{
     should_escalate_scan_shield, should_hold_missing_slot,
     should_jump_live_edge_blackout, should_relock_medium_blackout,
     spike_cushion_subframes_with_hal, spike_hold_duration, trim_clean_recovery_backlog_with_hal,
-    trim_post_stall_backlog_with_hal, update_pkt_subframe_count, update_scan_shield,
+    trim_post_stall_backlog_with_hal_and_loss, update_pkt_subframe_count, update_scan_shield,
     usb_clean_floor_subframes, ClockAnchorSample, ClockLoopPauseTracker, ClockSetpointAnchor,
     LateDropCushionTracker, LossWindow, OwdTracker, ADAPTIVE_DECAY_MAX_FEC_PERMILLE,
     MEDIUM_BLACKOUT_RELOCK_COOLDOWN, MEDIUM_BLACKOUT_RELOCK_WINDOW,
@@ -285,6 +285,7 @@ pub struct RxCore {
     pub clock_pause_tracker: ClockLoopPauseTracker,
     pub clean_recovery_windows: u16,
     pub clean_recovery_trim_until: Option<Instant>,
+    pub pll_freeze_until: Option<Instant>,
     pub backwards_resync_candidate: Option<(u16, u16)>,
 
     pub stream_initialized: bool,
@@ -363,6 +364,7 @@ impl RxCore {
             clock_pause_tracker: ClockLoopPauseTracker::default(),
             clean_recovery_windows: 0,
             clean_recovery_trim_until: None,
+            pll_freeze_until: None,
             backwards_resync_candidate: None,
 
             stream_initialized: false,
@@ -853,6 +855,8 @@ impl RxCore {
                 if was_unarmed || self.scan_shield_subframes > prev_sf + 0.5 {
                     shield_newly_armed = true;
                     armed_sf = self.scan_shield_subframes;
+                    self.resampler.reset_clock_window();
+                    self.arm_pll_freeze(now);
                 }
             }
         }
@@ -946,6 +950,8 @@ impl RxCore {
                 pre_batch_empty_ticks,
                 d_max,
                 self.loss_window.last_permille(),
+                self.loss_window.last_late_drop_permille(),
+                self.loss_window.elevated_loss_windows(),
             );
             let was_unarmed = self.scan_shield_until.is_none_or(|u| now >= u);
             let prev_sf = self.scan_shield_subframes;
@@ -965,6 +971,8 @@ impl RxCore {
                 if was_unarmed || self.scan_shield_subframes > prev_sf + 0.5 {
                     shield_newly_armed = true;
                     shield_sf = self.scan_shield_subframes;
+                    self.resampler.reset_clock_window();
+                    self.arm_pll_freeze(now);
                 }
             }
         }
@@ -1010,6 +1018,7 @@ impl RxCore {
             self.late_drop_tracker.reset();
             self.last_plc_emit = None;
             self.resampler.reset_clock_window();
+            self.arm_pll_freeze(now);
             BatchJumpOutcome::Jumped {
                 skipped_subframes: skipped,
                 medium_relock,
@@ -1246,6 +1255,16 @@ impl RxCore {
         }
     }
 
+    /// Arm a bounded, non-sliding transient PLL freeze (`600 ms`) across
+    /// `ScanShield`, `BacklogTrim`, and `LiveJump` transitions so step changes
+    /// in buffer occupancy never yank the resampler's `locked_ppm`.
+    #[inline]
+    fn arm_pll_freeze(&mut self, now: Instant) {
+        if self.pll_freeze_until.is_none_or(|u| now >= u) {
+            self.pll_freeze_until = Some(now + Duration::from_millis(600));
+        }
+    }
+
     /// Attempt to trim excess post-stall or clean-recovery backlog.
     pub fn try_trim_backlog(
         &mut self,
@@ -1279,7 +1298,7 @@ impl RxCore {
                 false
             }
         } else {
-            trim_post_stall_backlog_with_hal(
+            trim_post_stall_backlog_with_hal_and_loss(
                 self.latest_rx_seq,
                 &mut self.next_play_seq,
                 &mut net_sf,
@@ -1287,6 +1306,7 @@ impl RxCore {
                 effective_trim_target,
                 self.last_pkt_subframe_count,
                 plan.hal_burst_sf,
+                self.loss_window.last_permille(),
             )
         };
         if !trimmed_now {
@@ -1303,6 +1323,7 @@ impl RxCore {
         }
         let skipped = self.next_play_seq.wrapping_sub(old_play_seq) as i16;
         self.resampler.reset_clock_window();
+        self.arm_pll_freeze(now);
         self.opus_tail.clear();
         clear_skipped_playhead_slots(
             old_play_seq,
@@ -1617,6 +1638,8 @@ impl RxCore {
                     if was_unarmed || self.scan_shield_subframes > prev_sf + 0.5 {
                         shield_newly_armed = true;
                         shield_sf = self.scan_shield_subframes;
+                        self.resampler.reset_clock_window();
+                        self.arm_pll_freeze(now);
                     }
                 }
                 let wifi_ceiling = self
@@ -1874,7 +1897,18 @@ impl RxCore {
         } else {
             self.consecutive_empty_ticks > 0
         };
+        let pll_frozen = if let Some(freeze_until) = self.pll_freeze_until {
+            if now < freeze_until {
+                true
+            } else {
+                self.pll_freeze_until = None;
+                false
+            }
+        } else {
+            false
+        };
         if self.clean_recovery_trim_until.is_some()
+            || pll_frozen
             || self.clock_pause_tracker.should_pause(
                 fifo_subframes,
                 eff_wm_subframes,

@@ -731,6 +731,7 @@ impl ClockSetpointAnchor {
             anchor = (anchor - delta).max(sample.raw_setpoint.min(sample.base_setpoint));
             self.win_obs_sum = 0.0;
             self.win_obs_count = 0;
+            resampler.reset_clock_window();
         } else if sample.raw_setpoint > anchor + 1.0 || inflated_above_raw || below_raw {
             self.win_obs_sum += sample.obs as f64;
             self.win_obs_count += 1;
@@ -784,6 +785,7 @@ pub struct LossWindow {
     last_permille: u16,
     last_true_loss_permille: u16,
     last_late_drop_permille: u16,
+    elevated_loss_windows: u8,
 }
 
 impl LossWindow {
@@ -825,6 +827,11 @@ impl LossWindow {
         let late_denom = (primary + fec + late_drops).max(1);
         self.last_late_drop_permille =
             ((late_drops * 1000) / late_denom).min(1000).min(u64::from(u16::MAX)) as u16;
+        if self.last_permille >= LIVE_JUMP_SCAN_SHIELD_MIN_LOSS_PERMILLE {
+            self.elevated_loss_windows = self.elevated_loss_windows.saturating_add(1);
+        } else {
+            self.elevated_loss_windows = 0;
+        }
         self.primary = 0;
         self.fec = 0;
         self.plc = 0;
@@ -849,6 +856,13 @@ impl LossWindow {
         self.last_late_drop_permille
     }
 
+    /// Count of consecutive closed 500 ms windows with
+    /// `last_permille >= LIVE_JUMP_SCAN_SHIELD_MIN_LOSS_PERMILLE`.
+    #[inline]
+    pub fn elevated_loss_windows(&self) -> u8 {
+        self.elevated_loss_windows
+    }
+
     /// Discard partial and cached counters across HAL stream reopens so
     /// blocking AAudio/CPAL reopens never report a false loss spike to the host.
     #[inline]
@@ -860,6 +874,7 @@ impl LossWindow {
         self.last_permille = 0;
         self.last_true_loss_permille = 0;
         self.last_late_drop_permille = 0;
+        self.elevated_loss_windows = 0;
     }
 }
 
@@ -1137,6 +1152,32 @@ fn trim_backlog_to_margin(
 /// to `keep_margin` while keeping the legacy `max_over + 3.0` trigger ceiling.
 pub const DEEP_CUSHION_TRIM_THRESHOLD_SUBFRAMES: f32 = 48.0;
 
+/// Minimum recent loss rate (150 permille = 15%) before deep-cushion backlog
+/// trims reduce `keep_margin` below legacy `max_over`. Keeps low-loss ramps and
+/// AP clumps (`wifi_ramp190_slow`, `wifi_ap_clump_184`) from taking extra-deep
+/// trim bites while preserving `wifi_loss_30pct` trim count bounds.
+pub const DEEP_CUSHION_TRIM_HIGH_LOSS_PERMILLE: u16 = 150;
+
+/// Returns `(margin_sf, trigger_extra_sf)` for `trim_post_stall_backlog_with_hal_and_loss`.
+#[inline]
+pub fn post_stall_trim_slack_for_loss(
+    target_buf: f32,
+    pkt_subframes: u8,
+    hal_burst_sf: f32,
+    high_loss: bool,
+) -> (f32, f32) {
+    let pkt = pkt_subframes.max(1) as f32;
+    let max_over = max_backlog_over_target_subframes(pkt_subframes).max(hal_burst_sf + pkt + 1.0);
+    if high_loss && target_buf >= DEEP_CUSHION_TRIM_THRESHOLD_SUBFRAMES {
+        let trigger_ceiling = max_over + 3.0;
+        let keep_margin = (max_over - pkt.max(4.0)).max(hal_burst_sf);
+        let trigger_extra = (trigger_ceiling - keep_margin).max(3.0);
+        (keep_margin, trigger_extra)
+    } else {
+        (max_over, 3.0)
+    }
+}
+
 /// Returns `(margin_sf, trigger_extra_sf)` for `trim_post_stall_backlog_with_hal`.
 ///
 /// Below [`DEEP_CUSHION_TRIM_THRESHOLD_SUBFRAMES`] preserves the full low-latency
@@ -1147,17 +1188,36 @@ pub const DEEP_CUSHION_TRIM_THRESHOLD_SUBFRAMES: f32 = 48.0;
 /// packets are absorbed without firing a fragmented second micro-trim or
 /// taking overly deep trim bites.
 #[inline]
+#[allow(dead_code)]
 pub fn post_stall_trim_slack(target_buf: f32, pkt_subframes: u8, hal_burst_sf: f32) -> (f32, f32) {
-    let pkt = pkt_subframes.max(1) as f32;
-    let max_over = max_backlog_over_target_subframes(pkt_subframes).max(hal_burst_sf + pkt + 1.0);
-    if target_buf >= DEEP_CUSHION_TRIM_THRESHOLD_SUBFRAMES {
-        let trigger_ceiling = max_over + 3.0;
-        let keep_margin = (max_over - pkt.max(4.0)).max(hal_burst_sf);
-        let trigger_extra = (trigger_ceiling - keep_margin).max(3.0);
-        (keep_margin, trigger_extra)
-    } else {
-        (max_over, 3.0)
-    }
+    post_stall_trim_slack_for_loss(target_buf, pkt_subframes, hal_burst_sf, true)
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn trim_post_stall_backlog_with_hal_and_loss(
+    latest_rx_seq: u16,
+    next_play_seq: &mut u16,
+    net_subframes: &mut f32,
+    fifo_subframes: f32,
+    target_buf: f32,
+    pkt_subframes: u8,
+    hal_burst_sf: f32,
+    last_loss_permille: u16,
+) -> bool {
+    let high_loss = last_loss_permille >= DEEP_CUSHION_TRIM_HIGH_LOSS_PERMILLE;
+    let (max_over, trigger_extra) =
+        post_stall_trim_slack_for_loss(target_buf, pkt_subframes, hal_burst_sf, high_loss);
+    trim_backlog_to_margin(
+        latest_rx_seq,
+        next_play_seq,
+        net_subframes,
+        fifo_subframes,
+        target_buf,
+        max_over,
+        trigger_extra,
+        0.0,
+    )
 }
 
 #[inline]
@@ -1170,16 +1230,15 @@ pub fn trim_post_stall_backlog_with_hal(
     pkt_subframes: u8,
     hal_burst_sf: f32,
 ) -> bool {
-    let (max_over, trigger_extra) = post_stall_trim_slack(target_buf, pkt_subframes, hal_burst_sf);
-    trim_backlog_to_margin(
+    trim_post_stall_backlog_with_hal_and_loss(
         latest_rx_seq,
         next_play_seq,
         net_subframes,
         fifo_subframes,
         target_buf,
-        max_over,
-        trigger_extra,
-        0.0,
+        pkt_subframes,
+        hal_burst_sf,
+        DEEP_CUSHION_TRIM_HIGH_LOSS_PERMILLE,
     )
 }
 
@@ -1354,25 +1413,39 @@ pub const SCAN_SHIELD_RED_BURST_MIN_DELTA_SF: i16 = 36;
 /// while keeping harsh bursting links (e.g. `seq_wrap_mid_clump` at 7.0%) protected.
 pub const LIVE_JUMP_SCAN_SHIELD_MIN_LOSS_PERMILLE: u16 = 20;
 
+/// Minimum number of consecutive elevated 500 ms loss windows required before
+/// a non-BT `LiveJump` promotes `scan_shield` arming. Prevents a single stall
+/// burst (e.g. `wifi_ramp190_high`) from inflating one window and arming
+/// `scan_shield`, while sustained bursting/clumping links remain protected.
+pub const LIVE_JUMP_SCAN_SHIELD_MIN_ELEVATED_WINDOWS: u8 = 2;
+
 /// Returns the effective stall span passed to [`update_scan_shield`] when a
 /// live-edge jump occurs.
 ///
-/// On non-BT Wi-Fi with sustained loss/RED (`last_loss_permille >= 20`, i.e. 2%),
+/// On non-BT Wi-Fi with sustained multi-window loss/RED
+/// (`last_loss_permille >= 20`, i.e. 2%, for at least
+/// [`LIVE_JUMP_SCAN_SHIELD_MIN_ELEVATED_WINDOWS`] consecutive 500 ms windows),
 /// a live-edge jump whose forward span reaches at least 90 ms (`d_max >= 36 sf`)
 /// after at least 40 ms of starvation (`pre_batch_empty_ticks >= 16`) indicates
-/// a harsh bursting link rather than an isolated jitter glitch. Promoting the
-/// span to `SCAN_SHIELD_2SF_TRIGGER_EMPTY_TICKS` (48 sf / 120 ms) closes the
-/// 90-120 ms blind spot that otherwise causes repeated `LiveJump`s.
+/// a harsh bursting link rather than an isolated jitter glitch or single ramp
+/// burst. Promoting the span to `SCAN_SHIELD_2SF_TRIGGER_EMPTY_TICKS` (48 sf /
+/// 120 ms) closes the 90-120 ms blind spot that otherwise causes repeated
+/// `LiveJump`s.
 #[inline]
 pub fn live_jump_scan_shield_span(
     bt_active: bool,
     pre_batch_empty_ticks: u16,
     d_max: i16,
     last_loss_permille: u16,
+    last_late_drop_permille: u16,
+    elevated_loss_windows: u8,
 ) -> u16 {
     let stall_span = pre_batch_empty_ticks.max(d_max.max(0) as u16);
+    let ramp_dominated = last_late_drop_permille.saturating_mul(2) >= last_loss_permille;
     let red_burst_jump = !bt_active
         && last_loss_permille >= LIVE_JUMP_SCAN_SHIELD_MIN_LOSS_PERMILLE
+        && elevated_loss_windows >= LIVE_JUMP_SCAN_SHIELD_MIN_ELEVATED_WINDOWS
+        && !ramp_dominated
         && d_max >= SCAN_SHIELD_RED_BURST_MIN_DELTA_SF
         && pre_batch_empty_ticks >= 16;
     if red_burst_jump {
@@ -1794,39 +1867,53 @@ mod r2_t01_tests {
 
     #[test]
     fn live_jump_scan_shield_span_promotes_only_non_bt_red_bursts() {
-        // Non-BT with sustained loss/RED (>= 20 permille), >= 16 empty ticks, d_max >= 36 sf -> promoted to 48 sf.
+        // Non-BT with sustained multi-window loss/RED (>= 20 permille, >= 2 windows),
+        // non-ramp-dominated late drops, >= 16 empty ticks, d_max >= 36 sf -> promoted to 48 sf.
         assert_eq!(
-            live_jump_scan_shield_span(false, 20, 40, 70),
+            live_jump_scan_shield_span(false, 20, 40, 70, 20, 2),
             SCAN_SHIELD_2SF_TRIGGER_EMPTY_TICKS
         );
         assert_eq!(
-            live_jump_scan_shield_span(false, 20, 40, 71),
+            live_jump_scan_shield_span(false, 20, 40, 71, 20, 3),
             SCAN_SHIELD_2SF_TRIGGER_EMPTY_TICKS
         );
-        // Exact lower promotion boundary (20 permille = 2.0%).
+        // Exact lower promotion boundary (20 permille = 2.0%, 2 elevated windows).
         assert_eq!(
             live_jump_scan_shield_span(
                 false,
                 16,
                 SCAN_SHIELD_RED_BURST_MIN_DELTA_SF,
                 LIVE_JUMP_SCAN_SHIELD_MIN_LOSS_PERMILLE,
+                9,
+                LIVE_JUMP_SCAN_SHIELD_MIN_ELEVATED_WINDOWS,
             ),
             SCAN_SHIELD_2SF_TRIGGER_EMPTY_TICKS
         );
-        // Clean and low-loss links (0, 7, 19 permille) must NOT promote.
-        assert_eq!(live_jump_scan_shield_span(false, 20, 40, 0), 40);
-        assert_eq!(live_jump_scan_shield_span(false, 20, 40, 7), 40);
-        assert_eq!(live_jump_scan_shield_span(false, 20, 40, 19), 40);
+        // Ramp-dominated late drops (e.g. wifi_ramp190_high: loss=208, late=130) must NOT promote.
+        assert_eq!(live_jump_scan_shield_span(false, 16, 41, 208, 130, 16), 41);
+        assert_eq!(live_jump_scan_shield_span(false, 16, 41, 208, 104, 16), 41);
+        // Clumping loss (e.g. seq_wrap_mid_clump: loss=91, late=26) MUST promote.
+        assert_eq!(
+            live_jump_scan_shield_span(false, 16, 41, 91, 26, 3),
+            SCAN_SHIELD_2SF_TRIGGER_EMPTY_TICKS
+        );
+        // Single-window burst (even with high loss like 208 permille) must NOT promote.
+        assert_eq!(live_jump_scan_shield_span(false, 20, 40, 208, 0, 0), 40);
+        assert_eq!(live_jump_scan_shield_span(false, 20, 40, 208, 0, 1), 40);
+        // Clean and low-loss links (0, 7, 19 permille) must NOT promote even across multiple windows.
+        assert_eq!(live_jump_scan_shield_span(false, 20, 40, 0, 0, 4), 40);
+        assert_eq!(live_jump_scan_shield_span(false, 20, 40, 7, 0, 4), 40);
+        assert_eq!(live_jump_scan_shield_span(false, 20, 40, 19, 0, 4), 40);
         // Short starvation (< 16 empty ticks) must NOT promote.
-        assert_eq!(live_jump_scan_shield_span(false, 15, 40, 100), 40);
+        assert_eq!(live_jump_scan_shield_span(false, 15, 40, 100, 0, 2), 40);
         // Short jump delta (< 36 sf) must NOT promote.
-        assert_eq!(live_jump_scan_shield_span(false, 20, 35, 100), 35);
+        assert_eq!(live_jump_scan_shield_span(false, 20, 35, 100, 0, 2), 35);
         // Already >= 48 sf preserves larger span.
-        assert_eq!(live_jump_scan_shield_span(false, 55, 62, 100), 62);
+        assert_eq!(live_jump_scan_shield_span(false, 55, 62, 100, 0, 2), 62);
         // Negative d_max never underflows or wraps.
-        assert_eq!(live_jump_scan_shield_span(false, 20, -10, 100), 20);
+        assert_eq!(live_jump_scan_shield_span(false, 20, -10, 100, 0, 2), 20);
         // BT keeps existing stall_span unchanged.
-        assert_eq!(live_jump_scan_shield_span(true, 20, 40, 100), 40);
+        assert_eq!(live_jump_scan_shield_span(true, 20, 40, 100, 0, 2), 40);
     }
 }
 
@@ -1843,6 +1930,8 @@ mod kani_proofs {
         let pre_batch_empty_ticks: u16 = kani::any();
         let d_max: i16 = kani::any();
         let last_loss_permille: u16 = kani::any();
+        let last_late_drop_permille: u16 = kani::any();
+        let elevated_loss_windows: u8 = kani::any();
 
         // (a) Zero panic / overflow across all i16::MIN..=i16::MAX and 0..=u16::MAX.
         let res = live_jump_scan_shield_span(
@@ -1850,21 +1939,26 @@ mod kani_proofs {
             pre_batch_empty_ticks,
             d_max,
             last_loss_permille,
+            last_late_drop_permille,
+            elevated_loss_windows,
         );
 
         // (b) Result is always >= pre_batch_empty_ticks.
         assert!(res >= pre_batch_empty_ticks);
 
-        // (c) Gating: when any of the 4 promotion conditions is false, return stall_span verbatim.
+        // (c) Gating: when any of the 6 promotion conditions is false, return stall_span verbatim.
+        let ramp_dominated = last_late_drop_permille.saturating_mul(2) >= last_loss_permille;
         let gated_out = bt_active
             || last_loss_permille < LIVE_JUMP_SCAN_SHIELD_MIN_LOSS_PERMILLE
+            || elevated_loss_windows < LIVE_JUMP_SCAN_SHIELD_MIN_ELEVATED_WINDOWS
+            || ramp_dominated
             || pre_batch_empty_ticks < 16
             || d_max < SCAN_SHIELD_RED_BURST_MIN_DELTA_SF;
         let base_stall_span = pre_batch_empty_ticks.max(d_max.max(0) as u16);
         if gated_out {
             assert!(res == base_stall_span);
         } else {
-            // (d) Promotion: when all 4 conditions hold, result is >= 48 sf (120 ms).
+            // (d) Promotion: when all 6 conditions hold, result is >= 48 sf (120 ms).
             assert!(res >= SCAN_SHIELD_2SF_TRIGGER_EMPTY_TICKS);
             assert!(res == base_stall_span.max(SCAN_SHIELD_2SF_TRIGGER_EMPTY_TICKS));
         }
@@ -1875,14 +1969,29 @@ mod kani_proofs {
             "promoted red burst jump"
         );
         kani::cover!(
-            gated_out && !bt_active && last_loss_permille == 19 && pre_batch_empty_ticks >= 16 && d_max >= 36,
+            gated_out
+                && !bt_active
+                && last_loss_permille == 19
+                && elevated_loss_windows >= 2
+                && pre_batch_empty_ticks >= 16
+                && d_max >= 36,
             "low-loss ramp just below 2% threshold gated out"
+        );
+        kani::cover!(
+            gated_out
+                && !bt_active
+                && last_loss_permille >= 200
+                && elevated_loss_windows == 1
+                && pre_batch_empty_ticks >= 16
+                && d_max >= 36,
+            "single-window high-loss burst gated out"
         );
         kani::cover!(gated_out && d_max < 0, "negative d_max gated out");
         kani::cover!(
             gated_out
                 && bt_active
                 && last_loss_permille >= LIVE_JUMP_SCAN_SHIELD_MIN_LOSS_PERMILLE
+                && elevated_loss_windows >= 2
                 && d_max >= 36,
             "BT excluded from promotion"
         );
