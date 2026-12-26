@@ -4073,35 +4073,56 @@ unsafe fn soft_limit_post_resample_avx512f(samples: &mut [f32]) {
         use core::arch::x86_64::*;
         const KNEE: f32 = 0.988;
         const HEADROOM: f32 = 0.011;
+        const KNEE_BITS: u32 = KNEE.to_bits();
 
         let len = samples.len();
         let ptr = samples.as_mut_ptr();
-        let v_knee = _mm512_set1_ps(KNEE);
-        let v_headroom = _mm512_set1_ps(HEADROOM);
-        let v_inf = _mm512_set1_ps(f32::INFINITY);
         let v_abs_mask = _mm512_set1_epi32(0x7FFF_FFFFu32 as i32);
-        let v_sign_mask = _mm512_set1_epi32(0x8000_0000u32 as i32);
 
+        // Fast 4x unrolled branchless read-only scan: clean buffers (|x| <= 0.988)
+        // return without dirtying cache lines or materializing shaping constants.
+        let mut m0 = _mm512_setzero_si512();
+        let mut m1 = _mm512_setzero_si512();
+        let mut m2 = _mm512_setzero_si512();
+        let mut m3 = _mm512_setzero_si512();
         let mut i = 0usize;
-        // Fast read-only scan: clean buffers (|x| <= 0.988) return without dirtying
-        // cache lines; hot/non-finite buffers break immediately and resume at `i`.
+        while i + 64 <= len {
+            let a0 = _mm512_and_si512(_mm512_castps_si512(_mm512_loadu_ps(ptr.add(i))), v_abs_mask);
+            let a1 = _mm512_and_si512(_mm512_castps_si512(_mm512_loadu_ps(ptr.add(i + 16))), v_abs_mask);
+            let a2 = _mm512_and_si512(_mm512_castps_si512(_mm512_loadu_ps(ptr.add(i + 32))), v_abs_mask);
+            let a3 = _mm512_and_si512(_mm512_castps_si512(_mm512_loadu_ps(ptr.add(i + 48))), v_abs_mask);
+            m0 = _mm512_max_epu32(m0, a0);
+            m1 = _mm512_max_epu32(m1, a1);
+            m2 = _mm512_max_epu32(m2, a2);
+            m3 = _mm512_max_epu32(m3, a3);
+            i += 64;
+        }
+        let mut mx = _mm512_max_epu32(_mm512_max_epu32(m0, m1), _mm512_max_epu32(m2, m3));
         while i + 16 <= len {
-            let v = _mm512_loadu_ps(ptr.add(i));
-            let abs_v = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v), v_abs_mask));
-            if _mm512_cmp_ps_mask(abs_v, v_knee, _CMP_LE_OQ) != 0xFFFF {
-                break;
-            }
+            let a = _mm512_and_si512(_mm512_castps_si512(_mm512_loadu_ps(ptr.add(i))), v_abs_mask);
+            mx = _mm512_max_epu32(mx, a);
             i += 16;
         }
-        if i + 16 > len {
-            if i < len {
-                soft_limit_post_resample_scalar(&mut samples[i..]);
+        let v_knee_bits = _mm512_set1_epi32(KNEE_BITS as i32);
+        let mut tail_max = 0u32;
+        if i < len {
+            for &s in &samples[i..] {
+                tail_max = tail_max.max(s.to_bits() & 0x7FFF_FFFF);
             }
+        }
+        if _mm512_cmpgt_epu32_mask(mx, v_knee_bits) == 0 && tail_max <= KNEE_BITS {
             return;
         }
 
-        while i + 16 <= len {
-            let v = _mm512_loadu_ps(ptr.add(i));
+        // Lazy constant materialization: only reached when at least one sample > KNEE or non-finite.
+        let v_knee = _mm512_set1_ps(KNEE);
+        let v_headroom = _mm512_set1_ps(HEADROOM);
+        let v_inf = _mm512_set1_ps(f32::INFINITY);
+        let v_sign_mask = _mm512_set1_epi32(0x8000_0000u32 as i32);
+
+        let mut j = 0usize;
+        while j + 16 <= len {
+            let v = _mm512_loadu_ps(ptr.add(j));
             let vi = _mm512_castps_si512(v);
             let abs_v = _mm512_castsi512_ps(_mm512_and_si512(vi, v_abs_mask));
             let ok_mask = _mm512_cmp_ps_mask(abs_v, v_knee, _CMP_LE_OQ);
@@ -4115,12 +4136,12 @@ unsafe fn soft_limit_post_resample_avx512f(samples: &mut [f32]) {
                 let finite_mask = _mm512_cmp_ps_mask(abs_v, v_inf, _CMP_LT_OQ);
                 let sanitized = _mm512_maskz_mov_ps(finite_mask, signed_shaped);
                 let out = _mm512_mask_mov_ps(sanitized, ok_mask, v);
-                _mm512_storeu_ps(ptr.add(i), out);
+                _mm512_storeu_ps(ptr.add(j), out);
             }
-            i += 16;
+            j += 16;
         }
-        if i < len {
-            soft_limit_post_resample_scalar(&mut samples[i..]);
+        if j < len {
+            soft_limit_post_resample_scalar(&mut samples[j..]);
         }
     }
 }
@@ -4132,35 +4153,59 @@ unsafe fn soft_limit_post_resample_avx2(samples: &mut [f32]) {
         use core::arch::x86_64::*;
         const KNEE: f32 = 0.988;
         const HEADROOM: f32 = 0.011;
+        const KNEE_BITS: u32 = KNEE.to_bits();
 
         let len = samples.len();
         let ptr = samples.as_mut_ptr();
+        let v_abs_mask = _mm256_set1_epi32(0x7FFF_FFFFu32 as i32);
+
+        // Fast 4x unrolled branchless read-only scan: clean buffers (|x| <= 0.988)
+        // return without dirtying cache lines or materializing shaping constants.
+        let mut m0 = _mm256_setzero_si256();
+        let mut m1 = _mm256_setzero_si256();
+        let mut m2 = _mm256_setzero_si256();
+        let mut m3 = _mm256_setzero_si256();
+        let mut i = 0usize;
+        while i + 32 <= len {
+            let a0 = _mm256_and_si256(_mm256_castps_si256(_mm256_loadu_ps(ptr.add(i))), v_abs_mask);
+            let a1 = _mm256_and_si256(_mm256_castps_si256(_mm256_loadu_ps(ptr.add(i + 8))), v_abs_mask);
+            let a2 = _mm256_and_si256(_mm256_castps_si256(_mm256_loadu_ps(ptr.add(i + 16))), v_abs_mask);
+            let a3 = _mm256_and_si256(_mm256_castps_si256(_mm256_loadu_ps(ptr.add(i + 24))), v_abs_mask);
+            m0 = _mm256_max_epu32(m0, a0);
+            m1 = _mm256_max_epu32(m1, a1);
+            m2 = _mm256_max_epu32(m2, a2);
+            m3 = _mm256_max_epu32(m3, a3);
+            i += 32;
+        }
+        let mut mx = _mm256_max_epu32(_mm256_max_epu32(m0, m1), _mm256_max_epu32(m2, m3));
+        while i + 8 <= len {
+            let a = _mm256_and_si256(_mm256_castps_si256(_mm256_loadu_ps(ptr.add(i))), v_abs_mask);
+            mx = _mm256_max_epu32(mx, a);
+            i += 8;
+        }
+        let v_knee_bits = _mm256_set1_epi32(KNEE_BITS as i32);
+        let mut tail_max = 0u32;
+        if i < len {
+            for &s in &samples[i..] {
+                tail_max = tail_max.max(s.to_bits() & 0x7FFF_FFFF);
+            }
+        }
+        // Sign bit is 0 in both `mx` (masked by 0x7FFF_FFFF) and `v_knee_bits`,
+        // so signed cmpgt matches unsigned magnitude comparison identically.
+        let gt = _mm256_cmpgt_epi32(mx, v_knee_bits);
+        if _mm256_movemask_epi8(gt) == 0 && tail_max <= KNEE_BITS {
+            return;
+        }
+
+        // Lazy constant materialization: only reached when at least one sample > KNEE or non-finite.
         let v_knee = _mm256_set1_ps(KNEE);
         let v_headroom = _mm256_set1_ps(HEADROOM);
         let v_inf = _mm256_set1_ps(f32::INFINITY);
         let v_sign_mask = _mm256_set1_ps(-0.0);
 
-        let mut i = 0usize;
-        // Fast read-only scan: clean buffers (|x| <= 0.988) return without dirtying
-        // cache lines; hot/non-finite buffers break immediately and resume at `i`.
-        while i + 8 <= len {
-            let v = _mm256_loadu_ps(ptr.add(i));
-            let abs_v = _mm256_andnot_ps(v_sign_mask, v);
-            let ok = _mm256_cmp_ps(abs_v, v_knee, _CMP_LE_OQ);
-            if _mm256_movemask_ps(ok) != 0xFF {
-                break;
-            }
-            i += 8;
-        }
-        if i + 8 > len {
-            if i < len {
-                soft_limit_post_resample_scalar(&mut samples[i..]);
-            }
-            return;
-        }
-
-        while i + 8 <= len {
-            let v = _mm256_loadu_ps(ptr.add(i));
+        let mut j = 0usize;
+        while j + 8 <= len {
+            let v = _mm256_loadu_ps(ptr.add(j));
             let abs_v = _mm256_andnot_ps(v_sign_mask, v);
             let ok = _mm256_cmp_ps(abs_v, v_knee, _CMP_LE_OQ);
             if _mm256_movemask_ps(ok) != 0xFF {
@@ -4171,12 +4216,12 @@ unsafe fn soft_limit_post_resample_avx2(samples: &mut [f32]) {
                 let finite = _mm256_cmp_ps(abs_v, v_inf, _CMP_LT_OQ);
                 let sanitized = _mm256_and_ps(signed_shaped, finite);
                 let out = _mm256_blendv_ps(sanitized, v, ok);
-                _mm256_storeu_ps(ptr.add(i), out);
+                _mm256_storeu_ps(ptr.add(j), out);
             }
-            i += 8;
+            j += 8;
         }
-        if i < len {
-            soft_limit_post_resample_scalar(&mut samples[i..]);
+        if j < len {
+            soft_limit_post_resample_scalar(&mut samples[j..]);
         }
     }
 }
@@ -4188,16 +4233,19 @@ unsafe fn soft_limit_post_resample_avx2(samples: &mut [f32]) {
 pub fn soft_limit_post_resample(samples: &mut [f32]) {
     #[cfg(target_arch = "x86_64")]
     {
-        let f = dsp_cpu_flags();
-        if samples.len() >= 16 && (f & DSP_CPU_AVX512F) != 0 {
-            // SAFETY: Bounds checked (`samples.len() >= 16`) and gated 1-to-1 by cached AVX-512F detection.
-            unsafe { soft_limit_post_resample_avx512f(samples) };
-            return;
-        }
-        if samples.len() >= 8 && (f & DSP_CPU_AVX2) != 0 {
-            // SAFETY: Bounds checked (`samples.len() >= 8`) and gated 1-to-1 by cached AVX2 detection.
-            unsafe { soft_limit_post_resample_avx2(samples) };
-            return;
+        let len = samples.len();
+        if len >= 8 {
+            let f = dsp_cpu_flags();
+            if len >= 16 && (f & DSP_CPU_AVX512F) != 0 {
+                // SAFETY: Bounds checked (`len >= 16`) and gated 1-to-1 by cached AVX-512F detection.
+                unsafe { soft_limit_post_resample_avx512f(samples) };
+                return;
+            }
+            if (f & DSP_CPU_AVX2) != 0 {
+                // SAFETY: Bounds checked (`len >= 8`) and gated 1-to-1 by cached AVX2 detection.
+                unsafe { soft_limit_post_resample_avx2(samples) };
+                return;
+            }
         }
     }
     soft_limit_post_resample_scalar(samples);
@@ -8492,8 +8540,9 @@ mod tests {
         soft_limit_post_resample_scalar(&mut empty);
         soft_limit_post_resample(&mut empty);
 
-        // Exhaustive boundary and odd lengths
-        let lengths = [1usize, 7, 8, 9, 15, 16, 17, 23, 31, 32, 33, 240, 241];
+        // Exhaustive boundary and odd lengths (including every length in 16..=65 for 4x unrolled SIMD tails)
+        let mut lengths = vec![1usize, 7, 8, 9, 15, 240, 241];
+        lengths.extend(16usize..=65);
         let subnormal = f32::from_bits(1);
         let neg_subnormal = f32::from_bits(0x8000_0001);
         let qnan_neg = f32::from_bits(0xFFC0_0001);
