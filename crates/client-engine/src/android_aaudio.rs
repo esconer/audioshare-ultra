@@ -909,9 +909,17 @@ impl Drop for AAudioOutputGuard {
     }
 }
 
-/// `AAUDIO_INPUT_PRESET_VOICE_PERFORMANCE` (Android API 29+): requests the
-/// HAL's lowest-latency real-time voice capture path (MMAP / fast track).
-const AAUDIO_INPUT_PRESET_VOICE_PERFORMANCE: i32 = 10;
+/// `AAUDIO_INPUT_PRESET_VOICE_RECOGNITION` (Android API 28+): clean voice capture
+/// with normal hardware preamp gain and without aggressive OEM call AEC/NS fighting
+/// PC-side RNNoise. Avoids `VOICE_PERFORMANCE` (10), which routes to raw/unprocessed
+/// `-20..-26 dB` MMAP on Qualcomm/OnePlus OxygenOS HALs.
+const AAUDIO_INPUT_PRESET_VOICE_RECOGNITION: i32 = 6;
+
+/// Returns the AAudio input preset used for all microphone capture profiles.
+#[inline]
+pub(crate) const fn aaudio_input_preset_for_capture() -> i32 {
+    AAUDIO_INPUT_PRESET_VOICE_RECOGNITION
+}
 
 struct InputContext {
     fifo: Arc<BurstDecouplerRing>,
@@ -1141,13 +1149,11 @@ impl AAudioInputGuard {
             AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_INPUT);
             AAudioStreamBuilder_setPerformanceMode(builder, perf_mode);
             AAudioStreamBuilder_setSharingMode(builder, sharing_mode);
-            if perf_mode == AAUDIO_PERFORMANCE_MODE_LOW_LATENCY {
-                if let Some(sym) =
-                    aaudio_builder_symbol(b"AAudioStreamBuilder_setInputPreset\0")
-                {
-                    let set_preset: SetI32Fn = core::mem::transmute(sym);
-                    set_preset(builder, AAUDIO_INPUT_PRESET_VOICE_PERFORMANCE);
-                }
+            if let Some(sym) =
+                aaudio_builder_symbol(b"AAudioStreamBuilder_setInputPreset\0")
+            {
+                let set_preset: SetI32Fn = core::mem::transmute(sym);
+                set_preset(builder, aaudio_input_preset_for_capture());
             }
             AAudioStreamBuilder_setSampleRate(builder, requested_rate);
             AAudioStreamBuilder_setChannelCount(builder, 1);
@@ -1279,5 +1285,14 @@ mod tests {
         // Overflow guard: values above i32::MAX / 2 must never wrap negative.
         assert!(!guard_with_buf((i32::MAX as u32) / 2 + 1, 192).is_double_buffered());
         assert!(!guard_with_buf(u32::MAX, i32::MAX).is_double_buffered());
+    }
+
+    #[test]
+    fn test_aaudio_input_preset_uses_voice_recognition() {
+        assert_eq!(aaudio_input_preset_for_capture(), 6);
+        assert_eq!(
+            aaudio_input_preset_for_capture(),
+            AAUDIO_INPUT_PRESET_VOICE_RECOGNITION
+        );
     }
 }

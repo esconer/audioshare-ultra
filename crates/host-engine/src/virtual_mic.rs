@@ -22,8 +22,9 @@ use audioshare_protocol::sequencer::{
     ZeroJitterSequencer, RING_SLOTS, STATUS_EMPTY, STATUS_HEALED_BY_FEC, STATUS_PRIMARY_LOSSLESS,
 };
 pub use audioshare_protocol::sync_and_eq::{
-    MicPickupMode, MIC_GATE_THRESHOLD_DEFAULT_DB, MIC_GATE_THRESHOLD_MAX_DB,
-    MIC_GATE_THRESHOLD_MIN_DB,
+    apply_mic_input_gain_in_place, mic_input_gain_db_to_linear, MicPickupMode,
+    MIC_GATE_THRESHOLD_DEFAULT_DB, MIC_GATE_THRESHOLD_MAX_DB, MIC_GATE_THRESHOLD_MIN_DB,
+    MIC_INPUT_GAIN_DEFAULT_DB, MIC_INPUT_GAIN_MAX_DB, MIC_INPUT_GAIN_MIN_DB,
 };
 use audioshare_protocol::sync_and_eq::GroupSyncEstimator;
 use audioshare_protocol::wire::{
@@ -733,7 +734,8 @@ fn ptt_half_cosine_gain(ramp_pos: u16) -> f32 {
 /// - When PTT mode is enabled, gain smoothly ramps over 5 ms (240 frames @
 ///   48 kHz) via a half-cosine envelope between exact `0.0` (inactive) and
 ///   `1.0` (active).
-pub(crate) struct PhoneMicVoiceProcessor {
+#[doc(hidden)]
+pub struct PhoneMicVoiceProcessor {
     denoise_l: Option<Box<nnnoiseless::DenoiseState<'static>>>,
     denoise_r: Option<Box<nnnoiseless::DenoiseState<'static>>>,
     in_l: [f32; RNNOISE_FRAME_SIZE],
@@ -749,7 +751,7 @@ pub(crate) struct PhoneMicVoiceProcessor {
 }
 
 impl PhoneMicVoiceProcessor {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             denoise_l: None,
             denoise_r: None,
@@ -782,7 +784,7 @@ impl PhoneMicVoiceProcessor {
     }
 
     /// Process interleaved 48 kHz stereo (`[L, R, ...]`) audio in place.
-    pub(crate) fn process_stereo_in_place(
+    pub fn process_stereo_in_place(
         &mut self,
         samples: &mut [f32],
         rnnoise_enabled: bool,
@@ -951,12 +953,18 @@ impl PhoneMicVoiceProcessor {
         ptt_half_cosine_gain(self.ptt_ramp_pos)
     }
 
-    pub(crate) fn last_vad_prob(&self) -> f32 {
+    pub fn last_vad_prob(&self) -> f32 {
         self.last_vad_prob
     }
 
     pub(crate) fn is_ptt_fully_muted(&self) -> bool {
         self.ptt_ramp_pos == 0
+    }
+}
+
+impl Default for PhoneMicVoiceProcessor {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -1204,6 +1212,7 @@ fn push_one_subframe(
     mic_gate: &mut audioshare_protocol::sync_and_eq::MicRumbleAndNoiseGate,
     pickup_mode: MicPickupMode,
     gate_threshold_db: i8,
+    input_gain_db: i8,
     voice_processor: &mut PhoneMicVoiceProcessor,
     rnnoise_enabled: bool,
     ptt_mode_enabled: bool,
@@ -1355,9 +1364,11 @@ fn push_one_subframe(
     if mode == PhoneRxRoutingMode::VirtualMicForCalls {
         if rnnoise_enabled {
             // Run only the 80 Hz rumble HPF before RNNoise so quiet far-field
-            // speech is never pre-chopped; apply adaptive gate + VAD-guided AGC
+            // speech is never pre-chopped; apply optional pre-RNNoise input boost
+            // (bit-exact no-op when 0 dB), then adaptive gate + VAD-guided AGC
             // after RNNoise (frozen when PTT is muted).
             mic_gate.process_highpass_only(&mut frame);
+            apply_mic_input_gain_in_place(&mut frame, input_gain_db);
             voice_processor.process_stereo_in_place(
                 &mut frame,
                 true,
@@ -1375,7 +1386,15 @@ fn push_one_subframe(
                 mic_gate.apply_frozen_gain(&mut frame);
             }
         } else {
-            if !ptt_mode_enabled || ptt_active {
+            if input_gain_db > MIC_INPUT_GAIN_MIN_DB {
+                mic_gate.process_highpass_only(&mut frame);
+                apply_mic_input_gain_in_place(&mut frame, input_gain_db);
+                if !ptt_mode_enabled || ptt_active {
+                    mic_gate.process_gate_and_agc(&mut frame, pickup_mode, gate_threshold_db, None);
+                } else if !voice_processor.is_ptt_fully_muted() {
+                    mic_gate.apply_frozen_gain(&mut frame);
+                }
+            } else if !ptt_mode_enabled || ptt_active {
                 mic_gate.process_with_config(&mut frame, pickup_mode, gate_threshold_db, None);
             } else {
                 mic_gate.process_highpass_only(&mut frame);
@@ -1646,6 +1665,7 @@ pub struct PhoneMicReceiver {
     ptt_active: Arc<AtomicBool>,
     pickup_mode: Arc<AtomicU8>,
     gate_threshold_db: Arc<AtomicI8>,
+    input_gain_db: Arc<AtomicI8>,
     remote_config_gen: Arc<AtomicU64>,
     host_config_gen: Arc<AtomicU64>,
     /// Human-readable output endpoint the receiver routed to (e.g.
@@ -2135,6 +2155,7 @@ impl PhoneMicReceiver {
         let ptt_active = Arc::new(AtomicBool::new(false));
         let pickup_mode = Arc::new(AtomicU8::new(MicPickupMode::Auto.as_u8()));
         let gate_threshold_db = Arc::new(AtomicI8::new(MIC_GATE_THRESHOLD_DEFAULT_DB));
+        let input_gain_db = Arc::new(AtomicI8::new(MIC_INPUT_GAIN_DEFAULT_DB));
         let remote_config_gen = Arc::new(AtomicU64::new(0));
         let host_config_gen = Arc::new(AtomicU64::new(0));
         // Default to the low-latency 240-frame callback the sink asks for,
@@ -2157,6 +2178,7 @@ impl PhoneMicReceiver {
         let ptt_active_thread = Arc::clone(&ptt_active);
         let pickup_mode_thread = Arc::clone(&pickup_mode);
         let gate_thresh_thread = Arc::clone(&gate_threshold_db);
+        let input_gain_thread = Arc::clone(&input_gain_db);
         let remote_config_gen_thread = Arc::clone(&remote_config_gen);
         let host_config_gen_thread = Arc::clone(&host_config_gen);
         let mic_fifo_thread = Arc::clone(&mic_fifo);
@@ -3099,6 +3121,7 @@ impl PhoneMicReceiver {
                                 &mut mic_gate,
                                 MicPickupMode::from_u8(pickup_mode_thread.load(Ordering::Relaxed)),
                                 gate_thresh_thread.load(Ordering::Relaxed),
+                                input_gain_thread.load(Ordering::Relaxed),
                                 &mut voice_processor,
                                 rnnoise_thread.load(Ordering::Relaxed),
                                 ptt_mode_thread.load(Ordering::Relaxed),
@@ -3164,6 +3187,7 @@ impl PhoneMicReceiver {
                                 &mut mic_gate,
                                 MicPickupMode::from_u8(pickup_mode_thread.load(Ordering::Relaxed)),
                                 gate_thresh_thread.load(Ordering::Relaxed),
+                                input_gain_thread.load(Ordering::Relaxed),
                                 &mut voice_processor,
                                 rnnoise_thread.load(Ordering::Relaxed),
                                 ptt_mode_thread.load(Ordering::Relaxed),
@@ -3242,6 +3266,7 @@ impl PhoneMicReceiver {
             ptt_active,
             pickup_mode,
             gate_threshold_db,
+            input_gain_db,
             remote_config_gen,
             host_config_gen,
             output_device_name,
@@ -3342,6 +3367,17 @@ impl PhoneMicReceiver {
     /// Returns the configured manual noise-gate threshold in dBFS.
     pub fn gate_threshold_db(&self) -> i8 {
         self.gate_threshold_db.load(Ordering::Relaxed)
+    }
+
+    /// Set the pre-RNNoise virtual microphone input boost in dB (clamped `0..=24`).
+    pub fn set_input_gain_db(&self, db: i8) {
+        let clamped = db.clamp(MIC_INPUT_GAIN_MIN_DB, MIC_INPUT_GAIN_MAX_DB);
+        self.input_gain_db.store(clamped, Ordering::Relaxed);
+    }
+
+    /// Returns the configured pre-RNNoise virtual microphone input boost in dB.
+    pub fn input_gain_db(&self) -> i8 {
+        self.input_gain_db.load(Ordering::Relaxed)
     }
 
     pub fn set_encryption_pin(&self, pin: Option<&str>) {
@@ -4525,6 +4561,7 @@ mod tests {
                     &mut mic_gate,
                     MicPickupMode::Auto,
                     MIC_GATE_THRESHOLD_DEFAULT_DB,
+                    MIC_INPUT_GAIN_DEFAULT_DB,
                     &mut voice_processor,
                     false,
                     false,
@@ -5240,6 +5277,85 @@ mod tests {
         assert_eq!(MIC_GATE_THRESHOLD_MIN_DB, -65);
         assert_eq!(MIC_GATE_THRESHOLD_MAX_DB, -30);
         assert_eq!(MIC_GATE_THRESHOLD_DEFAULT_DB, -45);
+        assert_eq!(MIC_INPUT_GAIN_MIN_DB, 0);
+        assert_eq!(MIC_INPUT_GAIN_MAX_DB, 24);
+        assert_eq!(MIC_INPUT_GAIN_DEFAULT_DB, 0);
+    }
+
+    #[test]
+    fn test_pre_rnnoise_input_boost_parity_preservation_and_limiter() {
+        // 1. 0 dB boost is bit-exact parity with the unboosted HPF -> RNNoise -> Gate chain.
+        let run_chain = |gain_db: i8, amp: f32, frames_total: usize| -> (f64, f32, f32) {
+            let mut gate = audioshare_protocol::sync_and_eq::MicRumbleAndNoiseGate::new();
+            let mut vp = PhoneMicVoiceProcessor::new();
+            let mut limiter = TruePeakLimiter::new(6.0);
+            let mut energy = 0.0f64;
+            let mut peak = 0.0f32;
+            let mut max_vad = 0.0f32;
+            let mut phase = 0.0f32;
+            let mut sample_idx = 0usize;
+            while sample_idx < frames_total {
+                let mut frame = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+                for i in 0..SUBFRAME_FRAMES {
+                    let t = (sample_idx + i) as f32 / 48_000.0;
+                    // Multi-harmonic speech-like waveform with 5 Hz syllable modulation.
+                    let env = 0.55 + 0.45 * (2.0 * std::f32::consts::PI * 5.0 * t).sin();
+                    let s = amp
+                        * env
+                        * (0.55 * phase.sin()
+                            + 0.25 * (phase * 2.0).sin()
+                            + 0.12 * (phase * 3.0).sin()
+                            + 0.08 * (phase * 5.0).sin());
+                    phase += 2.0 * std::f32::consts::PI * 165.0 / 48_000.0;
+                    frame[i * 2] = s;
+                    frame[i * 2 + 1] = s;
+                }
+                gate.process_highpass_only(&mut frame);
+                apply_mic_input_gain_in_place(&mut frame, gain_db);
+                vp.process_stereo_in_place(&mut frame, true, false, false);
+                let vad = vp.last_vad_prob();
+                if vad > max_vad {
+                    max_vad = vad;
+                }
+                gate.process_gate_and_agc(
+                    &mut frame,
+                    MicPickupMode::Auto,
+                    MIC_GATE_THRESHOLD_DEFAULT_DB,
+                    Some(vad),
+                );
+                limiter.process_in_place(&mut frame);
+                if sample_idx >= 48_000 / 5 {
+                    for &s in &frame {
+                        energy += (s as f64) * (s as f64);
+                        if s.abs() > peak {
+                            peak = s.abs();
+                        }
+                    }
+                }
+                sample_idx += SUBFRAME_FRAMES;
+            }
+            (energy, peak, max_vad)
+        };
+
+        // -42 dBFS quiet speech (~0.008 linear peak/RMS scale)
+        let quiet_amp = 10.0f32.powf(-42.0 / 20.0);
+        let (e0, p0, _vad0) = run_chain(0, quiet_amp, 48_000);
+        let (e_neg, p_neg, _vad_neg) = run_chain(-6, quiet_amp, 48_000);
+        assert_eq!(e0.to_bits(), e_neg.to_bits());
+        assert_eq!(p0.to_bits(), p_neg.to_bits());
+
+        let (e18, _p18, vad18) = run_chain(18, quiet_amp, 48_000);
+        assert!(
+            e18 > e0 * 10.0,
+            "pre-RNNoise +18 dB boost must substantially lift quiet -42 dBFS speech (e18={e18:.6}, e0={e0:.6}, vad18={vad18:.3})"
+        );
+
+        // 2. Sudden loud transient with +24 dB boost stays safely limited (<= 1.0).
+        let (_e_hot, p_hot, _vad_hot) = run_chain(24, 0.85, 24_000);
+        assert!(
+            p_hot.is_finite() && p_hot <= 1.0,
+            "TruePeakLimiter(6.0) must keep boosted loud transients unclipped (peak={p_hot:.4})"
+        );
     }
 
     #[test]
@@ -5506,6 +5622,7 @@ mod tests {
                 &mut mic_gate,
                 MicPickupMode::Far,
                 MIC_GATE_THRESHOLD_DEFAULT_DB,
+                MIC_INPUT_GAIN_DEFAULT_DB,
                 &mut vp,
                 false, // rnnoise_enabled == false
                 true,  // ptt_mode_enabled == true
@@ -5548,6 +5665,7 @@ mod tests {
             &mut mic_gate,
             MicPickupMode::Far,
             MIC_GATE_THRESHOLD_DEFAULT_DB,
+            MIC_INPUT_GAIN_DEFAULT_DB,
             &mut vp,
             false, // rnnoise_enabled == false
             true,  // ptt_mode_enabled == true

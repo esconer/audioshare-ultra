@@ -82,6 +82,7 @@ impl AudioShareApp {
              phone_rx_ptt_mode={}\n\
              phone_rx_pickup_mode={}\n\
              phone_rx_gate_threshold_db={}\n\
+             phone_rx_input_gain_db={}\n\
              auto_check_updates={}\n\
              last_update_check_epoch_secs={}\n\
              enable_media_lipsync_server={}\n\
@@ -124,6 +125,7 @@ impl AudioShareApp {
             self.phone_rx_ptt_mode,
             self.phone_rx_pickup_mode.as_u8(),
             self.phone_rx_gate_threshold_db,
+            self.phone_rx_input_gain_db,
             self.auto_check_updates,
             self.last_update_check_epoch_secs,
             self.enable_media_lipsync_server,
@@ -296,6 +298,14 @@ impl AudioShareApp {
                             self.phone_rx_gate_threshold_db = n.clamp(
                                 audioshare_host_engine::virtual_mic::MIC_GATE_THRESHOLD_MIN_DB as i32,
                                 audioshare_host_engine::virtual_mic::MIC_GATE_THRESHOLD_MAX_DB as i32,
+                            ) as i8;
+                        }
+                    }
+                    "phone_rx_input_gain_db" => {
+                        if let Ok(n) = v.trim().parse::<i32>() {
+                            self.phone_rx_input_gain_db = n.clamp(
+                                audioshare_host_engine::virtual_mic::MIC_INPUT_GAIN_MIN_DB as i32,
+                                audioshare_host_engine::virtual_mic::MIC_INPUT_GAIN_MAX_DB as i32,
                             ) as i8;
                         }
                     }

@@ -2762,6 +2762,39 @@ pub fn mic_gate_db_to_linear(db: i8) -> f32 {
     10.0f32.powf((clamped as f32) / 20.0)
 }
 
+/// Minimum configurable pre-RNNoise virtual microphone input boost in dB (0 = bit-exact bypass).
+pub const MIC_INPUT_GAIN_MIN_DB: i8 = 0;
+/// Maximum configurable pre-RNNoise virtual microphone input boost in dB.
+pub const MIC_INPUT_GAIN_MAX_DB: i8 = 24;
+/// Default pre-RNNoise virtual microphone input boost in dB.
+pub const MIC_INPUT_GAIN_DEFAULT_DB: i8 = 0;
+
+/// Convert a clamped pre-RNNoise mic input boost (`0..=24` dB) into a linear gain multiplier.
+/// Returns exact `1.0` when `db <= 0`.
+#[inline]
+pub fn mic_input_gain_db_to_linear(db: i8) -> f32 {
+    if db <= MIC_INPUT_GAIN_MIN_DB {
+        return 1.0;
+    }
+    let clamped = db.clamp(MIC_INPUT_GAIN_MIN_DB, MIC_INPUT_GAIN_MAX_DB);
+    10.0f32.powf((clamped as f32) / 20.0)
+}
+
+/// Apply pre-RNNoise mic input boost in place.
+/// Bit-exact no-op when `gain_db <= 0`. Otherwise sanitizes non-finite samples to `0.0`,
+/// scales by `mic_input_gain_db_to_linear(gain_db)`, and clamps to `[-16.0, 16.0]`.
+#[inline]
+pub fn apply_mic_input_gain_in_place(stereo: &mut [f32], gain_db: i8) {
+    if gain_db <= MIC_INPUT_GAIN_MIN_DB {
+        return;
+    }
+    let gain = mic_input_gain_db_to_linear(gain_db);
+    for sample in stereo.iter_mut() {
+        let s = if sample.is_finite() { *sample } else { 0.0 };
+        *sample = (s * gain).clamp(-16.0, 16.0);
+    }
+}
+
 /// Virtual Microphone pickup / noise-gate / AGC profile (0 ms added latency).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u8)]
@@ -6907,5 +6940,64 @@ mod tests {
         odd_eq_slew[4] = f32::NEG_INFINITY;
         bq.process_stereo_in_place(&mut odd_eq_slew);
         assert!(odd_eq_slew[4].is_finite() && odd_eq_slew[4] == 0.0);
+    }
+
+    #[test]
+    fn test_mic_input_gain_db_to_linear_and_apply() {
+        assert_eq!(MIC_INPUT_GAIN_MIN_DB, 0);
+        assert_eq!(MIC_INPUT_GAIN_MAX_DB, 24);
+        assert_eq!(MIC_INPUT_GAIN_DEFAULT_DB, 0);
+
+        // Exact 1.0 at <= 0 dB and clamped at 24 dB.
+        assert_eq!(mic_input_gain_db_to_linear(0).to_bits(), 1.0f32.to_bits());
+        assert_eq!(mic_input_gain_db_to_linear(-12).to_bits(), 1.0f32.to_bits());
+        let g6 = mic_input_gain_db_to_linear(6);
+        let g12 = mic_input_gain_db_to_linear(12);
+        let g24 = mic_input_gain_db_to_linear(24);
+        assert!((g6 - 10.0f32.powf(6.0 / 20.0)).abs() < 1e-6);
+        assert!((g12 - 10.0f32.powf(12.0 / 20.0)).abs() < 1e-5);
+        assert!((g24 - 10.0f32.powf(24.0 / 20.0)).abs() < 1e-5);
+        assert_eq!(
+            mic_input_gain_db_to_linear(100).to_bits(),
+            mic_input_gain_db_to_linear(24).to_bits()
+        );
+
+        // 0 dB / negative is bit-exact no-op (even preserving -0.0 and NaN bit patterns).
+        let orig = [-0.0f32, 0.125, -0.25, f32::from_bits(0x7fc0_1234)];
+        let mut buf0 = orig;
+        apply_mic_input_gain_in_place(&mut buf0, 0);
+        for (a, b) in buf0.iter().zip(orig.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        let mut buf_neg = orig;
+        apply_mic_input_gain_in_place(&mut buf_neg, -6);
+        for (a, b) in buf_neg.iter().zip(orig.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+
+        // +6 / +12 / +24 dB scaling.
+        let mut b6 = [0.05f32, -0.05f32];
+        apply_mic_input_gain_in_place(&mut b6, 6);
+        assert!((b6[0] - 0.05 * g6).abs() < 1e-6);
+        assert!((b6[1] + 0.05 * g6).abs() < 1e-6);
+
+        let mut b12 = [0.05f32, -0.05f32];
+        apply_mic_input_gain_in_place(&mut b12, 12);
+        assert!((b12[0] - 0.05 * g12).abs() < 1e-5);
+        assert!((b12[1] + 0.05 * g12).abs() < 1e-5);
+
+        let mut b24 = [0.05f32, -0.05f32];
+        apply_mic_input_gain_in_place(&mut b24, 24);
+        assert!((b24[0] - 0.05 * g24).abs() < 1e-4);
+        assert!((b24[1] + 0.05 * g24).abs() < 1e-4);
+
+        // Out-of-range gain clamps to 24 dB, non-finite sanitizes to 0.0, rail clamps to [-16.0, 16.0].
+        let mut bad = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 2.0, -2.0];
+        apply_mic_input_gain_in_place(&mut bad, 60);
+        assert_eq!(bad[0], 0.0);
+        assert_eq!(bad[1], 0.0);
+        assert_eq!(bad[2], 0.0);
+        assert_eq!(bad[3], 16.0);
+        assert_eq!(bad[4], -16.0);
     }
 }

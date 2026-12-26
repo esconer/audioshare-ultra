@@ -3094,6 +3094,7 @@ fn test_r3_t03_sync_phone_mic_runtime_state_applies_latest_pin_and_dsp() {
         gate_threshold_db: RefCell<i8>,
         session_key: RefCell<Option<SessionKey>>,
         session_key_updates: RefCell<usize>,
+        input_gain_db: RefCell<i8>,
     }
 
     impl PhoneMicRuntimeTarget for FakePhoneMicTarget {
@@ -3114,6 +3115,9 @@ fn test_r3_t03_sync_phone_mic_runtime_state_applies_latest_pin_and_dsp() {
         }
         fn set_gate_threshold_db(&self, db: i8) {
             *self.gate_threshold_db.borrow_mut() = db;
+        }
+        fn set_input_gain_db(&self, db: i8) {
+            *self.input_gain_db.borrow_mut() = db;
         }
         fn set_session_key(&self, key: Option<SessionKey>) {
             *self.session_key.borrow_mut() = key;
@@ -3138,10 +3142,12 @@ fn test_r3_t03_sync_phone_mic_runtime_state_applies_latest_pin_and_dsp() {
         gate_threshold_db: RefCell::new(-45),
         session_key: RefCell::new(None),
         session_key_updates: RefCell::new(0),
+        input_gain_db: RefCell::new(0),
     };
 
     app.phone_rx_pickup_mode = audioshare_host_engine::virtual_mic::MicPickupMode::Far;
     app.phone_rx_gate_threshold_db = -52;
+    app.phone_rx_input_gain_db = 18;
     app.sync_phone_mic_runtime_state(&target);
     assert!(*target.rnnoise.borrow());
     assert!(*target.speaker_bleed_ducking.borrow());
@@ -3152,6 +3158,7 @@ fn test_r3_t03_sync_phone_mic_runtime_state_applies_latest_pin_and_dsp() {
         audioshare_host_engine::virtual_mic::MicPickupMode::Far
     );
     assert_eq!(*target.gate_threshold_db.borrow(), -52);
+    assert_eq!(*target.input_gain_db.borrow(), 18);
     assert_eq!(*target.session_key_updates.borrow(), 1);
     assert!(target.session_key.borrow().is_some());
     assert!(
@@ -3439,6 +3446,36 @@ fn test_phone_rx_pickup_mode_and_gate_threshold_persistence_and_clamping() {
     assert_eq!(legacy.phone_rx_pickup_mode, MicPickupMode::Auto);
     assert_eq!(legacy.phone_rx_gate_threshold_db, MIC_GATE_THRESHOLD_DEFAULT_DB);
     assert!(!legacy.phone_rx_speaker_bleed_ducking);
+}
+
+#[test]
+fn test_phone_rx_input_gain_persistence_and_clamping() {
+    use audioshare_host_engine::virtual_mic::{
+        MIC_INPUT_GAIN_DEFAULT_DB, MIC_INPUT_GAIN_MAX_DB, MIC_INPUT_GAIN_MIN_DB,
+    };
+
+    let mut app = AudioShareApp::test_instance();
+    assert_eq!(app.phone_rx_input_gain_db, MIC_INPUT_GAIN_DEFAULT_DB);
+
+    for gain in [0, 6, 12, 18, 24] {
+        app.phone_rx_input_gain_db = gain;
+        let serialized = app.format_persistent_config();
+        let mut reloaded = AudioShareApp::test_instance();
+        reloaded.parse_config_string(&serialized);
+        assert_eq!(reloaded.phone_rx_input_gain_db, gain);
+    }
+
+    let mut low = AudioShareApp::test_instance();
+    low.parse_config_string("phone_rx_input_gain_db=-12\n");
+    assert_eq!(low.phone_rx_input_gain_db, MIC_INPUT_GAIN_MIN_DB);
+
+    let mut high = AudioShareApp::test_instance();
+    high.parse_config_string("phone_rx_input_gain_db=99\n");
+    assert_eq!(high.phone_rx_input_gain_db, MIC_INPUT_GAIN_MAX_DB);
+
+    let mut invalid = AudioShareApp::test_instance();
+    invalid.parse_config_string("phone_rx_input_gain_db=abc\n");
+    assert_eq!(invalid.phone_rx_input_gain_db, MIC_INPUT_GAIN_DEFAULT_DB);
 }
 
 #[test]

@@ -689,3 +689,202 @@ fn exp_n4_pc_speaker_bleed_ducking() {
         );
     }
 }
+
+#[test]
+fn test_quiet_android_hal_speech_in_noise_rnnoise_and_input_boost() {
+    use audioshare_host_engine::virtual_mic::{
+        apply_mic_input_gain_in_place, PhoneMicVoiceProcessor,
+    };
+    use audioshare_protocol::dsp::TruePeakLimiter;
+
+    #[derive(Clone, Copy)]
+    struct QuietHalMetrics {
+        speech_rms_dbfs: f64,
+        pause_rms_dbfs: f64,
+        contrast_db: f64,
+        peak: f32,
+        mean_speech_vad: f32,
+    }
+
+    let to_dbfs = |rms: f64| -> f64 { 20.0 * rms.max(1e-9).log10() };
+
+    let run_scenario = |input_scale_db: f32, boost_db: i8, rnnoise_on: bool| -> QuietHalMetrics {
+        let mut gate = MicRumbleAndNoiseGate::new();
+        let mut vp = PhoneMicVoiceProcessor::new();
+        let mut limiter = TruePeakLimiter::new(6.0);
+
+        let sr = 48_000usize;
+        let total_frames = sr * 2; // 2.0 s: alternating speech bursts and pauses
+        let scale = 10.0f32.powf(input_scale_db / 20.0);
+        let noise_amp = 10.0f32.powf(-62.0 / 20.0);
+        let mut rng: u32 = 0x51A7_1234;
+        let mut next_noise = || -> f32 {
+            // Deterministic LCG uniform noise scaled to roughly match broadband room hiss.
+            rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let u = ((rng >> 8) as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0;
+            u * noise_amp * 1.73
+        };
+
+        let mut speech_sum_sq = 0.0f64;
+        let mut speech_count = 0usize;
+        let mut pause_sum_sq = 0.0f64;
+        let mut pause_count = 0usize;
+        let mut peak = 0.0f32;
+        let mut vad_sum = 0.0f64;
+        let mut vad_count = 0usize;
+
+        let mut phase = 0.0f32;
+        let mut frame_idx = 0usize;
+        while frame_idx < total_frames {
+            let mut buf = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            let t_sec = frame_idx as f32 / sr as f32;
+            // Warm up for first 0.25 s with speech burst, then alternate:
+            // speech [0.40..0.90], pause [1.00..1.35], speech [1.40..1.90]
+            let in_speech_burst =
+                t_sec < 0.25 || (0.40..0.90).contains(&t_sec) || (1.40..1.90).contains(&t_sec);
+            let measure_speech = (0.48..0.88).contains(&t_sec) || (1.48..1.88).contains(&t_sec);
+            let measure_pause = (1.05..1.33).contains(&t_sec);
+
+            for i in 0..SUBFRAME_FRAMES {
+                let t = (frame_idx + i) as f32 / sr as f32;
+                let speech = if in_speech_burst {
+                    let env = 0.65 + 0.35 * (2.0 * std::f32::consts::PI * 4.5 * t).sin();
+                    let f0 = 155.0 + 25.0 * (2.0 * std::f32::consts::PI * 1.8 * t).sin();
+                    phase += 2.0 * std::f32::consts::PI * f0 / sr as f32;
+                    let voiced = 0.50 * phase.sin()
+                        + 0.24 * (phase * 2.0).sin()
+                        + 0.14 * (phase * 3.0).sin()
+                        + 0.08 * (phase * 5.0).sin()
+                        + 0.04 * (phase * 7.0).sin();
+                    // Base speech peak around -16 dBFS before HAL attenuation.
+                    0.16 * scale * env * voiced
+                } else {
+                    0.0
+                };
+                let s = speech + next_noise();
+                buf[i * 2] = s;
+                buf[i * 2 + 1] = s;
+            }
+
+            if rnnoise_on {
+                gate.process_highpass_only(&mut buf);
+                apply_mic_input_gain_in_place(&mut buf, boost_db);
+                vp.process_stereo_in_place(&mut buf, true, false, false);
+                let vad = vp.last_vad_prob();
+                gate.process_gate_and_agc(
+                    &mut buf,
+                    MicPickupMode::Auto,
+                    MIC_GATE_THRESHOLD_DEFAULT_DB,
+                    Some(vad),
+                );
+                if measure_speech {
+                    vad_sum += vad as f64;
+                    vad_count += 1;
+                }
+            } else {
+                if boost_db > 0 {
+                    gate.process_highpass_only(&mut buf);
+                    apply_mic_input_gain_in_place(&mut buf, boost_db);
+                    gate.process_gate_and_agc(
+                        &mut buf,
+                        MicPickupMode::Auto,
+                        MIC_GATE_THRESHOLD_DEFAULT_DB,
+                        None,
+                    );
+                } else {
+                    gate.process_with_config(
+                        &mut buf,
+                        MicPickupMode::Auto,
+                        MIC_GATE_THRESHOLD_DEFAULT_DB,
+                        None,
+                    );
+                }
+                vp.process_stereo_in_place(&mut buf, false, false, false);
+            }
+            limiter.process_in_place(&mut buf);
+
+            for &s in &buf {
+                if s.abs() > peak {
+                    peak = s.abs();
+                }
+                if measure_speech {
+                    speech_sum_sq += (s as f64) * (s as f64);
+                    speech_count += 1;
+                } else if measure_pause {
+                    pause_sum_sq += (s as f64) * (s as f64);
+                    pause_count += 1;
+                }
+            }
+            frame_idx += SUBFRAME_FRAMES;
+        }
+
+        let speech_rms = (speech_sum_sq / speech_count.max(1) as f64).sqrt();
+        let pause_rms = (pause_sum_sq / pause_count.max(1) as f64).sqrt();
+        let speech_rms_dbfs = to_dbfs(speech_rms);
+        let pause_rms_dbfs = to_dbfs(pause_rms);
+        QuietHalMetrics {
+            speech_rms_dbfs,
+            pause_rms_dbfs,
+            contrast_db: speech_rms_dbfs - pause_rms_dbfs,
+            peak,
+            mean_speech_vad: if vad_count > 0 {
+                (vad_sum / vad_count as f64) as f32
+            } else {
+                0.0
+            },
+        }
+    };
+
+    let q_off_0 = run_scenario(-24.0, 0, false);
+    let q_off_18 = run_scenario(-24.0, 18, false);
+    let q_off_24 = run_scenario(-24.0, 24, false);
+    let q_on_0 = run_scenario(-24.0, 0, true);
+    let q_on_18 = run_scenario(-24.0, 18, true);
+    let q_on_24 = run_scenario(-24.0, 24, true);
+    let normal_0_on = run_scenario(4.0, 0, true);
+
+    println!("\n=== Quiet Android HAL (-24 dB, ~-40 dBFS peaks over -62 dBFS noise) ===");
+    println!("| Case | RNNoise | Boost | Speech RMS (dBFS) | Pause RMS (dBFS) | Contrast (dB) | Peak | Mean Speech VAD |");
+    println!("|---|---|---:|---:|---:|---:|---:|---:|");
+    for (name, rnn, boost, m) in [
+        ("Quiet HAL", "OFF", 0, q_off_0),
+        ("Quiet HAL", "OFF", 18, q_off_18),
+        ("Quiet HAL", "OFF", 24, q_off_24),
+        ("Quiet HAL", "ON", 0, q_on_0),
+        ("Quiet HAL", "ON", 18, q_on_18),
+        ("Quiet HAL", "ON", 24, q_on_24),
+        ("Normal -12dBFS", "ON", 0, normal_0_on),
+    ] {
+        println!(
+            "| {} | {} | +{} dB | {:.2} | {:.2} | {:.2} | {:.4} | {:.3} |",
+            name, rnn, boost, m.speech_rms_dbfs, m.pause_rms_dbfs, m.contrast_db, m.peak, m.mean_speech_vad
+        );
+    }
+
+    // Boosted speech RMS must reach healthy call/OBS level (>= -22 dBFS) and improve >= +12 dB over 0 dB.
+    assert!(
+        q_off_18.speech_rms_dbfs >= -22.0 && (q_off_18.speech_rms_dbfs - q_off_0.speech_rms_dbfs) >= 12.0,
+        "RNNoise OFF +18 dB must lift quiet speech >= -22 dBFS and >= +12 dB over 0 dB (got {:.2} vs {:.2})",
+        q_off_18.speech_rms_dbfs, q_off_0.speech_rms_dbfs
+    );
+    assert!(
+        q_on_18.speech_rms_dbfs >= -22.0 && (q_on_18.speech_rms_dbfs - q_on_0.speech_rms_dbfs) >= 12.0,
+        "RNNoise ON +18 dB must lift quiet speech >= -22 dBFS and >= +12 dB over 0 dB (got {:.2} vs {:.2})",
+        q_on_18.speech_rms_dbfs, q_on_0.speech_rms_dbfs
+    );
+    assert!(
+        q_on_24.speech_rms_dbfs >= -22.0 && q_on_24.contrast_db >= 12.0,
+        "RNNoise ON +24 dB must keep healthy RMS and >= 12 dB contrast (got rms={:.2}, contrast={:.2})",
+        q_on_24.speech_rms_dbfs, q_on_24.contrast_db
+    );
+    assert!(
+        q_on_18.contrast_db >= 12.0,
+        "RNNoise ON +18 dB must preserve >= 12 dB speech-to-pause contrast (got {:.2})",
+        q_on_18.contrast_db
+    );
+    assert!(
+        normal_0_on.peak <= 0.99,
+        "Normal phone at 0 dB boost must remain unclipped (peak={:.4})",
+        normal_0_on.peak
+    );
+}

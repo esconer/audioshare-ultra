@@ -1714,11 +1714,15 @@ impl AudioShareApp {
             {
                 use audioshare_host_engine::virtual_mic::{
                     MicPickupMode, MIC_GATE_THRESHOLD_MAX_DB, MIC_GATE_THRESHOLD_MIN_DB,
+                    MIC_INPUT_GAIN_MAX_DB, MIC_INPUT_GAIN_MIN_DB,
                 };
                 let is_virtual_mic = self.phone_rx_mode == PhoneRxRoutingMode::VirtualMicForCalls;
-                let mut summary_parts: Vec<String> = Vec::with_capacity(4);
+                let mut summary_parts: Vec<String> = Vec::with_capacity(5);
                 if self.phone_rx_rnnoise {
                     summary_parts.push("RNNoise".to_string());
+                }
+                if is_virtual_mic && self.phone_rx_input_gain_db > 0 {
+                    summary_parts.push(format!("Boost +{} dB", self.phone_rx_input_gain_db));
                 }
                 if is_virtual_mic && self.phone_rx_speaker_bleed_ducking {
                     summary_parts.push("Bleed Duck".to_string());
@@ -1776,6 +1780,33 @@ impl AudioShareApp {
                                     }
                                 };
                                 ui.label(egui::RichText::new(mode_hint).size(11.0).color(p.ink_meta));
+                                ui.add_space(6.0);
+                                let mut boost = self.phone_rx_input_gain_db as i32;
+                                let boost_slider = egui::Slider::new(
+                                    &mut boost,
+                                    (MIC_INPUT_GAIN_MIN_DB as i32)
+                                        ..=(MIC_INPUT_GAIN_MAX_DB as i32),
+                                )
+                                .prefix("+")
+                                .suffix(" dB")
+                                .text("Input Boost");
+                                let boost_resp = ui
+                                    .add(boost_slider)
+                                    .on_hover_text("Pre-RNNoise gain for quiet Android mics (0 = bypass). Lifts speech above the denoiser floor without clipping.");
+                                if boost_resp.changed() {
+                                    self.phone_rx_input_gain_db = boost.clamp(
+                                        MIC_INPUT_GAIN_MIN_DB as i32,
+                                        MIC_INPUT_GAIN_MAX_DB as i32,
+                                    ) as i8;
+                                    if let Some(ref mic) = self.phone_mic_receiver {
+                                        mic.set_input_gain_db(self.phone_rx_input_gain_db);
+                                    }
+                                }
+                                if boost_resp.drag_stopped()
+                                    || (boost_resp.changed() && !boost_resp.dragged())
+                                {
+                                    self.save_persistent_config();
+                                }
                                 if self.phone_rx_pickup_mode == MicPickupMode::Close {
                                     ui.add_space(6.0);
                                     let mut thresh = self.phone_rx_gate_threshold_db as i32;
