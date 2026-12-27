@@ -893,7 +893,7 @@ impl RxCore {
                     shield_newly_armed = true;
                     armed_sf = self.scan_shield_subframes;
                     self.resampler.reset_clock_window();
-                    self.arm_pll_freeze(now);
+                    self.arm_pll_freeze(now, if bt_active { 600 } else { 150 });
                 }
             }
         }
@@ -1009,7 +1009,7 @@ impl RxCore {
                     shield_newly_armed = true;
                     shield_sf = self.scan_shield_subframes;
                     self.resampler.reset_clock_window();
-                    self.arm_pll_freeze(now);
+                    self.arm_pll_freeze(now, if bt_active { 600 } else { 150 });
                 }
             }
         }
@@ -1055,7 +1055,7 @@ impl RxCore {
             self.late_drop_tracker.reset();
             self.last_plc_emit = None;
             self.resampler.reset_clock_window();
-            self.arm_pll_freeze(now);
+            self.arm_pll_freeze(now, 150);
             BatchJumpOutcome::Jumped {
                 skipped_subframes: skipped,
                 medium_relock,
@@ -1292,13 +1292,18 @@ impl RxCore {
         }
     }
 
-    /// Arm a bounded, non-sliding transient PLL freeze (`600 ms`) across
-    /// `ScanShield`, `BacklogTrim`, and `LiveJump` transitions so step changes
-    /// in buffer occupancy never yank the resampler's `locked_ppm`.
+    /// Arm a bounded, non-sliding transient PLL freeze across `ScanShield`,
+    /// `BacklogTrim`, and `LiveJump` transitions so step changes in buffer
+    /// occupancy never yank the resampler's `locked_ppm`.
+    ///
+    /// Uses `600 ms` on `BacklogTrim` and BT-coex `ScanShield` arms (where
+    /// sustained backlog/TDD churn needs a full settling window) and `150 ms`
+    /// on non-BT `ScanShield` / `LiveJump` transitions so the PLL re-locks
+    /// quickly after transient Wi-Fi spikes.
     #[inline]
-    fn arm_pll_freeze(&mut self, now: Instant) {
+    fn arm_pll_freeze(&mut self, now: Instant, duration_ms: u64) {
         if self.pll_freeze_until.is_none_or(|u| now >= u) {
-            self.pll_freeze_until = Some(now + Duration::from_millis(600));
+            self.pll_freeze_until = Some(now + Duration::from_millis(duration_ms));
         }
     }
 
@@ -1360,7 +1365,7 @@ impl RxCore {
         }
         let skipped = self.next_play_seq.wrapping_sub(old_play_seq) as i16;
         self.resampler.reset_clock_window();
-        self.arm_pll_freeze(now);
+        self.arm_pll_freeze(now, 600);
         self.opus_tail.clear();
         clear_skipped_playhead_slots(
             old_play_seq,
@@ -1676,7 +1681,7 @@ impl RxCore {
                         shield_newly_armed = true;
                         shield_sf = self.scan_shield_subframes;
                         self.resampler.reset_clock_window();
-                        self.arm_pll_freeze(now);
+                        self.arm_pll_freeze(now, if bt_now { 600 } else { 150 });
                     }
                 }
                 let wifi_ceiling = self
