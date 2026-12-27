@@ -65,14 +65,14 @@ Both the Desktop RX client and Android JNI engine share `RxCore`:
 
 ## 4. Verification, Formal Proofs & Simulation Architecture
 
-- **Workspace Test Suite (`1,302` total: `1,279` default + `23` `#[ignore]`):**
-  - `audioshare-protocol`: `356` default (`341` lib + `9` `property_bug_regressions` + `4` `swarm_w1_regression` + `2` `swarm_w2_regression`) + `20` `#[ignore]` microbenches (`376`)
-  - `audioshare-host-engine`: `320` (`319` lib + `1` `zero_alloc_hotpath`)
-  - `audioshare-client-engine`: `215` default (`214` lib + `1` `zero_alloc_rx_hotpath`) + `1` `#[ignore]` microbench (`216`)
-  - `audioshare-desktop-gui`: `128`
+- **Workspace Test Suite (`1,310` total: `1,287` default + `23` `#[ignore]`):**
+  - `audioshare-protocol`: `358` default (`343` lib + `9` `property_bug_regressions` + `4` `swarm_w1_regression` + `2` `swarm_w2_regression`) + `20` `#[ignore]` microbenches (`378`)
+  - `audioshare-host-engine`: `322` (`321` lib + `1` `zero_alloc_hotpath`)
+  - `audioshare-client-engine`: `217` default (`216` lib + `1` `zero_alloc_rx_hotpath`) + `1` `#[ignore]` microbench (`218`)
+  - `audioshare-desktop-gui`: `129`
   - `audioshare-android-jni`: `100`
   - `audioshare-cli`: `36`
-  - `audioshare-sim-tests`: `124` default + `2` `#[ignore]` stress sims (`126`, including `18` integration suites, `23` release-blocking CI quality gates, property-based engine invariants, real-world Wi-Fi/BT trace replay, and the `sim_probe` 29-scenario CSV regression harness).
+  - `audioshare-sim-tests`: `125` default + `2` `#[ignore]` stress sims (`127`, including `18` integration suites, `23` release-blocking CI quality gates, property-based engine invariants, real-world Wi-Fi/BT trace replay, and the `sim_probe` 29-scenario CSV regression harness).
 - **Formal Verification (`62` `#[cfg(kani)]` Harnesses Across 4 Crates):**
   - `crates/protocol` (`41` proofs): `wire.rs` (replay, jump bitmap, watermark, DTX partition, `WireHeader` roundtrip, panic-free `ParsedPacket::parse`), `bundle.rs` (subframe bundle framing & loss-gate bounds), `lpc_lossless.rs` (ADPCM/VBR/ZigZag bit-exactness), `crypto.rs` (cipher & AEAD invariants), `sequencer.rs`, and `dsp.rs`.
   - `crates/host-engine` (`11` proofs): bundle loss-gate hysteresis, Dual-Tier & virtual-mic / control-plane safety invariants.

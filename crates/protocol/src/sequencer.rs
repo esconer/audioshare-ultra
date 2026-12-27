@@ -10560,7 +10560,7 @@ mod tests {
 
     #[test]
     fn post_plc_delayed_seam_guard_ignores_clean_hf_sine_and_smooth_overshoot() {
-        // 1. Clean 3.0..12.0 kHz full-scale sines right after PLC must not be notched.
+        // 1. Clean 3.0..10.0 kHz full-scale sines right after PLC must not be notched.
         let mut tmp = [0.0f32; SUBFRAME_STEREO_SAMPLES];
         for freq in [3000.0f32, 3500.0, 3800.0, 4000.0, 8000.0, 10000.0] {
             let mut seq = ZeroJitterSequencer::new();

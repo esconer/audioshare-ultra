@@ -1018,6 +1018,7 @@ impl RxCore {
                 if was_unarmed || self.scan_shield_subframes > prev_sf + 0.5 {
                     shield_newly_armed = true;
                     shield_sf = self.scan_shield_subframes;
+                    self.scan_shield_clean_windows = 0;
                     self.resampler.reset_clock_window();
                     self.arm_pll_freeze(now, if bt_active { 600 } else { 150 });
                 }

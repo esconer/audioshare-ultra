@@ -185,10 +185,10 @@ Common flags: `--list`, `--preset <ID>` / `--scenario <ID>`, `--codec <MODE>`, `
 The workspace contains **`1,310` tests** (`1,287` default + `23` `#[ignore]`: `20` microbenches in `audioshare-protocol`, `1` microbench in `audioshare-client-engine`, and `2` long stress simulations in `audioshare-sim-tests`) plus **`62` `#[cfg(kani)]` formal verification harnesses** (`41` in `protocol`, `11` in `host-engine`, `8` in `client-engine`, `2` in `android-jni`):
 
 ```bash
-# Run all 1,279 default workspace tests
+# Run all 1,287 default workspace tests
 cargo test --workspace
 
-# Run all 18 sim-test integration suites + unit tests + 2 long #[ignore] stress sims (126 crate tests)
+# Run all 18 sim-test integration suites + unit tests + 2 long #[ignore] stress sims (127 crate tests)
 cargo test -p audioshare-sim-tests -- --include-ignored
 
 # Run the 23 release-blocking CI quality gates
@@ -201,7 +201,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo run --release -p audioshare-sim-tests --bin sim_probe -- --list
 
 # Run Kani formal verification harnesses (62 proofs total across 4 crates; requires cargo-kani)
-cargo kani -p audioshare-protocol      # 41 proofs
+cargo kani -Z stubbing -p audioshare-protocol      # 41 proofs
 cargo kani -p audioshare-host-engine   # 11 proofs
 cargo kani -Z stubbing -p audioshare-client-engine #  8 proofs
 cargo kani -p audioshare-android-jni   #  2 proofs

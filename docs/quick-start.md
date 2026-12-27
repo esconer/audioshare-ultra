@@ -121,7 +121,7 @@ The Desktop Studio Console top bar provides split 1-click inbound controls—**`
 ### Desktop Studio Console v4 (`audioshare-gui`)
 
 - **Themes (`Ctrl+,` Preferences):** Toggle **Carbon-Obsidian Dark Theme** (default) on or off (off switches to the **Braun Warm Aluminum** daylight console).
-- **Double-Click Slider Reset:** **Double-click** any slider, machined fader, or parametric EQ node to reset it to its default value (`0.0 dB` / default). Hold **Shift + drag** for `0.1` fine trim.
+- **Double-Click Slider Reset:** **Double-click** any slider, machined fader, or parametric EQ node to reset it to its default value (`0.0 dB` / default). Hold **Shift + drag** on machined faders for `0.1` fine trim.
 - **Separated Quit Button & System Tray:** The bottom-left sidebar rail places a dedicated **Quit AudioShare Ultra** power button below **Preferences** (with a **Stop Streams & Quit** confirmation modal when streaming), and native system tray controls keep the host tucked away cleanly.
 - **Cinema Mode Lip-Sync (`127.0.0.1:19847/v1/lipsync` + `mpv` / `VLC`):** Enable **Cinema Mode** in the Broadcast workspace to expose the host's live end-to-end audio delay on `http://127.0.0.1:19847/v1/lipsync`. Pair it with the bundled `mpv` Lua script or `VLC` sync bridge in `scripts/` to keep local movie playback automatically lip-synced (on Linux PipeWire, Cinema Mode suppresses duplicate system-wide offset adjustments when a player bridge is active).
 - **Windows Bluetooth VLC Sync Card:** When a Windows host detects a connected Bluetooth receiver (`> 40 ms` BT hardware delay), the Broadcast tab shows a closeable VLC audio-track sync hint (`-<offset> ms`) so video playback stays lip-synced.

@@ -341,17 +341,17 @@ All five experiments were implemented in isolated git worktrees, audited indepen
 - **Verification:** `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings); unit & integration suites green (`android-jni` 100/100, `cli` 36/36, `client-engine` 202+1/203, `desktop-gui` 124/124, `host-engine` 312+1/313, `protocol` 346/346, `sim-tests` integration 106/106, `sim_probe --transport usb_clean` `10.02 ms` / `0 ppm` / `60.67 dB`). Pre-existing `sim-tests --lib` `wifi_loss_30pct_all_codecs_zero_click_and_bounded_resilience` (`trims=5, jumps=1`, untouched by Wave 2) noted separately.
 ---
 
-### Wave 10 & Final `exp/audio-peak` Hardening (`0ef0dfd` → `4cac7d7`)
+### Wave 10 & Final `exp/audio-peak` Hardening
 
 - **Phone Mic Uplink Overhaul (`0ef0dfd`, `15826ab`):** Switched Android capture to `AAUDIO_INPUT_PRESET_VOICE_RECOGNITION` (`preset = 6`), added `0..+24 dB` pre-RNNoise `MicInputGainSmoother` + soft-knee limiter, and expanded `exp_phone_mic_uplink_sims` to `4` integration tests.
 - **RX Hardening & Tier-Upgrading PLL Freeze (`7c31f60`, `918184a`):** Eliminated `usb_coalesce_stall` xruns and `wifi_track_switch_short_gap` major clicks; added tier-upgrading `150/600 ms` PLL freeze to prevent drift-estimator corruption during transient stalls.
-- **Final Bug Fixes (`4cac7d7`):** Fixed confirmed bugs `B1`, `B2`, and `B4` with dedicated unit regression tests, verified with `0` clippy warnings and Android cross-check pass.
+- **Final Bug Fixes & Adversarial Audit:** Fixed confirmed bugs `B1`, `B2`, `B4`, and all adversarial audit findings with dedicated regression tests, `62` Kani proofs, and `0` clippy warnings.
 
-#### Final 3-Way Cross-Branch Snapshot (`v1.1.1` vs `v1.2.0` vs `exp/audio-peak` @ `4cac7d7`)
+#### Final 3-Way Cross-Branch Snapshot (`v1.1.1` vs `v1.2.0` vs `exp/audio-peak`)
 
-| Metric | `v1.1.1` (`9569d9b`) | `v1.2.0` (`87aa453`) | `exp/audio-peak` (`4cac7d7`) |
+| Metric | `v1.1.1` (`9569d9b`) | `v1.2.0` (`87aa453`) | `exp/audio-peak` |
 | --- | --- | --- | --- |
-| **Workspace Tests (default + `#[ignore]` = total)** | `795 + 20 = 815` | `1,106 + 20 = 1,126` | **`1,279 + 23 = 1,302`** |
+| **Workspace Tests (default + `#[ignore]` = total)** | `795 + 20 = 815` | `1,106 + 20 = 1,126` | **`1,287 + 23 = 1,310`** |
 | **Kani Formal Proofs (`#[kani::proof]`)** | `0` | `11` | **`62`** (`41` / `11` / `8` / `2`) |
 | **`sim_probe` (29 Presets) XRuns / Major Clicks / Clipped** | `1 / 1 / 0` | `1 / 1 / 0` | **`0 / 0 / 0`** |
 | **`wifi_loss_30pct` p50 / p99 / `tgt_max`** | `239.5 / 249.1 / 275.0 ms` | `239.5 / 249.1 / 275.0 ms` | **`207.5 / 207.5 / 175.0 ms`** |

@@ -239,11 +239,11 @@ cargo build --release -p audioshare-desktop-gui
 # CLI (`as-ultra`)
 cargo build --release -p audioshare-cli
 
-# Full test suite (1,279 default workspace tests + 23 #[ignore] benchmarks/stress tests = 1,302 total, including 23 CI quality gates)
+# Full test suite (1,287 default workspace tests + 23 #[ignore] benchmarks/stress tests = 1,310 total, including 23 CI quality gates)
 cargo test --release --workspace
 
 # Optional: Kani formal verification harnesses (62 proofs across 4 crates; requires cargo-kani)
-cargo kani -p audioshare-protocol      # 41 proofs
+cargo kani -Z stubbing -p audioshare-protocol      # 41 proofs
 cargo kani -p audioshare-host-engine   # 11 proofs
 cargo kani -Z stubbing -p audioshare-client-engine #  8 proofs
 cargo kani -p audioshare-android-jni   #  2 proofs

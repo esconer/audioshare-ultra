@@ -1767,7 +1767,7 @@ impl AudioShareApp {
             ui.add_space(6.0);
             {
                 use audioshare_host_engine::virtual_mic::{
-                    MicPickupMode, MIC_GATE_THRESHOLD_MAX_DB, MIC_GATE_THRESHOLD_MIN_DB,
+                    MicPickupMode, MIC_GATE_THRESHOLD_DEFAULT_DB, MIC_GATE_THRESHOLD_MAX_DB, MIC_GATE_THRESHOLD_MIN_DB,
                     MIC_INPUT_GAIN_MAX_DB, MIC_INPUT_GAIN_MIN_DB,
                 };
                 let is_virtual_mic = self.phone_rx_mode == PhoneRxRoutingMode::VirtualMicForCalls;
@@ -1878,7 +1878,16 @@ impl AudioShareApp {
                                     .suffix(" dBFS")
                                     .text("Noise Gate");
                                     let resp = ui.add(slider);
-                                    if resp.changed() {
+                                    if resp.double_clicked() {
+                                        self.phone_rx_gate_threshold_db =
+                                            MIC_GATE_THRESHOLD_DEFAULT_DB;
+                                        if let Some(ref mic) = self.phone_mic_receiver {
+                                            mic.set_gate_threshold_db(
+                                                MIC_GATE_THRESHOLD_DEFAULT_DB,
+                                            );
+                                        }
+                                        self.save_persistent_config();
+                                    } else if resp.changed() {
                                         self.phone_rx_gate_threshold_db = thresh.clamp(
                                             MIC_GATE_THRESHOLD_MIN_DB as i32,
                                             MIC_GATE_THRESHOLD_MAX_DB as i32,
