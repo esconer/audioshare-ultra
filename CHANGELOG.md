@@ -2,6 +2,22 @@
 
 All notable changes to **AudioShare Ultra** are documented in this file.
 
+## [Unreleased] — `exp/audio-peak`
+
+### Performance, Protocol & Transport
+- **Hardware-Accelerated `AES-128-GCM` (`CAP_CIPHER_AES128_GCM`):** Negotiated via `ASULCAP1` with automatic `ChaCha20-Poly1305` fallback (`282.1 / 298.3 ns` enc/dec per `240 B` packet — `7.3×` / `6.8×` faster than ChaCha20).
+- **Adaptive Subframe Bundling (`0xB3` / `CAP_SUBFRAME_BUNDLE`):** Bundles 2–4 subframes per datagram on clean Wi-Fi (`3.52×` ChaCha / `1.63×` AES-128-GCM throughput gain, `-104 B/quad` overhead) with lock-free loss-gated hysteresis (`>= 45‰` fallback to 1 subframe, `<= 15‰` re-enable).
+- **`OpusComplexity` Tiers & Polyphase Sinc / SIMD Speedups:** Added `LowPower(5)` / `Balanced(8)` / `HighQuality(10)` Opus complexity tiers (`-19.4%` CPU at `LowPower(5)`), polyphase Kaiser-sinc tables (`sinc_resampler_simd` `-35.9%` vs `v1.2.0`, `-47.0%` vs `v1.1.1`; `resamp_48_44k1` `-27.0%`), early-break AVX2/AVX-512 `soft_limit_quiet` (`-41.0%`), and faster scalar/SIMD stereo `NSQ` (`-27.7%` / `-7.3%`).
+- **Linux/Android Batched Sockets & Clean USB `10 ms` Floor:** Added `recvmmsg` + `SO_TIMESTAMPNS` (`udp_batch.rs`), `sendmmsg` (`udp_batch_tx.rs`), `TCP_QUICKACK` on ADB tunnels, Android ADPF (`adpf.rs`), `USB · ADB` vs `USB · Tether` peer transport badges, and tightened the clean USB floor to `10.02 ms` (`0` xruns, `0` clicks).
+
+### Features & Audio Quality
+- **Cinema Mode Lip-Sync (`127.0.0.1:19847/v1/lipsync`):** Added loopback HTTP lip-sync endpoint, Desktop `cinema_sync.rs` integration, Linux PipeWire double-sync suppression, and `scripts/` `mpv` / `VLC` player sync helpers.
+- **Phone Mic Uplink Overhaul:** Switched Android mic capture to `AAUDIO_INPUT_PRESET_VOICE_RECOGNITION` (`preset = 6`), added `0..+24 dB` pre-RNNoise `MicInputGainSmoother` + soft-knee limiter, opt-in `-15 dB / 5 ms` `SpeakerBleedDucker` in `Advanced Mic Processing`, and collision-free bijective `stream_epoch` restart handling.
+- **RX Hardening & PLL Freeze:** Added tier-upgrading `150/600 ms` PLL freeze, deep-cushion backlog trim tightening (`wifi_loss_30pct` p50/p99 `239.5/249.1 → 207.5/207.5 ms`), and `rx_silence`-gated `scan_shield` escalation, achieving **`0` xruns, `0` major clicks, `0` clipped** across all `29/29` `sim_probe` scenarios (fixing `usb_coalesce_stall` xrun and `wifi_track_switch_short_gap` major click from `v1.2.0`).
+
+### Formal Verification & Bug Hunts
+- **56 Kani Formal Proofs & Multi-Wave Bug Hunts:** Expanded formal verification from `11` to **`56` `#[kani::proof]` harnesses** (`39` in `protocol`, `10` in `host-engine`, `5` in `client-engine`, `2` in `android-jni`), fixed `29` confirmed defects across Waves 1, 2, and final RX/hotpath audits (`B1`, `B2`, `B4`), and expanded the workspace suite to **`1,279` default + `23` `#[ignore]` = `1,302` total tests** (`18` sim integration suites, `23` CI quality gates, `29` `sim_probe` presets, `0` clippy warnings).
+
 ## [1.2.0] — `2026-12-22` (Android `versionCode 31`)
 
 ### Architecture, Protocol & SIMD

@@ -11,7 +11,8 @@
 //!
 //! `opus-rs` is compiled into the binary, so there is no `dlopen`/`LoadLibrary`
 //! probe and no host/client availability mismatch. The host's `prefer_opus`
-//! switch is still opt-in and defaults to the pure-Rust VBR codec.
+//! switch defaults to `true` (Opus RLD); pass `--vbr` or set `prefer_opus`
+//! to `false` to select the zero-lookahead pure-Rust VBR fallback.
 
 use opus_rs::{Application, OpusDecoder, OpusEncoder};
 
