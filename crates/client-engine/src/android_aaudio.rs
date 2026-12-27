@@ -915,7 +915,7 @@ impl Drop for AAudioOutputGuard {
 /// `-20..-26 dB` MMAP on Qualcomm/OnePlus OxygenOS HALs.
 const AAUDIO_INPUT_PRESET_VOICE_RECOGNITION: i32 = 6;
 
-/// Returns the AAudio input preset used for all microphone capture profiles.
+/// Returns the AAudio input preset used for `LOW_LATENCY` microphone capture profiles.
 #[inline]
 pub(crate) const fn aaudio_input_preset_for_capture() -> i32 {
     AAUDIO_INPUT_PRESET_VOICE_RECOGNITION

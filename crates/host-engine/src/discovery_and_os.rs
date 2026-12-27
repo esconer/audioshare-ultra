@@ -3392,7 +3392,7 @@ fn run_windows_volume_monitor(telemetry: &HostTelemetry, running: &AtomicBool) {
                 &mut device,
             );
             if hr_dev < 0 || device.is_null() {
-                if hr_dev == E_NOTFOUND {
+                if hr_dev == E_NOTFOUND && crate::app_routing::windows_target_capture_pid() == 0 {
                     telemetry
                         .capture_endpoint_missing
                         .store(true, Ordering::Relaxed);

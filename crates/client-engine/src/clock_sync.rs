@@ -722,6 +722,7 @@ impl ClockSetpointAnchor {
                 anchor = (anchor + delta).clamp(lower_bound, upper_bound);
                 self.win_obs_sum = 0.0;
                 self.win_obs_count = 0;
+                self.pending_drop_sf = 0.0;
                 resampler.reset_clock_window();
                 self.prev_raw = Some(sample.raw_setpoint);
             }
@@ -755,6 +756,7 @@ impl ClockSetpointAnchor {
                         mean.min(sample.raw_setpoint).clamp(lower_bound, upper_bound);
                     if target_up > anchor {
                         anchor = target_up;
+                        self.pending_drop_sf = 0.0;
                         resampler.reset_clock_window();
                     }
                 } else if inflated_above_raw && mean < anchor - 0.6 {
@@ -762,6 +764,7 @@ impl ClockSetpointAnchor {
                         mean.max(sample.raw_setpoint).clamp(lower_bound, upper_bound);
                     if target_down < anchor {
                         anchor = target_down;
+                        self.pending_drop_sf = 0.0;
                         resampler.reset_clock_window();
                     }
                 }
@@ -769,6 +772,10 @@ impl ClockSetpointAnchor {
         } else {
             self.win_obs_sum = 0.0;
             self.win_obs_count = 0;
+        }
+        if sample.raw_setpoint > prev_raw {
+            self.pending_drop_sf =
+                (self.pending_drop_sf - (sample.raw_setpoint - prev_raw)).max(0.0);
         }
         self.anchored = Some(anchor);
         self.prev_raw = Some(sample.raw_setpoint);
@@ -2352,6 +2359,35 @@ mod w8_4_tests {
         assert_eq!(
             res.ratio, ratio_before,
             "cumulative 0.30 + 0.30 sf drops must reset resampler clock window"
+        );
+
+        // Sawtooth oscillation (15.4 -> 15.2 -> 15.4 -> 15.2 -> 15.4 -> 15.2) has zero net
+        // downward drift and must decay pending_drop_sf rather than spuriously resetting.
+        let mut res_osc = ClockDriftResampler::new();
+        for _ in 0..320 {
+            res_osc.update_clock_loop(24.0, 15.4);
+        }
+        let ratio_osc = res_osc.ratio;
+        for raw in [15.2f32, 15.4, 15.2, 15.4, 15.2] {
+            let _ = anchor.update(
+                ClockAnchorSample {
+                    obs: raw,
+                    raw_setpoint: raw,
+                    base_setpoint: 4.0,
+                    wm_sf: 4.0,
+                    hal_burst_sf: 1.0,
+                    pkt_subframes: 1,
+                    group_sync_active: false,
+                },
+                &mut res_osc,
+            );
+        }
+        for _ in 0..100 {
+            res_osc.update_clock_loop(24.0, 15.2);
+        }
+        assert_ne!(
+            res_osc.ratio, ratio_osc,
+            "sawtooth oscillation must not reset resampler clock window"
         );
     }
 }

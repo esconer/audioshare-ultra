@@ -1333,5 +1333,16 @@ mod tests {
             lsd_db.is_nan(),
             "NaN output sample must not be masked by bin_floor (got {lsd_db})"
         );
+        let mut bad_ref = reference.clone();
+        bad_ref[1024] = f64::NAN;
+        let (lsd_ref, _, _, _) =
+            compute_spectral_metrics(SignalKind::Sine1k, 48_000, &reference, &bad_ref, &bad_ref);
+        assert!(lsd_ref.is_nan(), "NaN ref sample must propagate (got {lsd_ref})");
+
+        let mut inf_out = reference.clone();
+        inf_out[1024] = f64::INFINITY;
+        let (lsd_inf, _, _, _) =
+            compute_spectral_metrics(SignalKind::Sine1k, 48_000, &inf_out, &reference, &reference);
+        assert!(lsd_inf.is_nan(), "Inf output sample must propagate (got {lsd_inf})");
     }
 }

@@ -2403,5 +2403,47 @@ mod store_opus_primary_guard_tests {
         );
         assert_eq!(rx.scan_shield_clean_windows, 0);
         assert_eq!(rx.pll_freeze_until, Some(t_spike + Duration::from_millis(150)));
+
+        // BT active arms the 600 ms freeze tier on a Wi-Fi arrival spike.
+        let mut rx_bt = RxCore::new(RxCoreConfig::production(4.0, false), 48_000, t0);
+        for i in 0..8u32 {
+            let us = i * 2_500;
+            let _ = rx_bt.observe_packet_timing(
+                us,
+                us,
+                true,
+                true,
+                1.0,
+                t0 + Duration::from_micros(us as u64),
+                true,
+            );
+        }
+        let t_bt = t0 + Duration::from_micros(7 * 2_500 + 90_000);
+        let _ = rx_bt.observe_packet_timing(
+            7 * 2_500 + 90_000,
+            8 * 2_500,
+            true,
+            true,
+            1.0,
+            t_bt,
+            true,
+        );
+        assert_eq!(rx_bt.pll_freeze_until, Some(t_bt + Duration::from_millis(600)));
+
+        // USB link must never arm scan shield or PLL freeze on arrival gaps.
+        let mut rx_usb = RxCore::new(RxCoreConfig::production(4.0, true), 48_000, t0);
+        rx_usb.usb_link = true;
+        let _ = rx_usb.observe_packet_timing(0, 0, true, false, 1.0, t0, true);
+        let _ = rx_usb.observe_packet_timing(
+            200_000,
+            2_500,
+            true,
+            false,
+            1.0,
+            t0 + Duration::from_micros(200_000),
+            true,
+        );
+        assert!(rx_usb.scan_shield_until.is_none());
+        assert!(rx_usb.pll_freeze_until.is_none());
     }
 }

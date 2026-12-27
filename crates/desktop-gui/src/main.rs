@@ -763,6 +763,10 @@ impl AudioShareApp {
             host.stop();
             self.web_listener_port = None;
             self.bt_lipsync_card_dismissed = false;
+            #[cfg(windows)]
+            {
+                self.firewall_banner_dismissed = false;
+            }
             self.no_audio_output_banner_dismissed = false;
             self.os_output_muted_banner_dismissed = false;
             if self.lipsync_tracker.should_apply(0) {

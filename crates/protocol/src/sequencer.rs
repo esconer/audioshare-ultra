@@ -7298,10 +7298,16 @@ impl ZeroJitterSequencer {
                         let pred0_r = 2.0 * last[1] - prev[1];
                         let jump_l = (pred0_l - out[k * 2]).abs();
                         let jump_r = (pred0_r - out[k * 2 + 1]).abs();
+                        let prior_jump_l = (2.0 * prev[0] - prev2[0] - last[0]).abs();
+                        let prior_jump_r = (2.0 * prev[1] - prev2[1] - last[1]).abs();
                         let ref_step_l = (last[0] - prev[0]).abs().max((prev[0] - prev2[0]).abs());
                         let ref_step_r = (last[1] - prev[1]).abs().max((prev[1] - prev2[1]).abs());
-                        let seam_l = jump_l > 0.12 && jump_l > 1.75 * ref_step_l;
-                        let seam_r = jump_r > 0.12 && jump_r > 1.75 * ref_step_r;
+                        let seam_l = jump_l > 0.12
+                            && jump_l > 1.75 * ref_step_l
+                            && jump_l > 1.05 * prior_jump_l;
+                        let seam_r = jump_r > 0.12
+                            && jump_r > 1.75 * ref_step_r
+                            && jump_r > 1.05 * prior_jump_r;
                         if seam_l || seam_r {
                             // Zero-overshoot C1 raised-cosine crossfade from `last` into
                             // the new branch so Gibbs ringing on `out[k+1] - out[k]` can
@@ -10554,32 +10560,34 @@ mod tests {
 
     #[test]
     fn post_plc_delayed_seam_guard_ignores_clean_hf_sine_and_smooth_overshoot() {
-        // 1. Clean 4 kHz full-scale sine right after PLC must not be notched.
-        let mut seq = ZeroJitterSequencer::new();
-        let w = 2.0 * std::f32::consts::PI * 4000.0 / 48_000.0;
-        let mut seed = [0.0f32; SUBFRAME_STEREO_SAMPLES];
-        for i in 0..SUBFRAME_FRAMES {
-            let v = 0.98 * (w * i as f32).sin();
-            seed[i * 2] = v;
-            seed[i * 2 + 1] = v;
-        }
-        assert!(seq.push_primary(1, &seed));
+        // 1. Clean 3.0..12.0 kHz full-scale sines right after PLC must not be notched.
         let mut tmp = [0.0f32; SUBFRAME_STEREO_SAMPLES];
-        let _ = seq.pop_next(1, &mut tmp);
-        seq.post_plc_guard_frames = 3;
+        for freq in [3000.0f32, 3500.0, 3800.0, 4000.0, 8000.0, 10000.0] {
+            let mut seq = ZeroJitterSequencer::new();
+            let w = 2.0 * std::f32::consts::PI * freq / 48_000.0;
+            let mut seed = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            for i in 0..SUBFRAME_FRAMES {
+                let v = (w * i as f32).sin();
+                seed[i * 2] = v;
+                seed[i * 2 + 1] = v;
+            }
+            assert!(seq.push_primary(1, &seed));
+            let _ = seq.pop_next(1, &mut tmp);
+            seq.post_plc_guard_frames = 3;
 
-        let mut next_sf = [0.0f32; SUBFRAME_STEREO_SAMPLES];
-        for i in 0..SUBFRAME_FRAMES {
-            let v = 0.98 * (w * (SUBFRAME_FRAMES + i) as f32).sin();
-            next_sf[i * 2] = v;
-            next_sf[i * 2 + 1] = v;
+            let mut next_sf = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            for i in 0..SUBFRAME_FRAMES {
+                let v = (w * (SUBFRAME_FRAMES + i) as f32).sin();
+                next_sf[i * 2] = v;
+                next_sf[i * 2 + 1] = v;
+            }
+            let expected = next_sf;
+            seq.finalize_external_frame(&mut next_sf, false);
+            assert_eq!(
+                next_sf, expected,
+                "clean {freq} Hz sine must not false-trigger delayed-seam crossfade"
+            );
         }
-        let expected = next_sf;
-        seq.finalize_external_frame(&mut next_sf, false);
-        assert_eq!(
-            next_sf, expected,
-            "clean 4 kHz sine must not false-trigger delayed-seam crossfade"
-        );
 
         // 2. Smooth overshoot above +1.12 must not false-trigger either.
         let mut seq2 = ZeroJitterSequencer::new();

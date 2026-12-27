@@ -1917,11 +1917,11 @@ impl HostEngine {
                             start_instant,
                         ) {
                             Ok(proc_stream) => {
-                        telemetry
-                            .capture_endpoint_missing
-                            .store(false, Ordering::Relaxed);
-                        Some(HostCaptureStream::WindowsProcess(proc_stream))
-                    }
+                                telemetry
+                                    .capture_endpoint_missing
+                                    .store(false, Ordering::Relaxed);
+                                Some(HostCaptureStream::WindowsProcess(proc_stream))
+                            }
                             Err(err) => {
                                 // Never silently fall back to full system audio
                                 // while leaving `WINDOWS_TARGET_CAPTURE_PID` set
