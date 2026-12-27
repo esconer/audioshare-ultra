@@ -1364,6 +1364,9 @@ fn vbr_dec_dq_w3(code: u32, step: &mut i32) -> i16 {
 
 /// Isolated 1-bit CVSD dual-channel interleaved AVX2 decoder (kept cold/out-of-line so it
 /// does not perturb instruction/uop-cache layout for the 320 kbps hot path).
+///
+/// # Safety
+/// Caller must ensure `is_x86_feature_detected!("avx2")` is true and `encoded.len() >= 36`.
 #[cfg(target_arch = "x86_64")]
 #[cold]
 #[inline(never)]

@@ -1457,7 +1457,12 @@ impl HostEngine {
                     Arc::clone(&running),
                     start_instant,
                 ) {
-                    Ok(proc_stream) => Some(HostCaptureStream::WindowsProcess(proc_stream)),
+                    Ok(proc_stream) => {
+                        telemetry
+                            .capture_endpoint_missing
+                            .store(false, Ordering::Relaxed);
+                        Some(HostCaptureStream::WindowsProcess(proc_stream))
+                    }
                     Err(err) => {
                         app_routing::clear_windows_target_capture_pid();
                         app_routing::set_windows_app_isolation_error(Some(format!(
@@ -1911,7 +1916,12 @@ impl HostEngine {
                             Arc::clone(&running),
                             start_instant,
                         ) {
-                            Ok(proc_stream) => Some(HostCaptureStream::WindowsProcess(proc_stream)),
+                            Ok(proc_stream) => {
+                        telemetry
+                            .capture_endpoint_missing
+                            .store(false, Ordering::Relaxed);
+                        Some(HostCaptureStream::WindowsProcess(proc_stream))
+                    }
                             Err(err) => {
                                 // Never silently fall back to full system audio
                                 // while leaving `WINDOWS_TARGET_CAPTURE_PID` set

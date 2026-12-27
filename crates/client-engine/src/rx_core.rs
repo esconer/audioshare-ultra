@@ -777,6 +777,8 @@ impl RxCore {
                 raw_spike_us >= self.config.non_bt_short_pkt_spike_shield_us
             };
         if spike_triggers_shield {
+            let was_unarmed = self.scan_shield_until.is_none_or(|u| now >= u);
+            let prev_sf = self.scan_shield_subframes;
             let shield_armed = update_scan_shield(
                 bt_now,
                 self.last_pkt_subframe_count,
@@ -788,6 +790,11 @@ impl RxCore {
             if shield_armed {
                 self.adaptive_wifi_subframes =
                     self.adaptive_wifi_subframes.max(self.scan_shield_subframes);
+                self.scan_shield_clean_windows = 0;
+                if was_unarmed || self.scan_shield_subframes > prev_sf + 0.5 {
+                    self.resampler.reset_clock_window();
+                    self.arm_pll_freeze(now, if bt_now { 600 } else { 150 });
+                }
             }
         }
         if raw_spike_us >= 18_000.0 {
@@ -2357,5 +2364,44 @@ mod store_opus_primary_guard_tests {
             !rx.usb_clean_boot,
             "20 ms gap on 4-sf USB must trip usb_gap_stall"
         );
+    }
+
+    #[test]
+    fn observe_packet_timing_arms_pll_freeze_and_resets_clean_windows_on_spike() {
+        let t0 = Instant::now();
+        let mut rx = RxCore::new(RxCoreConfig::production(4.0, false), 48_000, t0);
+        // Prime steady Wi-Fi timing baseline (2.5 ms packets).
+        for i in 0..8u32 {
+            let us = i * 2_500;
+            let _ = rx.observe_packet_timing(
+                us,
+                us,
+                true,
+                false,
+                1.0,
+                t0 + Duration::from_micros(us as u64),
+                true,
+            );
+        }
+        rx.scan_shield_clean_windows = 3;
+        assert!(rx.pll_freeze_until.is_none());
+
+        // Inject a 180 ms Wi-Fi arrival spike (sender advances 2.5 ms, local clock jumps +180 ms).
+        let t_spike = t0 + Duration::from_micros(7 * 2_500 + 180_000);
+        let _ = rx.observe_packet_timing(
+            7 * 2_500 + 180_000,
+            8 * 2_500,
+            true,
+            false,
+            1.0,
+            t_spike,
+            true,
+        );
+        assert!(
+            rx.scan_shield_until.is_some(),
+            "180 ms Wi-Fi spike must arm scan shield"
+        );
+        assert_eq!(rx.scan_shield_clean_windows, 0);
+        assert_eq!(rx.pll_freeze_until, Some(t_spike + Duration::from_millis(150)));
     }
 }

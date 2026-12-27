@@ -697,9 +697,14 @@ fn compute_spectral_metrics(
             fft_radix2(&mut re_ref, &mut im_ref);
 
             let mut frame_peak = 0.0f64;
+            let mut frame_non_finite = false;
             for k in min_bin..=max_bin {
                 let p_ref =
                     (re_ref[k] * re_ref[k] + im_ref[k] * im_ref[k]) / (hann_norm * fft_n as f64);
+                if !p_ref.is_finite() {
+                    frame_non_finite = true;
+                    break;
+                }
                 if p_ref > frame_peak {
                     frame_peak = p_ref;
                 }
@@ -707,15 +712,25 @@ fn compute_spectral_metrics(
             let bin_floor = (frame_peak * 1e-8).max(1e-12);
             let mut bin_diff_sq = 0.0f64;
             let mut bin_count = 0usize;
-            for k in min_bin..=max_bin {
-                let p_out =
-                    (re_out[k] * re_out[k] + im_out[k] * im_out[k]) / (hann_norm * fft_n as f64);
-                let p_ref =
-                    (re_ref[k] * re_ref[k] + im_ref[k] * im_ref[k]) / (hann_norm * fft_n as f64);
-                let d =
-                    10.0 * p_out.max(bin_floor).log10() - 10.0 * p_ref.max(bin_floor).log10();
-                bin_diff_sq += d * d;
-                bin_count += 1;
+            if frame_non_finite {
+                bin_diff_sq = f64::NAN;
+                bin_count = 1;
+            } else {
+                for k in min_bin..=max_bin {
+                    let p_out = (re_out[k] * re_out[k] + im_out[k] * im_out[k])
+                        / (hann_norm * fft_n as f64);
+                    let p_ref = (re_ref[k] * re_ref[k] + im_ref[k] * im_ref[k])
+                        / (hann_norm * fft_n as f64);
+                    if !p_out.is_finite() || !p_ref.is_finite() {
+                        bin_diff_sq = f64::NAN;
+                        bin_count = 1;
+                        break;
+                    }
+                    let d =
+                        10.0 * p_out.max(bin_floor).log10() - 10.0 * p_ref.max(bin_floor).log10();
+                    bin_diff_sq += d * d;
+                    bin_count += 1;
+                }
             }
             if bin_count > 0 {
                 lsd_sum += (bin_diff_sq / (bin_count as f64)).sqrt();
@@ -1302,5 +1317,21 @@ mod tests {
         assert_eq!(f32_bytes.len(), 44 + samples.len() * 4);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spectral_lsd_propagates_nan_instead_of_swallowing_with_bin_floor() {
+        let n = 4096usize;
+        let reference: Vec<f64> = (0..n)
+            .map(|i| 0.5 * (TAU * 1000.0 * i as f64 / 48_000.0).sin())
+            .collect();
+        let mut output = reference.clone();
+        output[1024] = f64::NAN;
+        let (lsd_db, _, _, _) =
+            compute_spectral_metrics(SignalKind::Sine1k, 48_000, &output, &reference, &reference);
+        assert!(
+            lsd_db.is_nan(),
+            "NaN output sample must not be masked by bin_floor (got {lsd_db})"
+        );
     }
 }

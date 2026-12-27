@@ -424,7 +424,7 @@ pub(super) fn should_hold_opus_red_slot(
 /// native multi-subframe Opus frames (5 ms = 2 sf, 10 ms = 4 sf) are never
 /// split mid-frame into synthetic WSOLA PLC.
 ///
-/// Scans forward across `[target..=latest_rx_seq]` (bounded by `RING_SLOTS`)
+/// Scans forward across `[target..=latest_rx_seq]` (bounded by 3 subframes)
 /// for the first populated `sequencer` or `opus_ring` slot. If `target` lands
 /// inside a trailing multi-subframe packet (`target <= latest_rx_seq` with no
 /// populated slot ahead), steps back up to 3 subframes (strictly after

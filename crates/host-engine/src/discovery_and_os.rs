@@ -3016,9 +3016,10 @@ impl HostVolumeMonitor {
         #[cfg(target_os = "windows")]
         {
             // On Windows, OS master volume mirroring is strictly opt-in AND
-            // gated on Virtual Speaker being active (`should_mirror_windows_volume`).
-            // The monitor stays idle at zero COM cost until opted in and restores
-            // unity gain (`100`) immediately whenever mirroring turns off.
+            // gated on Virtual Speaker being active (`should_mirror_windows_volume`),
+            // restoring unity gain (`100`) immediately whenever mirroring turns off.
+            // When mirroring is off, the thread still performs a lightweight ~1.5 s
+            // endpoint-existence/mute health check without altering `host_volume`.
             let run_clone = Arc::clone(&running);
             let handle = std::thread::Builder::new()
                 .name("as-ultra-volume-monitor".into())
@@ -3040,15 +3041,17 @@ impl HostVolumeMonitor {
                 .spawn(move || {
                     let mut last_os_volume: Option<u8> = None;
                     let sync_volume = || {
-                        if let Some((volume, muted)) = read_linux_master_volume_and_mute(&run_clone) {
+                        if let Some((volume_opt, muted)) = read_linux_master_volume_and_mute(&run_clone) {
                             telemetry.os_output_muted.store(muted, Ordering::Relaxed);
                             // Only overwrite the telemetry when the OS value
                             // itself changed. A GUI slider adjustment therefore
                             // persists until the user actually presses a system
                             // volume/mute key.
-                            if last_os_volume != Some(volume) {
-                                telemetry.host_volume.store(volume, Ordering::Relaxed);
-                                last_os_volume = Some(volume);
+                            if let Some(volume) = volume_opt {
+                                if last_os_volume != Some(volume) {
+                                    telemetry.host_volume.store(volume, Ordering::Relaxed);
+                                    last_os_volume = Some(volume);
+                                }
                             }
                         }
                     };
@@ -3194,7 +3197,7 @@ fn run_linux_volume_subscribe_loop<FSpawn, FSync>(
 }
 
 #[cfg(target_os = "linux")]
-fn read_linux_master_volume_and_mute(running: &AtomicBool) -> Option<(u8, bool)> {
+fn read_linux_master_volume_and_mute(running: &AtomicBool) -> Option<(Option<u8>, bool)> {
     let mute = pactl_output_with_timeout(
         &["get-sink-mute", "@DEFAULT_SINK@"],
         Duration::from_millis(500),
@@ -3207,27 +3210,26 @@ fn read_linux_master_volume_and_mute(running: &AtomicBool) -> Option<(u8, bool)>
         .to_ascii_lowercase()
         .contains("yes");
     if muted {
-        return Some((0, true));
+        return Some((Some(0), true));
     }
 
-    let volume = pactl_output_with_timeout(
+    let vol_opt = pactl_output_with_timeout(
         &["get-sink-volume", "@DEFAULT_SINK@"],
         Duration::from_millis(500),
         Some(running),
-    )?;
-    if !volume.status.success() {
-        return None;
-    }
-    parse_pactl_volume_percent(&String::from_utf8_lossy(&volume.stdout)).map(|v| (v, false))
+    )
+    .filter(|v| v.status.success())
+    .and_then(|v| parse_pactl_volume_percent(&String::from_utf8_lossy(&v.stdout)));
+    Some((vol_opt, false))
 }
 
 /// Zero-dependency Windows CoreAudio COM monitor for master speaker volume.
 ///
-/// Opt-in and gated on [`should_mirror_windows_volume`]: COM and the
-/// `IMMDeviceEnumerator` are initialized lazily only once mirroring is enabled
-/// with an active Virtual Speaker, and kept for the monitor thread lifetime.
-/// Whenever mirroring is disabled or Virtual Speaker deactivates,
+/// Volume mirroring is opt-in and gated on [`should_mirror_windows_volume`]:
+/// whenever mirroring is disabled or Virtual Speaker deactivates,
 /// `telemetry.host_volume` is restored to [`UNITY_HOST_VOLUME`] (`100` / `0 dB`).
+/// On health-only ticks (~1.5 s when mirroring is off), COM polls only endpoint
+/// availability (`E_NOTFOUND`) and mute state without reading volume scalar.
 #[cfg(target_os = "windows")]
 fn run_windows_volume_monitor(telemetry: &HostTelemetry, running: &AtomicBool) {
     use core::ffi::c_void;
@@ -3360,8 +3362,10 @@ fn run_windows_volume_monitor(telemetry: &HostTelemetry, running: &AtomicBool) {
         let mut last_os_volume: Option<u8> = None;
         let mut health_poll_tick: u32 = 0;
 
+        const E_NOTFOUND: i32 = 0x8007_0490_u32 as i32;
         let poll_endpoint = |com_init: &mut Option<ComInit>,
-                             enumerator: &mut *mut IMMDeviceEnumerator| {
+                             enumerator: &mut *mut IMMDeviceEnumerator,
+                             read_volume: bool| {
             if com_init.is_none() {
                 *com_init = Some(ComInit::new());
             }
@@ -3388,12 +3392,17 @@ fn run_windows_volume_monitor(telemetry: &HostTelemetry, running: &AtomicBool) {
                 &mut device,
             );
             if hr_dev < 0 || device.is_null() {
-                telemetry
-                    .capture_endpoint_missing
-                    .store(true, Ordering::Relaxed);
-                telemetry.os_output_muted.store(false, Ordering::Relaxed);
+                if hr_dev == E_NOTFOUND {
+                    telemetry
+                        .capture_endpoint_missing
+                        .store(true, Ordering::Relaxed);
+                    telemetry.os_output_muted.store(false, Ordering::Relaxed);
+                }
                 return None;
             }
+            telemetry
+                .capture_endpoint_missing
+                .store(false, Ordering::Relaxed);
             let mut ep_vol: *mut IAudioEndpointVolume = core::ptr::null_mut();
             let hr_act = ((*(*device).lp_vtbl).activate)(
                 device,
@@ -3407,15 +3416,21 @@ fn run_windows_volume_monitor(telemetry: &HostTelemetry, running: &AtomicBool) {
                 return None;
             }
             let mut muted: i32 = 0;
-            let mut scalar: f32 = 1.0;
             let ok_mute = ((*(*ep_vol).lp_vtbl).get_mute)(ep_vol, &mut muted) >= 0;
-            let ok_vol =
-                ((*(*ep_vol).lp_vtbl).get_master_volume_level_scalar)(ep_vol, &mut scalar) >= 0;
+            let mut scalar: f32 = 1.0;
+            let ok_vol = if read_volume {
+                ((*(*ep_vol).lp_vtbl).get_master_volume_level_scalar)(ep_vol, &mut scalar) >= 0
+            } else {
+                false
+            };
             ((*(*ep_vol).lp_vtbl).release)(ep_vol);
             if ok_mute {
                 telemetry
                     .os_output_muted
                     .store(muted != 0, Ordering::Relaxed);
+            }
+            if !read_volume {
+                return None;
             }
             if ok_mute && muted != 0 {
                 Some(0u8)
@@ -3434,7 +3449,7 @@ fn run_windows_volume_monitor(telemetry: &HostTelemetry, running: &AtomicBool) {
                 &mut last_os_volume,
                 || {
                     polled_this_tick = true;
-                    poll_endpoint(&mut com_init, &mut enumerator)
+                    poll_endpoint(&mut com_init, &mut enumerator, true)
                 },
             );
             // Even when opt-in volume mirroring is OFF, poll endpoint existence
@@ -3442,7 +3457,7 @@ fn run_windows_volume_monitor(telemetry: &HostTelemetry, running: &AtomicBool) {
             // speakers or a muted Windows master endpoint without modifying
             // `telemetry.host_volume`.
             if !polled_this_tick && health_poll_tick.is_multiple_of(3) {
-                let _ = poll_endpoint(&mut com_init, &mut enumerator);
+                let _ = poll_endpoint(&mut com_init, &mut enumerator, false);
             }
             health_poll_tick = health_poll_tick.wrapping_add(1);
             sleep_interruptible(Duration::from_millis(500));

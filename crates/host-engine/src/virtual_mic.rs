@@ -716,6 +716,10 @@ const PRE_RNNOISE_SOFT_HEADROOM: f32 = PRE_RNNOISE_SOFT_CEILING - PRE_RNNOISE_SO
 pub fn soft_limit_pre_rnnoise_in_place(samples: &mut [f32]) {
     for sample in samples.iter_mut() {
         let s = *sample;
+        if !s.is_finite() {
+            *sample = 0.0;
+            continue;
+        }
         let abs = s.abs();
         if abs > PRE_RNNOISE_SOFT_KNEE {
             let compressed = PRE_RNNOISE_SOFT_KNEE
@@ -6040,6 +6044,18 @@ mod tests {
         set_pc_loopback_rms(2.5);
         assert_eq!(pc_loopback_rms(), 1.0);
         set_pc_loopback_rms(0.0);
+    }
+
+    #[test]
+    fn soft_limit_pre_rnnoise_sanitizes_non_finite_samples() {
+        let mut buf = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.5, 2.0, -2.0];
+        soft_limit_pre_rnnoise_in_place(&mut buf);
+        assert_eq!(buf[0], 0.0);
+        assert_eq!(buf[1], 0.0);
+        assert_eq!(buf[2], 0.0);
+        assert_eq!(buf[3], 0.5);
+        assert!(buf[4] > 0.75 && buf[4] < 0.985);
+        assert!(buf[5] < -0.75 && buf[5] > -0.985);
     }
 }
 

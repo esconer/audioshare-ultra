@@ -7263,12 +7263,25 @@ impl ZeroJitterSequencer {
                     // Guard the first few live subframes after exiting PLC against a
                     // delayed intra-frame CELT/MDCT seam step jump (e.g. subframe 1
                     // of a 2-sf/4-sf native Opus frame decoded right after WSOLA PLC).
+                    let hist_prev2 = [
+                        self.history_slice()[(HISTORY_FRAMES - 3) * 2],
+                        self.history_slice()[(HISTORY_FRAMES - 3) * 2 + 1],
+                    ];
                     let hist_prev = [
                         self.history_slice()[(HISTORY_FRAMES - 2) * 2],
                         self.history_slice()[(HISTORY_FRAMES - 2) * 2 + 1],
                     ];
                     let hist_last = self.last_played;
                     for k in scan_start..SUBFRAME_FRAMES {
+                        let prev2 = if k == 0 {
+                            hist_prev2
+                        } else if k == 1 {
+                            hist_prev
+                        } else if k == 2 {
+                            hist_last
+                        } else {
+                            [out[(k - 3) * 2], out[(k - 3) * 2 + 1]]
+                        };
                         let prev = if k == 0 {
                             hist_prev
                         } else if k == 1 {
@@ -7281,12 +7294,15 @@ impl ZeroJitterSequencer {
                         } else {
                             [out[(k - 1) * 2], out[(k - 1) * 2 + 1]]
                         };
-                        let pred0_l = (2.0 * last[0] - prev[0]).clamp(-1.0, 1.0);
-                        let pred0_r = (2.0 * last[1] - prev[1]).clamp(-1.0, 1.0);
-                        let jump = (pred0_l - out[k * 2])
-                            .abs()
-                            .max((pred0_r - out[k * 2 + 1]).abs());
-                        if jump > 0.12 {
+                        let pred0_l = 2.0 * last[0] - prev[0];
+                        let pred0_r = 2.0 * last[1] - prev[1];
+                        let jump_l = (pred0_l - out[k * 2]).abs();
+                        let jump_r = (pred0_r - out[k * 2 + 1]).abs();
+                        let ref_step_l = (last[0] - prev[0]).abs().max((prev[0] - prev2[0]).abs());
+                        let ref_step_r = (last[1] - prev[1]).abs().max((prev[1] - prev2[1]).abs());
+                        let seam_l = jump_l > 0.12 && jump_l > 1.75 * ref_step_l;
+                        let seam_r = jump_r > 0.12 && jump_r > 1.75 * ref_step_r;
+                        if seam_l || seam_r {
                             // Zero-overshoot C1 raised-cosine crossfade from `last` into
                             // the new branch so Gibbs ringing on `out[k+1] - out[k]` can
                             // never be amplified by Hermite `len_f` slope extrapolation.
@@ -10534,6 +10550,61 @@ mod tests {
         let _ = seq.pop_next(2, &mut frame);
         assert_eq!(seq.post_plc_guard_frames, 0);
         assert_eq!(seq.post_plc_tail_fade_pos, 0);
+    }
+
+    #[test]
+    fn post_plc_delayed_seam_guard_ignores_clean_hf_sine_and_smooth_overshoot() {
+        // 1. Clean 4 kHz full-scale sine right after PLC must not be notched.
+        let mut seq = ZeroJitterSequencer::new();
+        let w = 2.0 * std::f32::consts::PI * 4000.0 / 48_000.0;
+        let mut seed = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        for i in 0..SUBFRAME_FRAMES {
+            let v = 0.98 * (w * i as f32).sin();
+            seed[i * 2] = v;
+            seed[i * 2 + 1] = v;
+        }
+        assert!(seq.push_primary(1, &seed));
+        let mut tmp = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        let _ = seq.pop_next(1, &mut tmp);
+        seq.post_plc_guard_frames = 3;
+
+        let mut next_sf = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        for i in 0..SUBFRAME_FRAMES {
+            let v = 0.98 * (w * (SUBFRAME_FRAMES + i) as f32).sin();
+            next_sf[i * 2] = v;
+            next_sf[i * 2 + 1] = v;
+        }
+        let expected = next_sf;
+        seq.finalize_external_frame(&mut next_sf, false);
+        assert_eq!(
+            next_sf, expected,
+            "clean 4 kHz sine must not false-trigger delayed-seam crossfade"
+        );
+
+        // 2. Smooth overshoot above +1.12 must not false-trigger either.
+        let mut seq2 = ZeroJitterSequencer::new();
+        let mut ramp = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        for i in 0..SUBFRAME_FRAMES {
+            let v = 1.00 + 0.002 * i as f32;
+            ramp[i * 2] = v;
+            ramp[i * 2 + 1] = v;
+        }
+        assert!(seq2.push_primary(1, &ramp));
+        let _ = seq2.pop_next(1, &mut tmp);
+        seq2.post_plc_guard_frames = 3;
+
+        let mut ramp2 = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        for i in 0..SUBFRAME_FRAMES {
+            let v = 1.00 + 0.002 * (SUBFRAME_FRAMES + i) as f32;
+            ramp2[i * 2] = v;
+            ramp2[i * 2 + 1] = v;
+        }
+        let expected2 = ramp2;
+        seq2.finalize_external_frame(&mut ramp2, false);
+        assert_eq!(
+            ramp2, expected2,
+            "smooth > +1.12 overshoot must not false-trigger delayed-seam crossfade"
+        );
     }
 }
 

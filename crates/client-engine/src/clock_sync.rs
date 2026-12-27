@@ -654,6 +654,7 @@ pub struct ClockSetpointAnchor {
     prev_raw: Option<f32>,
     win_obs_sum: f64,
     win_obs_count: u16,
+    pending_drop_sf: f32,
 }
 
 impl ClockSetpointAnchor {
@@ -665,6 +666,7 @@ impl ClockSetpointAnchor {
         self.prev_raw = None;
         self.win_obs_sum = 0.0;
         self.win_obs_count = 0;
+        self.pending_drop_sf = 0.0;
     }
 
     pub fn update(
@@ -731,8 +733,10 @@ impl ClockSetpointAnchor {
             anchor = (anchor - delta).max(sample.raw_setpoint.min(sample.base_setpoint));
             self.win_obs_sum = 0.0;
             self.win_obs_count = 0;
-            if delta >= 0.5 {
+            self.pending_drop_sf += delta;
+            if self.pending_drop_sf >= 0.5 {
                 resampler.reset_clock_window();
+                self.pending_drop_sf = 0.0;
             }
         } else if sample.raw_setpoint > anchor + 1.0 || inflated_above_raw || below_raw {
             self.win_obs_sum += sample.obs as f64;
@@ -2299,6 +2303,55 @@ mod w8_4_tests {
         assert_eq!(
             res_drop.ratio, ratio_drop_w1,
             "0.50 sf drop must reset resampler clock window"
+        );
+    }
+
+    #[test]
+    fn clock_setpoint_anchor_cumulative_sub_half_drops_reset_window() {
+        let mut anchor = ClockSetpointAnchor::default();
+        let mut res = ClockDriftResampler::new();
+        // Warm up & anchor at raw_setpoint = 16.0.
+        for _ in 0..230 {
+            let _ = anchor.update(
+                ClockAnchorSample {
+                    obs: 16.0,
+                    raw_setpoint: 16.0,
+                    base_setpoint: 4.0,
+                    wm_sf: 4.0,
+                    hal_burst_sf: 1.0,
+                    pkt_subframes: 1,
+                    group_sync_active: false,
+                },
+                &mut res,
+            );
+        }
+        // Complete first clock window so ratio moves off 1.0, then half-fill next window.
+        for _ in 0..360 {
+            res.update_clock_loop(24.0, 16.0);
+        }
+        let ratio_before = res.ratio;
+        // Two consecutive 0.30 sf drops sum to 0.60 sf (>= 0.5) and must reset the window.
+        for raw in [15.7f32, 15.4f32] {
+            let _ = anchor.update(
+                ClockAnchorSample {
+                    obs: raw,
+                    raw_setpoint: raw,
+                    base_setpoint: 4.0,
+                    wm_sf: 4.0,
+                    hal_burst_sf: 1.0,
+                    pkt_subframes: 1,
+                    group_sync_active: false,
+                },
+                &mut res,
+            );
+        }
+        // Because the second drop reset the clock window, 100 ticks must not close a window.
+        for _ in 0..100 {
+            res.update_clock_loop(24.0, 15.4);
+        }
+        assert_eq!(
+            res.ratio, ratio_before,
+            "cumulative 0.30 + 0.30 sf drops must reset resampler clock window"
         );
     }
 }

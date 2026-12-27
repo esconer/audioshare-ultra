@@ -242,8 +242,11 @@ cargo build --release -p audioshare-cli
 # Full test suite (1,279 default workspace tests + 23 #[ignore] benchmarks/stress tests = 1,302 total, including 23 CI quality gates)
 cargo test --release --workspace
 
-# Optional: Kani formal verification harnesses (56 proofs across protocol, host-engine, client-engine, android-jni; requires cargo-kani)
-cargo kani -p audioshare-protocol
+# Optional: Kani formal verification harnesses (56 proofs across 4 crates; requires cargo-kani)
+cargo kani -p audioshare-protocol      # 39 proofs
+cargo kani -p audioshare-host-engine   # 10 proofs
+cargo kani -p audioshare-client-engine #  5 proofs
+cargo kani -p audioshare-android-jni   #  2 proofs
 ```
 
 ### Android Build

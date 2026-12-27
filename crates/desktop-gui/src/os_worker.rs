@@ -706,6 +706,9 @@ impl AudioShareApp {
                 self.firewall_task_in_flight = false;
                 #[cfg(target_os = "windows")]
                 {
+                    if firewall_ok {
+                        self.firewall_banner_dismissed = false;
+                    }
                     self.windows_firewall_ok = firewall_ok;
                 }
                 #[cfg(not(target_os = "windows"))]
@@ -717,6 +720,9 @@ impl AudioShareApp {
                 self.firewall_probe_in_flight = false;
                 #[cfg(target_os = "windows")]
                 {
+                    if firewall_ok {
+                        self.firewall_banner_dismissed = false;
+                    }
                     self.windows_firewall_ok = firewall_ok;
                 }
                 #[cfg(not(target_os = "windows"))]

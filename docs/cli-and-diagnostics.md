@@ -164,19 +164,19 @@ Pass `--latency-debug` (alias `--debug`) to `as-ultra host` or `as-ultra client`
 `sim_probe` (`crates/sim-tests/src/bin/sim_probe.rs`) runs a 29-preset deterministic Wi-Fi / Bluetooth / USB impairment matrix:
 
 ```bash
-# List all 29 built-in scenarios
+# List all 29 built-in scenarios, valid transports, codecs, and signals
 cargo run --release -p audioshare-sim-tests --bin sim_probe -- --list
 
-# Run the full 29-scenario CSV matrix
-cargo run --release -p audioshare-sim-tests --bin sim_probe -- --csv
+# Run a single scenario and emit a machine-readable CSV summary row
+cargo run --release -p audioshare-sim-tests --bin sim_probe -- --scenario wifi_loss_30pct --csv
 
-# Run a single scenario with custom codec, signal, transport, event log, and WAV dump
+# Run a single scenario with custom codec, signal, transport, event log, and WAV dump directory
 cargo run --release -p audioshare-sim-tests --bin sim_probe -- \
   --preset wifi_loss_30pct --codec smart_auto --signal music_like \
-  --transport wifi --secs 20 --events --dump-wav /tmp/probe.wav
+  --transport wifi_harsh --secs 20 --events --dump-wav /tmp/probe_wavs
 ```
 
-Common flags: `--list`, `--preset <NAME>`, `--codec <MODE>`, `--signal <TYPE>`, `--transport <MODE>` (`wifi`, `usb_clean`, `usb_adb`, `bt`), `--secs <N>`, `--events`, `--dump-wav <PATH>`, `--csv`.
+Common flags: `--list`, `--preset <ID>` / `--scenario <ID>`, `--codec <MODE>`, `--signal <TYPE>`, `--transport <MODE>` (e.g. `wifi_clean`, `wifi_moderate`, `wifi_harsh`, `wifi_bt_a2dp_coex_torture`, `usb_clean`, `usb_coalesce_stall` — run `--list` for all 31 transports), `--bt-coex`, `--secs <N>`, `--events`, `--dump-wav <DIR>` (writes `ref.wav`, `out.wav`, `diff.wav` into `<DIR>`), `--csv` (single CSV summary row). Running `sim_probe` with no arguments prints help.
 
 ---
 
@@ -197,11 +197,14 @@ cargo test -p audioshare-sim-tests --test ci_quality_gate
 # Run strict clippy across all targets (0 warnings)
 cargo clippy --workspace --all-targets -- -D warnings
 
-# Run the 29-scenario Wi-Fi / BT / USB sim_probe CSV matrix
-cargo run --release -p audioshare-sim-tests --bin sim_probe
+# List all 29 sim_probe scenarios (use --scenario <ID> --csv to run a scenario)
+cargo run --release -p audioshare-sim-tests --bin sim_probe -- --list
 
 # Run Kani formal verification harnesses (56 proofs total across 4 crates; requires cargo-kani)
-cargo kani -p audioshare-protocol
+cargo kani -p audioshare-protocol      # 39 proofs
+cargo kani -p audioshare-host-engine   # 10 proofs
+cargo kani -p audioshare-client-engine #  5 proofs
+cargo kani -p audioshare-android-jni   #  2 proofs
 ```
 
 ---

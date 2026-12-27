@@ -1149,11 +1149,13 @@ impl AAudioInputGuard {
             AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_INPUT);
             AAudioStreamBuilder_setPerformanceMode(builder, perf_mode);
             AAudioStreamBuilder_setSharingMode(builder, sharing_mode);
-            if let Some(sym) =
-                aaudio_builder_symbol(b"AAudioStreamBuilder_setInputPreset\0")
-            {
-                let set_preset: SetI32Fn = core::mem::transmute(sym);
-                set_preset(builder, aaudio_input_preset_for_capture());
+            if perf_mode == AAUDIO_PERFORMANCE_MODE_LOW_LATENCY {
+                if let Some(sym) =
+                    aaudio_builder_symbol(b"AAudioStreamBuilder_setInputPreset\0")
+                {
+                    let set_preset: SetI32Fn = core::mem::transmute(sym);
+                    set_preset(builder, aaudio_input_preset_for_capture());
+                }
             }
             AAudioStreamBuilder_setSampleRate(builder, requested_rate);
             AAudioStreamBuilder_setChannelCount(builder, 1);

@@ -2874,7 +2874,13 @@ impl MicInputGainSmoother {
                     self.current_gain = self.target_gain;
                     self.step = 0.0;
                 } else {
-                    self.current_gain += self.step;
+                    let next = self.current_gain + self.step;
+                    if next == self.current_gain {
+                        self.current_gain = self.target_gain;
+                        self.step = 0.0;
+                    } else {
+                        self.current_gain = next;
+                    }
                 }
             } else {
                 self.current_gain = self.target_gain;
@@ -7198,5 +7204,21 @@ mod tests {
         assert_eq!(bad[2], 0.0);
         assert_eq!(bad[3], 16.0);
         assert_eq!(bad[4], -16.0);
+    }
+
+    #[test]
+    fn mic_input_gain_smoother_mid_ramp_reversal_never_stalls() {
+        let mut smoother = MicInputGainSmoother::new();
+        // Ramp 0 dB -> +20 dB for 211 frames (~8.9 dB), then retarget to +19 dB.
+        let mut part1 = vec![0.1f32; 211 * 2];
+        smoother.apply_in_place(&mut part1, 20);
+        let mut part2 = vec![0.1f32; 480 * 2];
+        smoother.apply_in_place(&mut part2, 19);
+        let expected = mic_input_gain_db_to_linear(19);
+        assert!(
+            (smoother.current_gain() - expected).abs() <= 1e-5,
+            "reversal must converge to {expected}, got {}",
+            smoother.current_gain()
+        );
     }
 }

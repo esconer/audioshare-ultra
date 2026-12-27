@@ -400,6 +400,12 @@ impl AudioShareApp {
             })
             .unwrap_or((false, false, 0));
         let host_live = self.host_engine.is_some();
+        if !capture_endpoint_missing {
+            self.no_audio_output_banner_dismissed = false;
+        }
+        if !os_output_muted {
+            self.os_output_muted_banner_dismissed = false;
+        }
         if should_show_no_audio_output_banner(
             host_live,
             self.use_test_tone,
@@ -1841,7 +1847,13 @@ impl AudioShareApp {
                                 let boost_resp = ui
                                     .add(boost_slider)
                                     .on_hover_text("Pre-RNNoise gain for quiet Android mics (0 = bypass). Lifts speech above the denoiser floor without clipping.");
-                                if boost_resp.changed() {
+                                if boost_resp.double_clicked() {
+                                    self.phone_rx_input_gain_db = 0;
+                                    if let Some(ref mic) = self.phone_mic_receiver {
+                                        mic.set_input_gain_db(0);
+                                    }
+                                    self.save_persistent_config();
+                                } else if boost_resp.changed() {
                                     self.phone_rx_input_gain_db = boost.clamp(
                                         MIC_INPUT_GAIN_MIN_DB as i32,
                                         MIC_INPUT_GAIN_MAX_DB as i32,
