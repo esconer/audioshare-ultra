@@ -2393,3 +2393,100 @@ mod w8_4_tests {
 }
 
 
+
+
+#[cfg(kani)]
+mod kani_exp_audio_peak {
+    use super::*;
+
+    #[kani::proof]
+    fn kani_post_stall_trim_slack_for_loss_bounds_and_ceiling() {
+        let target_buf: f32 = kani::any();
+        let pkt_subframes: u8 = kani::any();
+        let hal_burst_sf: f32 = kani::any();
+        let high_loss: bool = kani::any();
+
+        kani::assume(target_buf.is_finite() && target_buf >= 0.0 && target_buf <= 512.0);
+        kani::assume(hal_burst_sf.is_finite() && hal_burst_sf >= 0.0 && hal_burst_sf <= 128.0);
+
+        let pkt = pkt_subframes.max(1) as f32;
+        let max_over =
+            max_backlog_over_target_subframes(pkt_subframes).max(hal_burst_sf + pkt + 1.0);
+        let (keep_margin, trigger_extra) =
+            post_stall_trim_slack_for_loss(target_buf, pkt_subframes, hal_burst_sf, high_loss);
+
+        assert!(keep_margin.is_finite());
+        assert!(trigger_extra.is_finite());
+        assert!(keep_margin >= hal_burst_sf);
+        assert!(trigger_extra >= 3.0);
+        assert!(keep_margin + trigger_extra >= max_over + 3.0 - 1e-3);
+
+        if !high_loss || target_buf < DEEP_CUSHION_TRIM_THRESHOLD_SUBFRAMES {
+            assert!(keep_margin == max_over);
+            assert!(trigger_extra == 3.0);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn stub_cpuid_count(_leaf: u32, _sub_leaf: u32) -> std::arch::x86_64::CpuidResult {
+        std::arch::x86_64::CpuidResult {
+            eax: 0,
+            ebx: 0,
+            ecx: 0,
+            edx: 0,
+        }
+    }
+
+    #[kani::proof]
+    #[cfg_attr(
+        target_arch = "x86_64",
+        kani::stub(std::arch::x86_64::__cpuid_count, stub_cpuid_count)
+    )]
+    fn kani_clock_setpoint_anchor_invariants_and_reset() {
+        let mut anchor = ClockSetpointAnchor::default();
+        let init_anchor: f32 = kani::any();
+        let init_prev_raw: f32 = kani::any();
+        let init_pending: f32 = kani::any();
+        kani::assume(init_anchor.is_finite() && init_anchor >= 1.0 && init_anchor <= 200.0);
+        kani::assume(init_prev_raw.is_finite() && init_prev_raw >= 1.0 && init_prev_raw <= 200.0);
+        kani::assume(init_pending.is_finite() && init_pending >= 0.0 && init_pending < 0.5);
+
+        anchor.anchored = Some(init_anchor);
+        anchor.prev_raw = Some(init_prev_raw);
+        anchor.pending_drop_sf = init_pending;
+
+        let obs: f32 = kani::any();
+        let raw_setpoint: f32 = kani::any();
+        let base_setpoint: f32 = kani::any();
+        let wm_sf: f32 = kani::any();
+        let pkt_subframes: u8 = kani::any();
+        let hal_burst_sf: f32 = kani::any();
+        let group_sync_active: bool = kani::any();
+
+        kani::assume(obs.is_finite() && obs >= 0.0 && obs <= 250.0);
+        kani::assume(raw_setpoint.is_finite() && raw_setpoint >= 1.0 && raw_setpoint <= 200.0);
+        kani::assume(base_setpoint.is_finite() && base_setpoint >= 1.0 && base_setpoint <= 200.0);
+        kani::assume(wm_sf.is_finite() && wm_sf >= 1.0 && wm_sf <= 200.0);
+        kani::assume(hal_burst_sf.is_finite() && hal_burst_sf >= 0.0 && hal_burst_sf <= 64.0);
+
+        let sample = ClockAnchorSample {
+            obs,
+            raw_setpoint,
+            base_setpoint,
+            wm_sf,
+            pkt_subframes,
+            hal_burst_sf,
+            group_sync_active,
+        };
+        let mut resampler = ClockDriftResampler::new();
+        let out = anchor.update(sample, &mut resampler);
+
+        assert!(out.is_some());
+        let val = out.unwrap();
+        assert!(val.is_finite());
+        assert!(val >= 1.0);
+        assert!(anchor.pending_drop_sf.is_finite());
+        assert!(anchor.pending_drop_sf >= 0.0);
+        assert!(anchor.pending_drop_sf < 0.5);
+    }
+}

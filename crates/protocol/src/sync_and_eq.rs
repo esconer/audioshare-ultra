@@ -2769,15 +2769,49 @@ pub const MIC_INPUT_GAIN_MAX_DB: i8 = 24;
 /// Default pre-RNNoise virtual microphone input boost in dB.
 pub const MIC_INPUT_GAIN_DEFAULT_DB: i8 = 0;
 
+/// Precomputed linear gain table for `0..=24` dB (`10^(db/20)` rounded to nearest `f32`).
+/// Guarantees bit-exact cross-platform results with zero runtime `powf` overhead.
+const MIC_INPUT_GAIN_LINEAR_LUT: [f32; 25] = [
+    1.0, // +0 dB
+    1.1220185, // +1 dB
+    1.2589254, // +2 dB
+    1.412_537_6, // +3 dB
+    1.5848932, // +4 dB
+    1.7782794, // +5 dB
+    1.9952623, // +6 dB
+    2.2387211, // +7 dB
+    2.5118864, // +8 dB
+    2.818383, // +9 dB
+    3.1622777, // +10 dB
+    3.5481339, // +11 dB
+    3.9810717, // +12 dB
+    4.466836, // +13 dB
+    5.0118723, // +14 dB
+    5.623413, // +15 dB
+    6.309_573_7, // +16 dB
+    7.0794578, // +17 dB
+    7.943282, // +18 dB
+    8.912509, // +19 dB
+    10.0, // +20 dB
+    11.220_184, // +21 dB
+    12.589254, // +22 dB
+    14.125_376, // +23 dB
+    15.848932, // +24 dB
+];
+
 /// Convert a clamped pre-RNNoise mic input boost (`0..=24` dB) into a linear gain multiplier.
 /// Returns exact `1.0` when `db <= 0`.
 #[inline]
-pub fn mic_input_gain_db_to_linear(db: i8) -> f32 {
+pub const fn mic_input_gain_db_to_linear(db: i8) -> f32 {
     if db <= MIC_INPUT_GAIN_MIN_DB {
         return 1.0;
     }
-    let clamped = db.clamp(MIC_INPUT_GAIN_MIN_DB, MIC_INPUT_GAIN_MAX_DB);
-    10.0f32.powf((clamped as f32) / 20.0)
+    let clamped = if db > MIC_INPUT_GAIN_MAX_DB {
+        MIC_INPUT_GAIN_MAX_DB
+    } else {
+        db
+    };
+    MIC_INPUT_GAIN_LINEAR_LUT[clamped as usize]
 }
 
 /// Apply pre-RNNoise mic input boost in place.
@@ -7220,5 +7254,53 @@ mod tests {
             "reversal must converge to {expected}, got {}",
             smoother.current_gain()
         );
+    }
+}
+
+
+#[cfg(kani)]
+mod kani_mic_gain_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn kani_mic_input_gain_smoother_unity_noop_and_bounds() {
+        // Verify LUT monotonicity and bounds across all i8 inputs.
+        let db_a: i8 = kani::any();
+        let db_b: i8 = kani::any();
+        let ga = mic_input_gain_db_to_linear(db_a);
+        let gb = mic_input_gain_db_to_linear(db_b);
+        assert!(ga.is_finite() && ga >= 1.0 && ga <= 16.0);
+        if db_a <= db_b {
+            assert!(ga <= gb);
+        }
+
+        // Case A: target <= 0 dB at unity is bit-exact no-op (even for -0.0 and NaN).
+        let mut smoother = MicInputGainSmoother::new();
+        let s0 = f32::from_bits(kani::any());
+        let s1 = f32::from_bits(kani::any());
+        let mut buf = [s0, s1];
+        let db_noop: i8 = kani::any();
+        kani::assume(db_noop <= 0);
+        smoother.apply_in_place(&mut buf, db_noop);
+        assert!(buf[0].to_bits() == s0.to_bits());
+        assert!(buf[1].to_bits() == s1.to_bits());
+        assert!(smoother.current_gain() == 1.0);
+
+        // Case B: active ramp across ANY target_gain_db: i8 stays finite and clamped.
+        let cur: f32 = kani::any();
+        let tgt: f32 = kani::any();
+        let db_any: i8 = kani::any();
+        kani::assume(cur.is_finite() && cur > 1.0 + MicInputGainSmoother::UNITY_EPS && cur <= 16.0);
+        kani::assume(tgt.is_finite() && tgt >= 1.0 && tgt <= 16.0);
+        smoother.current_gain = cur;
+        smoother.target_gain = tgt;
+        smoother.step = (tgt - cur) / MicInputGainSmoother::RAMP_FRAMES;
+
+        let mut buf2 = [s0, s1];
+        smoother.apply_in_place(&mut buf2, db_any);
+        assert!(buf2[0].is_finite() && buf2[0] >= -16.0 && buf2[0] <= 16.0);
+        assert!(buf2[1].is_finite() && buf2[1] >= -16.0 && buf2[1] <= 16.0);
+        assert!(smoother.current_gain().is_finite());
+        assert!(smoother.current_gain() >= 1.0 && smoother.current_gain() <= 16.0);
     }
 }

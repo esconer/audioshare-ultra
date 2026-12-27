@@ -2447,3 +2447,77 @@ mod store_opus_primary_guard_tests {
         assert!(rx_usb.pll_freeze_until.is_none());
     }
 }
+
+
+#[cfg(kani)]
+mod kani_pll_freeze_proofs {
+    /// Pure `u64`-ms model mirroring `RxCore::arm_pll_freeze` / `clear_pll_freeze` /
+    /// `on_udp_rebind` (since `std::time::Instant` has no symbolic constructor in CBMC).
+    #[derive(Clone, Copy)]
+    struct PllFreezeModel {
+        until_ms: Option<u64>,
+        tier_ms: u64,
+        last_usb_ms: Option<u64>,
+    }
+
+    impl PllFreezeModel {
+        fn clear(&mut self) {
+            self.until_ms = None;
+            self.tier_ms = 0;
+        }
+        fn on_udp_rebind(&mut self) {
+            self.last_usb_ms = None;
+            self.clear();
+        }
+        fn arm(&mut self, now_ms: u64, duration_ms: u64) {
+            let expired_or_none = self.until_ms.is_none_or(|u| now_ms >= u);
+            if expired_or_none || duration_ms > self.tier_ms {
+                self.until_ms = Some(now_ms.saturating_add(duration_ms));
+                self.tier_ms = duration_ms;
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn kani_pll_freeze_tier_upgrade_no_slide_and_rebind_clear() {
+        let t0: u64 = kani::any();
+        let d1: u64 = kani::any();
+        let dt: u64 = kani::any();
+        let d2: u64 = kani::any();
+        kani::assume(t0 <= 1_000_000_000);
+        kani::assume(d1 >= 1 && d1 <= 60_000);
+        kani::assume(dt <= 120_000);
+        kani::assume(d2 >= 1 && d2 <= 60_000);
+
+        let mut m = PllFreezeModel {
+            until_ms: None,
+            tier_ms: 0,
+            last_usb_ms: Some(t0),
+        };
+
+        m.arm(t0, d1);
+        assert!(m.until_ms == Some(t0 + d1));
+        assert!(m.tier_ms == d1);
+
+        let t1 = t0 + dt;
+        let was_active = t1 < t0 + d1;
+        m.arm(t1, d2);
+
+        if was_active && d2 <= d1 {
+            assert!(m.until_ms == Some(t0 + d1));
+            assert!(m.tier_ms == d1);
+        } else if was_active && d2 > d1 {
+            assert!(m.until_ms == Some(t1 + d2));
+            assert!(m.tier_ms == d2);
+            assert!(t1 + d2 > t0 + d1);
+        } else {
+            assert!(m.until_ms == Some(t1 + d2));
+            assert!(m.tier_ms == d2);
+        }
+
+        m.on_udp_rebind();
+        assert!(m.until_ms.is_none());
+        assert!(m.tier_ms == 0);
+        assert!(m.last_usb_ms.is_none());
+    }
+}

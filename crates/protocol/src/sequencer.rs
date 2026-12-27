@@ -10660,3 +10660,42 @@ mod kani_proofs {
 }
 
 
+
+
+#[cfg(kani)]
+mod kani_post_plc_seam_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn kani_post_plc_tail_fade_and_splice_bounds() {
+        let tail_pos: u8 = kani::any();
+        kani::assume(tail_pos > 0 && (tail_pos as usize) < CROSSFADE_32_COS_DOWN_LUT.len());
+        let pos = tail_pos as usize;
+        let rem = CROSSFADE_32_COS_DOWN_LUT.len() - pos;
+        assert!(rem >= 1 && rem < CROSSFADE_32_COS_DOWN_LUT.len());
+        assert!((rem - 1) * 2 + 1 < SUBFRAME_STEREO_SAMPLES);
+
+        let scan_start = rem;
+        let k: usize = kani::any();
+        kani::assume(k >= scan_start && k < SUBFRAME_FRAMES);
+        let n = CROSSFADE_32_COS_DOWN_LUT.len().min(SUBFRAME_FRAMES - k);
+        assert!(n >= 1 && n <= CROSSFADE_32_COS_DOWN_LUT.len());
+        assert!((k + n - 1) * 2 + 1 < SUBFRAME_STEREO_SAMPLES);
+        if n < CROSSFADE_32_COS_DOWN_LUT.len() {
+            assert!(n <= u8::MAX as usize);
+            assert!((n as u8) as usize == n);
+        }
+
+        let anchor: f32 = kani::any();
+        let sample: f32 = kani::any();
+        let w_idx: usize = kani::any();
+        kani::assume(w_idx < CROSSFADE_32_COS_DOWN_LUT.len());
+        kani::assume(anchor.is_finite() && anchor >= -1.0e6 && anchor <= 1.0e6);
+        kani::assume(sample.is_finite() && sample >= -1.0e6 && sample <= 1.0e6);
+        let w = CROSSFADE_32_COS_DOWN_LUT[w_idx];
+        assert!(w >= 0.0 && w <= 1.0);
+        let blended = anchor * w + sample * (1.0 - w);
+        assert!(blended.is_finite());
+        assert!(blended >= -1.0001e6 && blended <= 1.0001e6);
+    }
+}

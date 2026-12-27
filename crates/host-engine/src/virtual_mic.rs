@@ -6189,3 +6189,24 @@ mod kani_proofs {
     }
 }
 
+
+
+#[cfg(kani)]
+mod kani_soft_limiter_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn kani_soft_limit_pre_rnnoise_nonfinite_and_knee_identity() {
+        let bits: u32 = kani::any();
+        let s = f32::from_bits(bits);
+        kani::assume(!s.is_finite() || s.abs() <= PRE_RNNOISE_SOFT_KNEE);
+        let mut buf = [s];
+        soft_limit_pre_rnnoise_in_place(&mut buf);
+        if !s.is_finite() {
+            assert!(buf[0].to_bits() == 0.0f32.to_bits());
+        } else {
+            assert!(buf[0].to_bits() == s.to_bits());
+            assert!(buf[0].is_finite() && buf[0] >= -1.0 && buf[0] <= 1.0);
+        }
+    }
+}
