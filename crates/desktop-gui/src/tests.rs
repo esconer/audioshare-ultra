@@ -3308,6 +3308,35 @@ fn test_vbcable_onboarding_card_gating_and_dismiss() {
 }
 
 #[test]
+fn test_no_audio_output_and_muted_banner_gating_and_dismiss() {
+    // No-audio-output banner: shown only when live, not test tone, missing endpoint, and not dismissed.
+    assert!(!should_show_no_audio_output_banner(false, false, true, false));
+    assert!(!should_show_no_audio_output_banner(true, true, true, false));
+    assert!(!should_show_no_audio_output_banner(true, false, false, false));
+    assert!(should_show_no_audio_output_banner(true, false, true, false));
+    assert!(!should_show_no_audio_output_banner(true, false, true, true));
+
+    let win_no_out = format_no_audio_output_banner(true);
+    assert!(win_no_out.contains("CABLE Input"));
+    let lin_no_out = format_no_audio_output_banner(false);
+    assert!(lin_no_out.contains("Virtual Speaker"));
+
+    // Muted-output banner: only when live, endpoint exists, muted, silent VU, and not dismissed.
+    assert!(!should_show_os_output_muted_banner(false, false, false, true, 0, false));
+    assert!(!should_show_os_output_muted_banner(true, true, false, true, 0, false));
+    assert!(!should_show_os_output_muted_banner(true, false, true, true, 0, false));
+    assert!(!should_show_os_output_muted_banner(true, false, false, false, 0, false));
+    assert!(!should_show_os_output_muted_banner(true, false, false, true, 12, false));
+    assert!(should_show_os_output_muted_banner(true, false, false, true, 0, false));
+    assert!(!should_show_os_output_muted_banner(true, false, false, true, 0, true));
+
+    let win_muted = format_os_output_muted_banner(true);
+    assert!(win_muted.contains("CABLE Input"));
+    let lin_muted = format_os_output_muted_banner(false);
+    assert!(lin_muted.contains("Virtual Speaker"));
+}
+
+#[test]
 fn test_cinematic_lipsync_opt_in_default_off_and_persistence_round_trip() {
     let mut app = AudioShareApp::test_instance();
     assert!(!app.enable_media_lipsync_server);

@@ -3040,7 +3040,8 @@ impl HostVolumeMonitor {
                 .spawn(move || {
                     let mut last_os_volume: Option<u8> = None;
                     let sync_volume = || {
-                        if let Some(volume) = read_linux_master_volume(&run_clone) {
+                        if let Some((volume, muted)) = read_linux_master_volume_and_mute(&run_clone) {
+                            telemetry.os_output_muted.store(muted, Ordering::Relaxed);
                             // Only overwrite the telemetry when the OS value
                             // itself changed. A GUI slider adjustment therefore
                             // persists until the user actually presses a system
@@ -3193,7 +3194,7 @@ fn run_linux_volume_subscribe_loop<FSpawn, FSync>(
 }
 
 #[cfg(target_os = "linux")]
-fn read_linux_master_volume(running: &AtomicBool) -> Option<u8> {
+fn read_linux_master_volume_and_mute(running: &AtomicBool) -> Option<(u8, bool)> {
     let mute = pactl_output_with_timeout(
         &["get-sink-mute", "@DEFAULT_SINK@"],
         Duration::from_millis(500),
@@ -3206,7 +3207,7 @@ fn read_linux_master_volume(running: &AtomicBool) -> Option<u8> {
         .to_ascii_lowercase()
         .contains("yes");
     if muted {
-        return Some(0);
+        return Some((0, true));
     }
 
     let volume = pactl_output_with_timeout(
@@ -3217,7 +3218,7 @@ fn read_linux_master_volume(running: &AtomicBool) -> Option<u8> {
     if !volume.status.success() {
         return None;
     }
-    parse_pactl_volume_percent(&String::from_utf8_lossy(&volume.stdout))
+    parse_pactl_volume_percent(&String::from_utf8_lossy(&volume.stdout)).map(|v| (v, false))
 }
 
 /// Zero-dependency Windows CoreAudio COM monitor for master speaker volume.
@@ -3357,69 +3358,93 @@ fn run_windows_volume_monitor(telemetry: &HostTelemetry, running: &AtomicBool) {
         let mut enumerator: *mut IMMDeviceEnumerator = core::ptr::null_mut();
         let mut was_mirroring = false;
         let mut last_os_volume: Option<u8> = None;
+        let mut health_poll_tick: u32 = 0;
+
+        let poll_endpoint = |com_init: &mut Option<ComInit>,
+                             enumerator: &mut *mut IMMDeviceEnumerator| {
+            if com_init.is_none() {
+                *com_init = Some(ComInit::new());
+            }
+            if enumerator.is_null() {
+                if CoCreateInstance(
+                    &CLSID_MMDEVICE_ENUMERATOR,
+                    core::ptr::null_mut(),
+                    1, // CLSCTX_INPROC_SERVER
+                    &IID_IMMDEVICE_ENUMERATOR,
+                    enumerator as *mut _ as *mut *mut c_void,
+                ) < 0
+                    || enumerator.is_null()
+                {
+                    *enumerator = core::ptr::null_mut();
+                    return None;
+                }
+            }
+
+            let mut device: *mut IMMDevice = core::ptr::null_mut();
+            let hr_dev = ((*(*(*enumerator)).lp_vtbl).get_default_audio_endpoint)(
+                *enumerator,
+                0, // eRender
+                0, // eConsole
+                &mut device,
+            );
+            if hr_dev < 0 || device.is_null() {
+                telemetry
+                    .capture_endpoint_missing
+                    .store(true, Ordering::Relaxed);
+                telemetry.os_output_muted.store(false, Ordering::Relaxed);
+                return None;
+            }
+            let mut ep_vol: *mut IAudioEndpointVolume = core::ptr::null_mut();
+            let hr_act = ((*(*device).lp_vtbl).activate)(
+                device,
+                &IID_IAUDIO_ENDPOINT_VOLUME,
+                1,
+                core::ptr::null(),
+                &mut ep_vol,
+            );
+            ((*(*device).lp_vtbl).release)(device);
+            if hr_act < 0 || ep_vol.is_null() {
+                return None;
+            }
+            let mut muted: i32 = 0;
+            let mut scalar: f32 = 1.0;
+            let ok_mute = ((*(*ep_vol).lp_vtbl).get_mute)(ep_vol, &mut muted) >= 0;
+            let ok_vol =
+                ((*(*ep_vol).lp_vtbl).get_master_volume_level_scalar)(ep_vol, &mut scalar) >= 0;
+            ((*(*ep_vol).lp_vtbl).release)(ep_vol);
+            if ok_mute {
+                telemetry
+                    .os_output_muted
+                    .store(muted != 0, Ordering::Relaxed);
+            }
+            if ok_mute && muted != 0 {
+                Some(0u8)
+            } else if ok_vol && scalar.is_finite() {
+                Some((scalar.clamp(0.0, 1.0) * 100.0).round() as u8)
+            } else {
+                None
+            }
+        };
 
         while running.load(Ordering::Relaxed) {
+            let mut polled_this_tick = false;
             apply_windows_volume_mirror_step(
                 telemetry,
                 &mut was_mirroring,
                 &mut last_os_volume,
                 || {
-                    if com_init.is_none() {
-                        com_init = Some(ComInit::new());
-                    }
-                    if enumerator.is_null() {
-                        if CoCreateInstance(
-                            &CLSID_MMDEVICE_ENUMERATOR,
-                            core::ptr::null_mut(),
-                            1, // CLSCTX_INPROC_SERVER
-                            &IID_IMMDEVICE_ENUMERATOR,
-                            &mut enumerator as *mut _ as *mut *mut c_void,
-                        ) < 0
-                            || enumerator.is_null()
-                        {
-                            enumerator = core::ptr::null_mut();
-                            return None;
-                        }
-                    }
-
-                    let mut device: *mut IMMDevice = core::ptr::null_mut();
-                    let hr_dev = ((*(*enumerator).lp_vtbl).get_default_audio_endpoint)(
-                        enumerator,
-                        0, // eRender
-                        0, // eConsole
-                        &mut device,
-                    );
-                    if hr_dev < 0 || device.is_null() {
-                        return None;
-                    }
-                    let mut ep_vol: *mut IAudioEndpointVolume = core::ptr::null_mut();
-                    let hr_act = ((*(*device).lp_vtbl).activate)(
-                        device,
-                        &IID_IAUDIO_ENDPOINT_VOLUME,
-                        1,
-                        core::ptr::null(),
-                        &mut ep_vol,
-                    );
-                    ((*(*device).lp_vtbl).release)(device);
-                    if hr_act < 0 || ep_vol.is_null() {
-                        return None;
-                    }
-                    let mut muted: i32 = 0;
-                    let mut scalar: f32 = 1.0;
-                    let ok_mute = ((*(*ep_vol).lp_vtbl).get_mute)(ep_vol, &mut muted) >= 0;
-                    let ok_vol =
-                        ((*(*ep_vol).lp_vtbl).get_master_volume_level_scalar)(ep_vol, &mut scalar)
-                            >= 0;
-                    ((*(*ep_vol).lp_vtbl).release)(ep_vol);
-                    if ok_mute && muted != 0 {
-                        Some(0u8)
-                    } else if ok_vol && scalar.is_finite() {
-                        Some((scalar.clamp(0.0, 1.0) * 100.0).round() as u8)
-                    } else {
-                        None
-                    }
+                    polled_this_tick = true;
+                    poll_endpoint(&mut com_init, &mut enumerator)
                 },
             );
+            // Even when opt-in volume mirroring is OFF, poll endpoint existence
+            // and master mute every ~1.5 s so the GUI can warn about unplugged
+            // speakers or a muted Windows master endpoint without modifying
+            // `telemetry.host_volume`.
+            if !polled_this_tick && health_poll_tick.is_multiple_of(3) {
+                let _ = poll_endpoint(&mut com_init, &mut enumerator);
+            }
+            health_poll_tick = health_poll_tick.wrapping_add(1);
             sleep_interruptible(Duration::from_millis(500));
         }
 

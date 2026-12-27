@@ -258,6 +258,56 @@ pub(crate) fn should_show_vbcable_onboarding_card(
     !dismissed && (virtual_mic_mode || is_vbcable_missing_or_open_error(phone_rx_status))
 }
 
+/// Show the closeable no-audio-output banner when the host is live (not using
+/// the built-in test tone), the OS reports no active playback/capture endpoint,
+/// and the user has not dismissed the banner.
+pub(crate) fn should_show_no_audio_output_banner(
+    host_live: bool,
+    use_test_tone: bool,
+    capture_endpoint_missing: bool,
+    dismissed: bool,
+) -> bool {
+    host_live && !use_test_tone && capture_endpoint_missing && !dismissed
+}
+
+/// Actionable guidance when a PC has no active audio output endpoint (for
+/// example, a Windows desktop with no speakers or headphones plugged in).
+pub(crate) fn format_no_audio_output_banner(is_windows: bool) -> &'static str {
+    if is_windows {
+        "No active Windows audio output device detected (no speakers/headphones plugged in). Plug in an AUX/headphone/HDMI output, or install free VB-Audio Virtual Cable and set 'CABLE Input' as your default playback device."
+    } else {
+        "No active Linux audio output sink detected. Enable Virtual Speaker in AudioShare Ultra to create a PipeWire/PulseAudio virtual sink with no speakers attached."
+    }
+}
+
+/// Show the closeable PC-muted warning banner only when the host is live, an
+/// endpoint exists, the OS master output is muted, captured audio is currently
+/// silent (`host_vu_peak_pct == 0`), and the user has not dismissed the banner.
+pub(crate) fn should_show_os_output_muted_banner(
+    host_live: bool,
+    use_test_tone: bool,
+    capture_endpoint_missing: bool,
+    os_output_muted: bool,
+    host_vu_peak_pct: u8,
+    dismissed: bool,
+) -> bool {
+    host_live
+        && !use_test_tone
+        && !capture_endpoint_missing
+        && os_output_muted
+        && host_vu_peak_pct == 0
+        && !dismissed
+}
+
+/// Actionable guidance when the PC master output is muted while streaming.
+pub(crate) fn format_os_output_muted_banner(is_windows: bool) -> &'static str {
+    if is_windows {
+        "PC audio output is muted — some Windows audio drivers also mute loopback capture. Unmute Windows sound (or route playback to VB-Cable 'CABLE Input') if your phone hears silence."
+    } else {
+        "PC default audio sink is muted — unmute it or enable Virtual Speaker if your phone hears silence."
+    }
+}
+
 /// Plain-English host banner distinguishing physical Bluetooth radio or phone
 /// Dolby/hardware DSP delay from Wi-Fi network latency.
 pub(crate) fn format_host_hardware_delay_banner(

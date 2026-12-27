@@ -7045,3 +7045,19 @@ fn gs1_host_telemetry_downstream_hysteresis_and_unfiltered_bt_parity() {
     assert_eq!(fused_tel.max_client_bt_delay_ms.load(Ordering::Relaxed), 0);
 }
 
+#[test]
+fn test_missing_capture_endpoint_error_and_telemetry_defaults() {
+    let t = HostTelemetry::new();
+    assert!(!t.capture_endpoint_missing.load(Ordering::Relaxed));
+    assert!(!t.os_output_muted.load(Ordering::Relaxed));
+
+    assert!(is_missing_capture_endpoint_error(
+        "No Windows audio output endpoint found"
+    ));
+    assert!(is_missing_capture_endpoint_error(
+        "No Linux audio capture endpoint found"
+    ));
+    assert!(!is_missing_capture_endpoint_error(
+        "Output config error: device busy"
+    ));
+}

@@ -774,7 +774,7 @@ pub fn dismissible_warning_banner(ui: &mut egui::Ui, dark_mode: bool, text: &str
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
-                let text_w = (ui.available_width() - 74.0).max(120.0);
+                let text_w = (ui.available_width() - 32.0).max(120.0);
                 ui.allocate_ui_with_layout(
                     egui::vec2(text_w, 0.0),
                     egui::Layout::top_down(egui::Align::Min),
@@ -788,7 +788,11 @@ pub fn dismissible_warning_banner(ui: &mut egui::Ui, dark_mode: bool, text: &str
                     },
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Dismiss").clicked() {
+                    if ui
+                        .small_button("×")
+                        .on_hover_text("Dismiss banner")
+                        .clicked()
+                    {
                         dismissed = true;
                     }
                 });

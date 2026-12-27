@@ -322,6 +322,14 @@ pub struct HostTelemetry {
     /// Used alongside [`Self::volume_mirror_enabled`] to gate Windows OS
     /// volume mirroring.
     pub virtual_speaker_active: AtomicBool,
+    /// True when loopback capture cannot open an active OS playback/capture
+    /// endpoint (e.g. a Windows PC with no speakers, headphones, or HDMI
+    /// audio monitor connected). Cleared automatically once capture binds.
+    pub capture_endpoint_missing: AtomicBool,
+    /// True when the OS default playback endpoint is currently muted.
+    /// Some Realtek/OEM Windows drivers mute WASAPI loopback together with
+    /// the master speaker endpoint.
+    pub os_output_muted: AtomicBool,
     /// Primary LAN NIC MAC address (`AA:BB:CC:DD:EE:FF`) detected for
     /// Wake-on-LAN advertisement and QR/GUI display, if available.
     pub(crate) host_mac_address: Mutex<Option<String>>,
@@ -413,6 +421,8 @@ impl Default for HostTelemetry {
             volume_mirror_enabled: AtomicBool::new(false),
             volume_mirror_resync_needed: AtomicBool::new(false),
             virtual_speaker_active: AtomicBool::new(false),
+            capture_endpoint_missing: AtomicBool::new(false),
+            os_output_muted: AtomicBool::new(false),
             host_mac_address: Mutex::new(None),
             now_playing: Mutex::new(None),
             now_playing_version: AtomicU64::new(0),

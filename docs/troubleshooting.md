@@ -174,7 +174,19 @@ When you hear silence, wrong-channel audio, crackles, or distortion, use the bui
 
 ---
 
-## 12. Android Per-App Audio Capture Outputs Silence
+## 12. No Sound on PCs Without Speakers or Headphones Connected (Headless / Muted Output)
+
+**Symptom:** Your phone connects cleanly, but no audio comes out until you plug an AUX cable, headphones, or speakers into the PC—or Windows shows a muted / red `×` speaker icon.
+
+- **Why it happens (Windows):** When nothing is plugged into the 3.5 mm jack (and no HDMI/DisplayPort audio monitor is active), Realtek/motherboard jack-sense marks the analog output as **Not plugged in**, leaving Windows with **zero active playback endpoints**. Windows apps cannot render audio without an active playback device, and WASAPI loopback has nothing to capture. AudioShare Ultra shows a closeable (`×`) warning banner when this happens.
+- **Best no-cable Windows fix (VB-Cable):** Install free, Microsoft-signed [VB-Audio Virtual Cable](https://vb-audio.com/Cable/) and set **CABLE Input** as your Windows default playback device. AudioShare Ultra's WASAPI loopback captures `CABLE Input` with zero physical speakers attached and keeps the PC physically silent.
+- **Quick Windows hardware workarounds:** Plug in any 3.5 mm AUX cable, headphones, or dummy plug; switch the Windows default playback device to an HDMI/DisplayPort monitor; or disable **Front Panel Jack Detection** in Realtek Audio Console if your motherboard supports it.
+- **Check Windows master mute:** Some Realtek/OEM audio drivers mute WASAPI loopback together with the Windows master speaker mute. If AudioShare Ultra shows the closeable (`×`) **PC audio output is muted** banner while you hear silence, unmute Windows sound or route playback to **VB-Cable (`CABLE Input`)**.
+- **Linux (PipeWire / PulseAudio):** Enable **Virtual Speaker** (`--virtual-speaker`) in AudioShare Ultra to create a native `AudioShare_Ultra` null-sink—no physical speakers or AUX cable required.
+
+---
+
+## 13. Android Per-App Audio Capture Outputs Silence
 
 **Symptom:** **Phone Media & Party Mode** streams silence for a selected app on Android 10+ (API 29+).
 

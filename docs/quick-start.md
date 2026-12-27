@@ -84,6 +84,10 @@ Need manual control beyond the three presets? Select a specific `QualityProfile`
 
 ---
 
+> **PC with no speakers or headphones plugged in?** Windows requires at least one active playback endpoint to render audio. On a headless Windows PC (or one with nothing plugged into the 3.5 mm jack), either plug in an AUX/headphone/HDMI output or install free [VB-Audio Virtual Cable](https://vb-audio.com/Cable/) and set **CABLE Input** as Windows' default playback device. On Linux, simply enable **Virtual Speaker** (`--virtual-speaker`). See [Troubleshooting](troubleshooting.md) for details.
+
+---
+
 ## 5. Use Android Phone as a PC Microphone (Phone → PC)
 
 Use your Android phone as a wireless or USB PC microphone in Discord, Zoom, OBS, Google Meet, or Teams over UDP port `65532`, with built-in **RNNoise** (`nnnoiseless`) denoising, click-free **Push-to-Talk (PTT)**, and **`<10 ms` Android mic sidetone** (local voice monitoring with mandatory headset feedback lockout).

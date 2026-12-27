@@ -23,8 +23,10 @@ use super::state::{
 use super::state::{
     format_host_hardware_delay_banner,
     format_host_rejected_handshake_banner, format_legacy_v2_mismatch_banner,
+    format_no_audio_output_banner, format_os_output_muted_banner,
     format_phone_mic_auth_banner, format_web_listener_client_count,
-    is_sonar_probe_ready, should_recommend_group_sync, should_show_ap_isolation_hint, ActiveModal,
+    is_sonar_probe_ready, should_recommend_group_sync, should_show_ap_isolation_hint,
+    should_show_no_audio_output_banner, should_show_os_output_muted_banner, ActiveModal,
     WorkspaceTab, DEFAULT_GROUP_SYNC_TRIM_MS,
 };
 use super::ui_widgets as uw;
@@ -385,10 +387,49 @@ impl AudioShareApp {
             }
         }
 
-        // Windows Firewall & Virtual Speaker banners
+        // Closeable No-Audio-Output & PC-Muted banners
+        let (capture_endpoint_missing, os_output_muted, host_vu_peak) = self
+            .host_engine
+            .as_ref()
+            .map(|h| {
+                (
+                    h.telemetry.capture_endpoint_missing.load(Ordering::Relaxed),
+                    h.telemetry.os_output_muted.load(Ordering::Relaxed),
+                    h.telemetry.host_vu_peak_pct.load(Ordering::Relaxed),
+                )
+            })
+            .unwrap_or((false, false, 0));
+        let host_live = self.host_engine.is_some();
+        if should_show_no_audio_output_banner(
+            host_live,
+            self.use_test_tone,
+            capture_endpoint_missing,
+            self.no_audio_output_banner_dismissed,
+        ) {
+            ui.add_space(6.0);
+            let msg = format_no_audio_output_banner(cfg!(target_os = "windows"));
+            if uw::dismissible_warning_banner(ui, dark, msg) {
+                self.no_audio_output_banner_dismissed = true;
+            }
+        } else if should_show_os_output_muted_banner(
+            host_live,
+            self.use_test_tone,
+            capture_endpoint_missing,
+            os_output_muted,
+            host_vu_peak,
+            self.os_output_muted_banner_dismissed,
+        ) {
+            ui.add_space(6.0);
+            let msg = format_os_output_muted_banner(cfg!(target_os = "windows"));
+            if uw::dismissible_warning_banner(ui, dark, msg) {
+                self.os_output_muted_banner_dismissed = true;
+            }
+        }
+
+        // Windows Firewall banner (closeable with ×)
         #[cfg(target_os = "windows")]
         {
-            if !self.windows_firewall_ok {
+            if !self.windows_firewall_ok && !self.firewall_banner_dismissed {
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     uw::status_pill(
@@ -408,6 +449,13 @@ impl AudioShareApp {
                     {
                         let ctx = ui.ctx().clone();
                         self.dispatch_open_firewall(&ctx);
+                    }
+                    if ui
+                        .small_button("×")
+                        .on_hover_text("Dismiss firewall warning")
+                        .clicked()
+                    {
+                        self.firewall_banner_dismissed = true;
                     }
                 });
             }

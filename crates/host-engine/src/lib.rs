@@ -705,6 +705,8 @@ impl HostEngine {
             volume_mirror_enabled: AtomicBool::new(false),
             volume_mirror_resync_needed: AtomicBool::new(false),
             virtual_speaker_active: AtomicBool::new(false),
+            capture_endpoint_missing: AtomicBool::new(false),
+            os_output_muted: AtomicBool::new(false),
             host_mac_address: Mutex::new(discovery_and_os::detect_primary_mac_address()),
             now_playing: Mutex::new(None),
             now_playing_version: AtomicU64::new(0),
@@ -1415,9 +1417,16 @@ impl HostEngine {
             ) {
                 Ok(stream) => {
                     *last_loopback_err.borrow_mut() = None;
+                    telemetry
+                        .capture_endpoint_missing
+                        .store(false, Ordering::Relaxed);
                     Some(stream)
                 }
                 Err(err) => {
+                    telemetry.capture_endpoint_missing.store(
+                        is_missing_capture_endpoint_error(&err),
+                        Ordering::Relaxed,
+                    );
                     let mut prev = last_loopback_err.borrow_mut();
                     if prev.as_deref() != Some(err.as_str()) {
                         audioshare_protocol::diagnostics::warn(
@@ -4877,6 +4886,15 @@ mod kani_n3_context_power {
             assert!(gated_depth == 1 || gated_depth == 2 || gated_depth == 4);
         }
     }
+}
+
+/// Returns true when a loopback-capture error indicates that the OS has no
+/// active playback/capture endpoint (for example, a Windows PC with no
+/// headphones, speakers, or HDMI audio monitor connected).
+pub(crate) fn is_missing_capture_endpoint_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("no windows audio output endpoint")
+        || lower.contains("no linux audio capture endpoint")
 }
 
 #[cfg(test)]

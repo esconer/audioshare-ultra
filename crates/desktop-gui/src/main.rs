@@ -314,6 +314,10 @@ struct AudioShareApp {
     vbcable_card_dismissed: bool,
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     bt_lipsync_card_dismissed: bool,
+    no_audio_output_banner_dismissed: bool,
+    os_output_muted_banner_dismissed: bool,
+    #[cfg(target_os = "windows")]
+    firewall_banner_dismissed: bool,
     tray: TrayController,
     window_visible: bool,
     pre_mute_host_volume: u8,
@@ -512,6 +516,10 @@ impl AudioShareApp {
             selected_vbcable_output: None,
             vbcable_card_dismissed: false,
             bt_lipsync_card_dismissed: false,
+            no_audio_output_banner_dismissed: false,
+            os_output_muted_banner_dismissed: false,
+            #[cfg(target_os = "windows")]
+            firewall_banner_dismissed: false,
             tray: TrayController::noop(),
             window_visible: true,
             pre_mute_host_volume: 100,
@@ -755,6 +763,8 @@ impl AudioShareApp {
             host.stop();
             self.web_listener_port = None;
             self.bt_lipsync_card_dismissed = false;
+            self.no_audio_output_banner_dismissed = false;
+            self.os_output_muted_banner_dismissed = false;
             if self.lipsync_tracker.should_apply(0) {
                 apply_automatic_video_lipsync_offset_ms(0);
             }
