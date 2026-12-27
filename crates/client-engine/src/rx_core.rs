@@ -296,6 +296,7 @@ pub struct RxCore {
     pub clean_recovery_windows: u16,
     pub clean_recovery_trim_until: Option<Instant>,
     pub pll_freeze_until: Option<Instant>,
+    pll_freeze_tier_ms: u64,
     pub backwards_resync_candidate: Option<(u16, u16)>,
 
     pub stream_initialized: bool,
@@ -376,6 +377,7 @@ impl RxCore {
             clean_recovery_windows: 0,
             clean_recovery_trim_until: None,
             pll_freeze_until: None,
+            pll_freeze_tier_ms: 0,
             backwards_resync_candidate: None,
 
             stream_initialized: false,
@@ -407,7 +409,7 @@ impl RxCore {
         self.resampler.reset_clock_controller();
         self.clock_anchor.reset();
         self.clock_pause_tracker.reset();
-        self.pll_freeze_until = None;
+        self.clear_pll_freeze();
     }
 
     /// Prepare stream state immediately before reopening an audio output device.
@@ -424,7 +426,7 @@ impl RxCore {
     pub fn finish_output_reopen(&mut self) -> bool {
         self.clock_anchor.reset();
         self.clock_pause_tracker.reset();
-        self.pll_freeze_until = None;
+        self.clear_pll_freeze();
         self.last_usb_packet_instant = None;
         self.loss_window.reset();
         self.owd_tracker.reset();
@@ -464,7 +466,7 @@ impl RxCore {
                 self.scan_shield_clean_windows = 0;
                 self.last_spike_instant = None;
                 self.clean_recovery_trim_until = None;
-                self.pll_freeze_until = None;
+                self.clear_pll_freeze();
                 self.medium_blackout_relock_until = None;
                 self.medium_blackout_relock_cooldown_until = None;
                 self.pre_blackout_scan_shield_active = false;
@@ -484,7 +486,7 @@ impl RxCore {
         self.scan_shield_clean_windows = 0;
         self.last_spike_instant = None;
         self.clean_recovery_trim_until = None;
-        self.pll_freeze_until = None;
+        self.clear_pll_freeze();
         self.medium_blackout_relock_until = None;
         self.medium_blackout_relock_cooldown_until = None;
         self.pre_blackout_scan_shield_active = false;
@@ -662,7 +664,7 @@ impl RxCore {
         self.last_plc_emit = None;
         self.consecutive_empty_ticks = 0;
         self.clean_recovery_trim_until = None;
-        self.pll_freeze_until = None;
+        self.clear_pll_freeze();
         self.medium_blackout_relock_until = None;
         self.pre_blackout_scan_shield_active = false;
         self.backwards_resync_candidate = None;
@@ -719,6 +721,7 @@ impl RxCore {
             self.last_usb_packet_instant = Some(now);
             stall
         } else {
+            self.last_usb_packet_instant = None;
             false
         };
         if !apply_per_packet_cushion {
@@ -1301,9 +1304,26 @@ impl RxCore {
     /// on non-BT `ScanShield` / `LiveJump` transitions so the PLL re-locks
     /// quickly after transient Wi-Fi spikes.
     #[inline]
+    pub(crate) fn clear_pll_freeze(&mut self) {
+        self.pll_freeze_until = None;
+        self.pll_freeze_tier_ms = 0;
+    }
+
+    /// Clear link-scoped timing and PLL freeze state after a UDP socket rebind
+    /// or USB/Wi-Fi handoff so pre-rebind timestamps never trip `usb_gap_stall`
+    /// and a prior link's freeze window never leaks onto the new transport.
+    #[inline]
+    pub(crate) fn on_udp_rebind(&mut self) {
+        self.last_usb_packet_instant = None;
+        self.clear_pll_freeze();
+    }
+
+    #[inline]
     fn arm_pll_freeze(&mut self, now: Instant, duration_ms: u64) {
-        if self.pll_freeze_until.is_none_or(|u| now >= u) {
+        let expired_or_none = self.pll_freeze_until.is_none_or(|u| now >= u);
+        if expired_or_none || duration_ms > self.pll_freeze_tier_ms {
             self.pll_freeze_until = Some(now + Duration::from_millis(duration_ms));
+            self.pll_freeze_tier_ms = duration_ms;
         }
     }
 
@@ -1738,7 +1758,7 @@ impl RxCore {
         self.usb_clean_boot = false;
         self.clean_recovery_windows = 0;
         self.clean_recovery_trim_until = None;
-        self.pll_freeze_until = None;
+        self.clear_pll_freeze();
         self.medium_blackout_relock_until = None;
         self.pre_blackout_scan_shield_active = false;
         self.last_audio_rx_instant = None;
@@ -1945,7 +1965,7 @@ impl RxCore {
             if now < freeze_until {
                 true
             } else {
-                self.pll_freeze_until = None;
+                self.clear_pll_freeze();
                 false
             }
         } else {
@@ -2200,6 +2220,84 @@ mod store_opus_primary_guard_tests {
         rx5.complete_plc_burst_resync();
         assert_eq!(rx5.clean_recovery_trim_until, None);
         assert_eq!(rx5.pll_freeze_until, None);
+    }
+
+    #[test]
+    fn arm_pll_freeze_upgrades_shorter_tier_without_sliding_same_tier() {
+        let t0 = Instant::now();
+        let mut rx = RxCore::new(RxCoreConfig::production(4.0, false), 48_000, t0);
+
+        // Arm 150 ms tier.
+        rx.arm_pll_freeze(t0, 150);
+        let d150 = t0 + Duration::from_millis(150);
+        assert_eq!(rx.pll_freeze_until, Some(d150));
+
+        // Repeated 150 ms call inside window must not slide.
+        rx.arm_pll_freeze(t0 + Duration::from_millis(40), 150);
+        assert_eq!(rx.pll_freeze_until, Some(d150));
+
+        // Higher 600 ms tier (e.g. BacklogTrim) must upgrade active 150 ms freeze.
+        let t1 = t0 + Duration::from_millis(50);
+        rx.arm_pll_freeze(t1, 600);
+        let d600 = t1 + Duration::from_millis(600);
+        assert_eq!(rx.pll_freeze_until, Some(d600));
+
+        // Repeated 600 ms call must not slide.
+        rx.arm_pll_freeze(t1 + Duration::from_millis(80), 600);
+        assert_eq!(rx.pll_freeze_until, Some(d600));
+
+        // Shorter 150 ms call must never shrink an active 600 ms freeze.
+        rx.arm_pll_freeze(t1 + Duration::from_millis(90), 150);
+        assert_eq!(rx.pll_freeze_until, Some(d600));
+
+        // After expiry, 150 ms can arm again cleanly.
+        let t2 = d600 + Duration::from_millis(1);
+        rx.arm_pll_freeze(t2, 150);
+        assert_eq!(rx.pll_freeze_until, Some(t2 + Duration::from_millis(150)));
+    }
+
+    #[test]
+    fn udp_rebind_and_wifi_switch_clear_stale_usb_instant_and_pll_freeze() {
+        let t0 = Instant::now();
+        let mut rx = RxCore::new(RxCoreConfig::production(4.0, true), 48_000, t0);
+        rx.usb_link = true;
+        rx.usb_clean_boot = true;
+        let _ = rx.observe_packet_timing(0, 0, true, false, 1.0, t0, true);
+        assert_eq!(rx.last_usb_packet_instant, Some(t0));
+        rx.arm_pll_freeze(t0, 600);
+        assert!(rx.pll_freeze_until.is_some());
+
+        // Rebind clears both link-scoped fields.
+        rx.on_udp_rebind();
+        assert_eq!(rx.last_usb_packet_instant, None);
+        assert_eq!(rx.pll_freeze_until, None);
+        assert_eq!(rx.pll_freeze_tier_ms, 0);
+
+        // USB -> Wi-Fi -> USB handoff must not trip spurious usb_gap_stall.
+        let _ = rx.observe_packet_timing(0, 0, true, false, 1.0, t0, true);
+        assert_eq!(rx.last_usb_packet_instant, Some(t0));
+        rx.usb_link = false;
+        let _ = rx.observe_packet_timing(
+            2_500,
+            2_500,
+            true,
+            false,
+            1.0,
+            t0 + Duration::from_millis(5),
+            false,
+        );
+        assert_eq!(rx.last_usb_packet_instant, None);
+        rx.usb_link = true;
+        let _ = rx.observe_packet_timing(
+            50_000,
+            50_000,
+            true,
+            false,
+            1.0,
+            t0 + Duration::from_millis(50),
+            true,
+        );
+        assert!(rx.usb_clean_boot);
     }
 
     #[test]

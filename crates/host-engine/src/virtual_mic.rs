@@ -812,6 +812,12 @@ impl PhoneMicVoiceProcessor {
         self.last_vad_prob = 0.0;
     }
 
+    /// Snap the pre-RNNoise input-gain smoother to the active boost setting at
+    /// hard session boundaries (PIN change, stream epoch switch, idle standby).
+    pub(crate) fn snap_input_gain_to_db(&mut self, target_gain_db: i8) {
+        self.input_gain_smoother.snap_to_db(target_gain_db);
+    }
+
     /// Process interleaved 48 kHz stereo (`[L, R, ...]`) audio in place.
     pub fn process_stereo_in_place(
         &mut self,
@@ -2460,6 +2466,7 @@ impl PhoneMicReceiver {
                         }
                         resampler = ClockDriftResampler::new();
                         voice_processor.reset_denoiser();
+                        voice_processor.snap_input_gain_to_db(input_gain_thread.load(Ordering::Relaxed));
                         feedback_window.reset(Instant::now());
                     }
                     // Size the decoupler target to cover at least one full OS
@@ -2595,6 +2602,7 @@ impl PhoneMicReceiver {
                                     sequencer.reset();
                                     resampler.reset_clock_window();
                                     voice_processor.reset_denoiser();
+                                    voice_processor.snap_input_gain_to_db(input_gain_thread.load(Ordering::Relaxed));
                                     opus_decoder = None;
                                     opus_stream_active = false;
                                     for slot in &mut opus_ring {
@@ -3027,6 +3035,7 @@ impl PhoneMicReceiver {
                         }
                         resampler = ClockDriftResampler::new();
                         voice_processor.reset_denoiser();
+                        voice_processor.snap_input_gain_to_db(input_gain_thread.load(Ordering::Relaxed));
                         feedback_window.reset(Instant::now());
                     }
 

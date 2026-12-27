@@ -2834,6 +2834,18 @@ impl MicInputGainSmoother {
         self.step = 0.0;
     }
 
+    /// Snap smoother state immediately to `target_gain_db` (with zero ramp step).
+    /// Used at hard session boundaries (PIN change, stream epoch switch, idle standby)
+    /// so stale gain from a prior session never leaks into a new stream while keeping
+    /// the configured boost active immediately if unchanged.
+    #[inline]
+    pub fn snap_to_db(&mut self, target_gain_db: i8) {
+        let g = mic_input_gain_db_to_linear(target_gain_db);
+        self.current_gain = g;
+        self.target_gain = g;
+        self.step = 0.0;
+    }
+
     /// Apply smoothed pre-RNNoise mic input boost in place on interleaved stereo frames.
     /// Bit-exact no-op when `target_gain_db <= 0` and `current_gain` is already at unity.
     /// Otherwise linearly ramps per stereo frame toward the target gain, sanitizes
@@ -7086,6 +7098,32 @@ mod tests {
         assert_eq!(bad[2], 0.0);
         assert_eq!(bad[3], 16.0);
         assert_eq!(bad[4], -16.0);
+    }
+
+    #[test]
+    fn test_mic_input_gain_smoother_snap_to_db_avoids_stale_ramp() {
+        let mut sm = MicInputGainSmoother::new();
+        let mut warm = [0.02f32; 480];
+        sm.apply_in_place(&mut warm, 24);
+        assert!(sm.current_gain() > 15.0);
+
+        // Hard session reset after lowering boost to 0 dB while idle: immediate bit-exact bypass.
+        sm.snap_to_db(0);
+        assert_eq!(sm.current_gain(), 1.0);
+        let orig = [-0.25f32, 0.5, -0.125, 0.75];
+        let mut buf = orig;
+        sm.apply_in_place(&mut buf, 0);
+        for (a, b) in buf.iter().zip(orig.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+
+        // Hard session reset when boost stays at +24 dB: starts at +24 dB with zero attenuation ramp.
+        sm.snap_to_db(24);
+        let expected = mic_input_gain_db_to_linear(24);
+        assert_eq!(sm.current_gain(), expected);
+        let mut s2 = [0.05f32, -0.05];
+        sm.apply_in_place(&mut s2, 24);
+        assert!((s2[0] - 0.05 * expected).abs() < 1e-5);
     }
 
     #[test]

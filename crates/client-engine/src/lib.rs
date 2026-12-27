@@ -2271,6 +2271,7 @@ impl ClientEngine {
                                 &mut rx.jitter_estimate_us,
                                 &telemetry.network_jitter_us,
                             );
+                            rx.on_udp_rebind();
                             consecutive_send_route_errors = 0;
                             negotiated_caps = 0;
                             preferred_rx_suite = CipherSuite::ChaCha20Poly1305;
