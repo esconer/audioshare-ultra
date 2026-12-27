@@ -16,7 +16,7 @@ All notable changes to **AudioShare Ultra** are documented in this file.
 - **RX Hardening & PLL Freeze:** Added tier-upgrading `150/600 ms` PLL freeze, deep-cushion backlog trim tightening (`wifi_loss_30pct` p50/p99 `239.5/249.1 → 207.5/207.5 ms`), and `rx_silence`-gated `scan_shield` escalation, achieving **`0` xruns, `0` major clicks, `0` clipped** across all `29/29` `sim_probe` scenarios (fixing `usb_coalesce_stall` xrun and `wifi_track_switch_short_gap` major click from `v1.2.0`).
 
 ### Formal Verification & Bug Hunts
-- **56 Kani Formal Proofs & Multi-Wave Bug Hunts:** Expanded formal verification from `11` to **`56` `#[kani::proof]` harnesses** (`39` in `protocol`, `10` in `host-engine`, `5` in `client-engine`, `2` in `android-jni`), fixed `29` confirmed defects across Waves 1, 2, and final RX/hotpath audits (`B1`, `B2`, `B4`), and expanded the workspace suite to **`1,279` default + `23` `#[ignore]` = `1,302` total tests** (`18` sim integration suites, `23` CI quality gates, `29` `sim_probe` presets, `0` clippy warnings).
+- **62 Kani Formal Proofs & Multi-Wave Bug Hunts:** Expanded formal verification from `11` to **`62` `#[kani::proof]` harnesses** (`41` in `protocol`, `11` in `host-engine`, `8` in `client-engine`, `2` in `android-jni`), replaced runtime `powf` in `mic_input_gain_db_to_linear` with a bit-exact `const` LUT (`0..=24 dB`), fixed all adversarial audit findings across Waves 1–2 and final RX/hotpath audits, and expanded the workspace suite to **`1,287` default + `23` `#[ignore]` = `1,310` total tests** (`18` sim integration suites, `23` CI quality gates, `29` `sim_probe` presets, `0` clippy warnings).
 
 ## [1.2.0] — `2026-12-22` (Android `versionCode 31`)
 

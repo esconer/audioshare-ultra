@@ -12,7 +12,7 @@
 [![Wire Protocol](https://img.shields.io/badge/Protocol-Wire%20v3%20(0xA5)-6f42c1)](docs/architecture.md)
 [![Android](https://img.shields.io/badge/Android-8.0%E2%80%9317%20(API%2026%E2%80%9337)-3ddc84)](docs/quick-start.md)
 [![Platforms](https://img.shields.io/badge/Platforms-Windows%20%7C%20Linux%20%7C%20Android-2ea44f)](docs/quick-start.md)
-[![Tests](https://img.shields.io/badge/Tests-1%2C279%20Passing%20%7C%2023%20CI%20Gates%20%7C%2056%20Kani%20Proofs-brightgreen)](crates/sim-tests/README.md)
+[![Tests](https://img.shields.io/badge/Tests-1%2C287%20Passing%20%7C%2023%20CI%20Gates%20%7C%2062%20Kani%20Proofs-brightgreen)](crates/sim-tests/README.md)
 
 AudioShare Ultra is a real-time wireless and wired audio bridge written in pure Rust. Turn any Android phone, browser, or secondary PC into a **low-latency wireless PC speaker** or a **wireless/USB PC microphone** over Wi-Fi, USB ADB, or USB Tethering—an open-source alternative to SoundWire, AudioRelay, and WO Mic with **no accounts, no ads, no cloud servers, and no kernel drivers**.
 
@@ -158,7 +158,7 @@ Every release artifact (Linux, Windows, Android, and `SHA256SUMS.txt`) is crypto
 - **Studio DSP Suite, Cinema Mode Lip-Sync & Acoustic Calibration** — Real-time **3-band EQ**, **Night Mode DRC**, **True-Peak Limiter**, **Bauer Crossfeed**, **Spatial / Room 2D** channel roles (`ChannelCheckGenerator` + **1 kHz speaker ping**), **Acoustic `LatencySonar`** chirp calibration (`as-ultra sonar`), **Cinema Mode** local lip-sync API (`127.0.0.1:19847/v1/lipsync` with `mpv` / `VLC` sync scripts in `scripts/`), safeguarded non-BT high-latency auto lip-sync, closeable Windows BT VLC sync helper, and **30s WAV snapshot export**.
 - **Per-App Audio Isolation & Multi-Device Party Mode** — Capture a single Windows (CoreAudio Process Loopback), Linux (PipeWire/PulseAudio sink-input), or Android 10+ app (`AudioPlaybackCapture`), or broadcast Phone-to-Phones in Party Mode with per-peer gain and `±50 ms` delay trim.
 - **Studio Console v4 Desktop UI & Android 17 Flagship Compose UI** — Desktop `egui` interface with **Carbon-Obsidian Dark** & **Braun Warm Aluminum Light** themes, system tray, opt-in Virtual-Speaker-gated Windows volume mirroring, 1-click Firewall check, SMTC/MPRIS2 album-art ambient aura (`|np_rgb=RRGGBB`), and **strictly opt-in auto-updates** (default OFF). Android (`minSdk = 26`, `targetSdk = 37`) features Material You dynamic color, 52-bar Hero Halo VU ring, lock-screen `MediaStyle` controls, Quick Settings Tile, **Home Screen Quick-Connect Widget**, **Android 17 `ACCESS_LOCAL_NETWORK`**, AAudio Exclusive MMAP, and automatic Wake-on-LAN (WoL).
-- **Hardware-Accelerated AEAD Encryption & Formal Verification** — Optional PIN/QR pairing with negotiated **AES-128-GCM** (`CAP_CIPHER_AES128_GCM`, ~7× faster on AES-NI / ARMv8-CE) and RFC 8439 **ChaCha20-Poly1305** AEAD fallback (`wire v3` 16-byte AAD header + 65,536-round PBKDF2-SHA256, 30-minute session salt rotation, monotonic anti-replay `ASULCTR3` / `ASULBYE1` / PhoneMic guards, and Keystore-backed `HostPinStore`), backed by `1,279` default (`1,302` total) workspace tests and **`56` Kani formal verification proofs** across `protocol`, `host-engine`, `client-engine`, and `android-jni`.
+- **Hardware-Accelerated AEAD Encryption & Formal Verification** — Optional PIN/QR pairing with negotiated **AES-128-GCM** (`CAP_CIPHER_AES128_GCM`, ~7× faster on AES-NI / ARMv8-CE) and RFC 8439 **ChaCha20-Poly1305** AEAD fallback (`wire v3` 16-byte AAD header + 65,536-round PBKDF2-SHA256, 30-minute session salt rotation, monotonic anti-replay `ASULCTR3` / `ASULBYE1` / PhoneMic guards, and Keystore-backed `HostPinStore`), backed by `1,287` default (`1,310` total) workspace tests and **`62` Kani formal verification proofs** across `protocol`, `host-engine`, `client-engine`, and `android-jni`.
 
 ## Streaming Presets & Comparison
 
@@ -189,7 +189,7 @@ Browse the [Documentation Hub](docs/README.md) or jump straight to a guide:
 | --- | --- |
 | [Documentation Hub](docs/README.md) | Overview of all guides, `wire v3` + `ASULCAP1` highlights, and release compatibility |
 | [Quick Start Guide](docs/quick-start.md) | Windows, Linux, and Android 8.0–17 setup, presets, QR/PIN pairing, Browser WebAudio Listener, Virtual Mic, Per-App Isolation, and USB modes |
-| [Architecture & Audio Engine](docs/architecture.md) | `wire v3` (`0xA5` / `ASULCTR3` / `ASULCAP1`), `AES-128-GCM` / ChaCha20, bundling (`0xB3`), unified `RxCore`, Dual-Tier TX, NEON/AVX SIMD, Studio DSP, Cinema Mode lip-sync, `web_listener`, and `56` Kani proofs |
+| [Architecture & Audio Engine](docs/architecture.md) | `wire v3` (`0xA5` / `ASULCTR3` / `ASULCAP1`), `AES-128-GCM` / ChaCha20, bundling (`0xB3`), unified `RxCore`, Dual-Tier TX, NEON/AVX SIMD, Studio DSP, Cinema Mode lip-sync, `web_listener`, and `62` Kani proofs |
 | [CLI & Diagnostics Reference](docs/cli-and-diagnostics.md) | `clap` 4 `as-ultra` commands (`--preset`, `--web-listener`, `benchmark --opus`, `soak`, `discover`, `sonar`, `--json`), telemetry counters, and Kani/test commands |
 | [Troubleshooting & Tuning](docs/troubleshooting.md) | `wire v2`/`v3` mismatch, 2.4 GHz + Bluetooth coexistence, Windows Firewall block-rule purge, WebAudio `403` tokens, VB-Cable, PipeWire, and Android 17 permissions |
 | [Roadmap (`v1.0.0` → `v2.0`)](docs/ROADMAP.md) | Shipped `v1.0.x`–`v1.3` milestones, verification rollups, post-audit backlog, and planned `v2.0` camera architecture |
@@ -209,9 +209,9 @@ Browse the [Documentation Hub](docs/README.md) or jump straight to a guide:
 
 ```text
 crates/
-  protocol/       Wire v3 (0xA5 / ASULCTR3 / ASULCAP1 / 0xB3 bundle), AES-128-GCM & ChaCha20, LPC + LPC-RED, Opus RLD, NEON/AVX SIMD, Studio DSP, LatencySonar, 39 Kani proofs
-  host-engine/    Audio capture, Dual-Tier TX, sendmmsg batch TX, SmartAuto governor, HAL traits, Cinema Mode lipsync API, SMTC/MPRIS2, virtual mic (Input Boost/RNNoise/Bleed Ducking/PTT), WebListenerHub, 10 Kani proofs
-  client-engine/  Unified RxCore, recvmmsg + SO_TIMESTAMPNS, adaptive jitter buffer, WSOLA/CELT PLC, polyphase sinc resampler, Warm-Standby USB/Wi-Fi failover, AAudio/CPAL, 5 Kani proofs
+  protocol/       Wire v3 (0xA5 / ASULCTR3 / ASULCAP1 / 0xB3 bundle), AES-128-GCM & ChaCha20, LPC + LPC-RED, Opus RLD, NEON/AVX SIMD, Studio DSP, LatencySonar, 41 Kani proofs
+  host-engine/    Audio capture, Dual-Tier TX, sendmmsg batch TX, SmartAuto governor, HAL traits, Cinema Mode lipsync API, SMTC/MPRIS2, virtual mic (Input Boost/RNNoise/Bleed Ducking/PTT), WebListenerHub, 11 Kani proofs
+  client-engine/  Unified RxCore, recvmmsg + SO_TIMESTAMPNS, adaptive jitter buffer, WSOLA/CELT PLC, polyphase sinc resampler, Warm-Standby USB/Wi-Fi failover, AAudio/CPAL, 8 Kani proofs
   desktop-gui/    Studio Console v4 native egui app (Obsidian Dark & Braun Light, DSP, Cinema Sync, tray, opt-in updater, VB-Cable & BT VLC sync helpers)
   cli/            `as-ultra` clap 4 CLI (`host`, `client`, `benchmark`, `soak`, `discover`, `sonar`, `--web-listener`, `--json`)
   android-jni/    Android JNI bridge, AAudio Exclusive MMAP + ADPF, `<10 ms` mic sidetone, VOICE_RECOGNITION mic & Party Mode TX, 2 Kani proofs
@@ -242,10 +242,10 @@ cargo build --release -p audioshare-cli
 # Full test suite (1,279 default workspace tests + 23 #[ignore] benchmarks/stress tests = 1,302 total, including 23 CI quality gates)
 cargo test --release --workspace
 
-# Optional: Kani formal verification harnesses (56 proofs across 4 crates; requires cargo-kani)
-cargo kani -p audioshare-protocol      # 39 proofs
-cargo kani -p audioshare-host-engine   # 10 proofs
-cargo kani -p audioshare-client-engine #  5 proofs
+# Optional: Kani formal verification harnesses (62 proofs across 4 crates; requires cargo-kani)
+cargo kani -p audioshare-protocol      # 41 proofs
+cargo kani -p audioshare-host-engine   # 11 proofs
+cargo kani -Z stubbing -p audioshare-client-engine #  8 proofs
 cargo kani -p audioshare-android-jni   #  2 proofs
 ```
 

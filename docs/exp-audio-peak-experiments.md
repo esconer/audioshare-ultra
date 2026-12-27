@@ -352,7 +352,7 @@ All five experiments were implemented in isolated git worktrees, audited indepen
 | Metric | `v1.1.1` (`9569d9b`) | `v1.2.0` (`87aa453`) | `exp/audio-peak` (`4cac7d7`) |
 | --- | --- | --- | --- |
 | **Workspace Tests (default + `#[ignore]` = total)** | `795 + 20 = 815` | `1,106 + 20 = 1,126` | **`1,279 + 23 = 1,302`** |
-| **Kani Formal Proofs (`#[kani::proof]`)** | `0` | `11` | **`56`** (`39` / `10` / `5` / `2`) |
+| **Kani Formal Proofs (`#[kani::proof]`)** | `0` | `11` | **`62`** (`41` / `11` / `8` / `2`) |
 | **`sim_probe` (29 Presets) XRuns / Major Clicks / Clipped** | `1 / 1 / 0` | `1 / 1 / 0` | **`0 / 0 / 0`** |
 | **`wifi_loss_30pct` p50 / p99 / `tgt_max`** | `239.5 / 249.1 / 275.0 ms` | `239.5 / 249.1 / 275.0 ms` | **`207.5 / 207.5 / 175.0 ms`** |
 | **`wifi_mesh_roaming_blackout` TrackedSNR** | `18.1 dB` | `18.1 dB` | **`21.9 dB`** |
