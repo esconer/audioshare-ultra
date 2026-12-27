@@ -2,7 +2,7 @@
 
 All notable changes to **AudioShare Ultra** are documented in this file.
 
-## [Unreleased] — `exp/audio-peak`
+## [1.3.0-beta.1] — `2026-12-27` (Android `versionCode 32`, Pre-release)
 
 ### Performance, Protocol & Transport
 - **Hardware-Accelerated `AES-128-GCM` (`CAP_CIPHER_AES128_GCM`):** Negotiated via `ASULCAP1` with automatic `ChaCha20-Poly1305` fallback (`282.1 / 298.3 ns` enc/dec per `240 B` packet — `7.3×` / `6.8×` faster than ChaCha20).
