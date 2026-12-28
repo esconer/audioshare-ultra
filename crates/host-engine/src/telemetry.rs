@@ -17,21 +17,140 @@ pub struct NetworkInterfaceInfo {
     pub is_usb_tethering: bool,
 }
 
-/// True for kernel gadget names (`usb0`, `rndis0`, `ncm0`), Windows-style
-/// descriptions, and systemd predictable names for USB tethering NICs:
-/// `enx<mac>` (CDC-ECM) and `enp<bus>s<slot>f<func>u<port>` (RNDIS/NCM).
-pub(crate) fn is_usb_interface_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
+fn matches_usb_interface_token(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
     lower.contains("rndis")
         || lower.contains("remote ndis")
         || lower.contains("usb")
         || lower.contains("ncm")
+        || lower.contains("android")
+        || lower.contains("gadget")
+        || lower.contains("cdc")
         || lower.starts_with("enx")
         || (lower.starts_with("enp") && lower.contains('u'))
 }
 
+/// True when either the interface friendly name or its hardware description
+/// matches a USB tethering identifier (`rndis`, `remote ndis`, `usb`, `ncm`,
+/// `android`, `gadget`, `cdc`, `enx*`, or `enp*u*`).
+pub(crate) fn is_usb_interface_name_or_desc(name: &str, description: Option<&str>) -> bool {
+    matches_usb_interface_token(name) || description.is_some_and(matches_usb_interface_token)
+}
+
+/// True for kernel gadget names (`usb0`, `rndis0`, `ncm0`), Windows-style
+/// descriptions, and systemd predictable names for USB tethering NICs:
+/// `enx<mac>` (CDC-ECM) and `enp<bus>s<slot>f<func>u<port>` (RNDIS/NCM).
+pub(crate) fn is_usb_interface_name(name: &str) -> bool {
+    is_usb_interface_name_or_desc(name, None)
+}
+
+/// Classifies an IPv4 host interface as USB tethering using its name,
+/// optional hardware description (from Windows `GetAdaptersAddresses`), or
+/// Android's legacy `192.168.42.*` RNDIS subnet.
+///
+/// Windows Wi-Fi Direct SoftAP (`192.168.137.*`) is deliberately NOT treated
+/// as wired USB so wireless hotspot clients retain full FEC/RED and pacing.
+pub(crate) fn is_usb_interface_candidate(
+    name: &str,
+    description: Option<&str>,
+    ipv4: std::net::Ipv4Addr,
+) -> bool {
+    is_usb_interface_name_or_desc(name, description) || ipv4.octets()[..3] == [192, 168, 42]
+}
+
+/// Maps each UP adapter's IPv4 address to its hardware `Description` string.
+///
+/// On Windows, `if_addrs::get_if_addrs()` exposes the generic `FriendlyName`
+/// (e.g. `"Ethernet 2"`), hiding `"Remote NDIS based Internet Sharing Device"`
+/// when Android 11+ assigns a randomized tethering subnet (e.g. `10.198.39.*`).
+#[cfg(target_os = "windows")]
+fn windows_adapter_descriptions_by_ipv4() -> std::collections::HashMap<std::net::Ipv4Addr, String> {
+    use std::collections::HashMap;
+    use std::net::Ipv4Addr;
+    use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+        GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+
+    const MAX_ATTEMPTS: usize = 3;
+    const MAX_DESC_UTF16_UNITS: usize = 1024;
+    const FLAGS: u32 =
+        GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+
+    let mut descriptions = HashMap::new();
+    let mut buf_len: u32 = 16 * 1024;
+    let mut buffer: Vec<u64> = Vec::new();
+
+    for _ in 0..MAX_ATTEMPTS {
+        let u64_len = (buf_len as usize).div_ceil(std::mem::size_of::<u64>());
+        buffer.resize(u64_len.max(1), 0);
+        buf_len = (buffer.len() * std::mem::size_of::<u64>()) as u32;
+
+        // SAFETY: `buffer` is 8-byte aligned via `Vec<u64>` and sized to `buf_len` bytes.
+        let status = unsafe {
+            GetAdaptersAddresses(
+                AF_INET as u32,
+                FLAGS,
+                std::ptr::null(),
+                buffer.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>(),
+                &mut buf_len,
+            )
+        };
+
+        if status == ERROR_BUFFER_OVERFLOW {
+            continue;
+        }
+        if status != ERROR_SUCCESS {
+            return descriptions;
+        }
+
+        // SAFETY: `GetAdaptersAddresses` returned `ERROR_SUCCESS` and initialized the linked list
+        // inside `buffer` for the lifetime of this function.
+        let mut adapter = buffer.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+        while !adapter.is_null() {
+            let entry = unsafe { &*adapter };
+            if entry.OperStatus == IfOperStatusUp && !entry.Description.is_null() {
+                let mut len = 0usize;
+                while len < MAX_DESC_UTF16_UNITS
+                    && unsafe { *entry.Description.add(len) } != 0
+                {
+                    len += 1;
+                }
+                if len > 0 {
+                    let slice = unsafe { std::slice::from_raw_parts(entry.Description, len) };
+                    let desc = String::from_utf16_lossy(slice);
+                    let mut unicast = entry.FirstUnicastAddress;
+                    while !unicast.is_null() {
+                        let ua = unsafe { &*unicast };
+                        let sa = ua.Address.lpSockaddr;
+                        if !sa.is_null()
+                            && ua.Address.iSockaddrLength >= std::mem::size_of::<SOCKADDR_IN>() as i32
+                            && unsafe { (*sa).sa_family } == AF_INET
+                        {
+                            let sin = unsafe { &*sa.cast::<SOCKADDR_IN>() };
+                            let b = unsafe { sin.sin_addr.S_un.S_un_b };
+                            let ip = Ipv4Addr::new(b.s_b1, b.s_b2, b.s_b3, b.s_b4);
+                            descriptions.insert(ip, desc.clone());
+                        }
+                        unicast = ua.Next;
+                    }
+                }
+            }
+            adapter = entry.Next;
+        }
+        break;
+    }
+
+    descriptions
+}
+
 pub fn list_valid_host_interfaces() -> Vec<NetworkInterfaceInfo> {
     let mut valid = Vec::new();
+    #[cfg(target_os = "windows")]
+    let windows_descriptions = windows_adapter_descriptions_by_ipv4();
     if let Ok(addrs) = if_addrs::get_if_addrs() {
         for iface in addrs {
             if iface.is_loopback() {
@@ -48,13 +167,17 @@ pub fn list_valid_host_interfaces() -> Vec<NetworkInterfaceInfo> {
                 continue;
             }
 
+            #[cfg(target_os = "windows")]
+            let description = windows_descriptions.get(&v4).map(String::as_str);
+            #[cfg(not(target_os = "windows"))]
+            let description = None;
+
             // Do NOT hardcode 192.168.137.* as USB: on Windows 10/11 that is
             // Microsoft's Wi-Fi Direct SoftAP / Mobile Hotspot subnet (802.11),
             // so treating it as wired USB disabled Opus RED, pacing, and the
             // BT+Wi-Fi guardrail. Real USB RNDIS/NCM adapters are caught by
-            // `is_usb_interface_name` or Android's legacy 192.168.42.* subnet.
-            let is_usb =
-                is_usb_interface_name(&iface.name) || v4.octets()[..3] == [192, 168, 42];
+            // `is_usb_interface_name_or_desc` or Android's legacy 192.168.42.* subnet.
+            let is_usb = is_usb_interface_candidate(&iface.name, description, v4);
 
             valid.push(NetworkInterfaceInfo {
                 name: iface.name,
@@ -683,3 +806,84 @@ impl HostTelemetry {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn windows_generic_name_with_usb_description_on_randomized_subnet_is_detected() {
+        let randomized_ip = Ipv4Addr::new(10, 198, 39, 215);
+        for desc in [
+            "Remote NDIS based Internet Sharing Device",
+            "Remote NDIS Compatible Device",
+            "Android USB Ethernet/RNDIS",
+            "Linux USB Ethernet/RNDIS Gadget",
+            "CDC Ethernet Control Model",
+            "USB NCM Network Adapter",
+            "RNDIS/Ethernet Gadget #2",
+        ] {
+            assert!(
+                is_usb_interface_name_or_desc("Ethernet 2", Some(desc)),
+                "Ethernet 2 with description '{desc}' should classify as USB"
+            );
+            assert!(
+                is_usb_interface_candidate("Ethernet 2", Some(desc), randomized_ip),
+                "Ethernet 2 ({randomized_ip}) with description '{desc}' should classify as USB"
+            );
+        }
+    }
+
+    #[test]
+    fn generic_name_with_non_usb_description_is_rejected() {
+        let randomized_ip = Ipv4Addr::new(10, 198, 39, 215);
+        let softap_ip = Ipv4Addr::new(192, 168, 137, 1);
+        for desc in [
+            "Realtek PCIe GbE Family Controller",
+            "Intel(R) Wi-Fi 6E AX211 160MHz",
+            "Microsoft Wi-Fi Direct Virtual Adapter",
+        ] {
+            assert!(
+                !is_usb_interface_name_or_desc("Ethernet 2", Some(desc)),
+                "Ethernet 2 with description '{desc}' must not classify as USB"
+            );
+            assert!(
+                !is_usb_interface_candidate("Ethernet 2", Some(desc), randomized_ip),
+                "Ethernet 2 ({randomized_ip}) with description '{desc}' must not classify as USB"
+            );
+            assert!(
+                !is_usb_interface_candidate("Ethernet 2", Some(desc), softap_ip),
+                "SoftAP {softap_ip} with description '{desc}' must not classify as USB"
+            );
+        }
+        assert!(
+            !is_usb_interface_candidate("Ethernet 2", None, randomized_ip),
+            "Ethernet 2 without description on randomized subnet must not classify as USB"
+        );
+        assert!(
+            !is_usb_interface_candidate("Local Area Connection* 10", None, softap_ip),
+            "Windows Wi-Fi Direct SoftAP 192.168.137.1 must not classify as USB"
+        );
+    }
+
+    #[test]
+    fn legacy_subnet_and_linux_predictable_usb_names_are_detected() {
+        assert!(is_usb_interface_candidate(
+            "Ethernet 2",
+            None,
+            Ipv4Addr::new(192, 168, 42, 7)
+        ));
+        for name in ["usb0", "rndis0", "ncm0", "enx001122334455", "enp0s20f0u1", "android0"] {
+            assert!(
+                is_usb_interface_name_or_desc(name, None),
+                "name '{name}' should classify as USB"
+            );
+        }
+        for name in ["eth0", "wlp2s0", "wlo1", "enp3s0", "lo", "docker0"] {
+            assert!(
+                !is_usb_interface_name_or_desc(name, None),
+                "name '{name}' must not classify as USB"
+            );
+        }
+    }
+}
