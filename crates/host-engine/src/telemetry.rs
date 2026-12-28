@@ -17,16 +17,42 @@ pub struct NetworkInterfaceInfo {
     pub is_usb_tethering: bool,
 }
 
-fn matches_usb_interface_token(text: &str) -> bool {
+fn is_bt_token(tok: &str) -> bool {
+    if let Some(rest) = tok.strip_prefix("bt") {
+        if rest.is_empty() || rest.bytes().all(|b| b.is_ascii_digit()) {
+            return true;
+        }
+        if let Some(pan_rest) = rest.strip_prefix("pan") {
+            return pan_rest.is_empty() || pan_rest.bytes().all(|b| b.is_ascii_digit());
+        }
+    }
+    false
+}
+
+fn is_non_usb_wireless_or_cellular(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     if lower.contains("wi-fi")
         || lower.contains("wifi")
         || lower.contains("wireless")
         || lower.contains("802.11")
         || lower.contains("wlan")
+        || lower.contains("bluetooth")
+        || lower.contains("wwan")
+        || lower.contains("modem")
+        || lower.contains("bnep")
     {
+        return true;
+    }
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| tok == "lte" || tok == "5g" || is_bt_token(tok))
+}
+
+fn matches_usb_interface_token(text: &str) -> bool {
+    if is_non_usb_wireless_or_cellular(text) {
         return false;
     }
+    let lower = text.to_ascii_lowercase();
     lower.contains("rndis")
         || lower.contains("remote ndis")
         || lower.contains("usb")
@@ -40,9 +66,15 @@ fn matches_usb_interface_token(text: &str) -> bool {
 
 /// True when either the interface friendly name or its hardware description
 /// matches a USB tethering identifier (`rndis`, `remote ndis`, `usb`, `ncm`,
-/// `android`, `gadget`, `cdc`, `enx*`, or `enp*u*`), excluding wireless/Wi-Fi
-/// adapters (`wi-fi`, `wifi`, `wireless`, `802.11`, `wlan`).
+/// `android`, `gadget`, `cdc`, `enx*`, or `enp*u*`), excluding wireless/Wi-Fi,
+/// Bluetooth, and cellular adapters (`wi-fi`, `wifi`, `wireless`, `802.11`,
+/// `wlan`, `bluetooth`, `wwan`, `lte`, `5g`, `modem`, `bnep`, or token `bt`).
 pub(crate) fn is_usb_interface_name_or_desc(name: &str, description: Option<&str>) -> bool {
+    if is_non_usb_wireless_or_cellular(name)
+        || description.is_some_and(is_non_usb_wireless_or_cellular)
+    {
+        return false;
+    }
     matches_usb_interface_token(name) || description.is_some_and(matches_usb_interface_token)
 }
 
@@ -57,6 +89,10 @@ pub(crate) fn is_usb_interface_name(name: &str) -> bool {
 /// optional hardware description (from Windows `GetAdaptersAddresses`), or
 /// Android's legacy `192.168.42.*` RNDIS subnet.
 ///
+/// If either `name` or `description` matches a non-USB wireless/BT/cellular
+/// exclusion token, this immediately returns `false` even if the other field
+/// contains a USB token or the address is in `192.168.42.*`.
+///
 /// Windows Wi-Fi Direct SoftAP (`192.168.137.*`) is deliberately NOT treated
 /// as wired USB so wireless hotspot clients retain full FEC/RED and pacing.
 pub(crate) fn is_usb_interface_candidate(
@@ -64,6 +100,11 @@ pub(crate) fn is_usb_interface_candidate(
     description: Option<&str>,
     ipv4: std::net::Ipv4Addr,
 ) -> bool {
+    if is_non_usb_wireless_or_cellular(name)
+        || description.is_some_and(is_non_usb_wireless_or_cellular)
+    {
+        return false;
+    }
     is_usb_interface_name_or_desc(name, description) || ipv4.octets()[..3] == [192, 168, 42]
 }
 
@@ -920,4 +961,60 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn wireless_bt_and_cellular_exclusions_override_usb_tokens_and_subnet() {
+        let randomized_ip = Ipv4Addr::new(10, 198, 39, 215);
+        let legacy_usb_ip = Ipv4Addr::new(192, 168, 42, 7);
+
+        let mixed_cases = [
+            ("usb0", Some("USB Wireless LAN Adapter")),
+            ("enx001122334455", Some("Bluetooth PAN")),
+            ("usb0", Some("USB BT PAN")),
+            ("Ethernet 3", Some("USB WWAN LTE Modem")),
+            ("Ethernet 3", Some("USB 5G Modem")),
+            ("rndis0", Some("Cellular LTE Adapter")),
+            ("bt-pan", None),
+            ("bt0", None),
+            ("btpan0", None),
+            ("bnep0", None),
+            ("Ethernet 3", Some("USB LTE Modem")),
+            ("enp0s20f0u1", Some("Qualcomm Snapdragon 5G Modem")),
+            ("wlan0", Some("Remote NDIS Compatible Device")),
+        ];
+
+        for (name, desc) in mixed_cases {
+            assert!(
+                !is_usb_interface_name_or_desc(name, desc),
+                "name='{name}' desc={desc:?} must not classify as USB tethering"
+            );
+            assert!(
+                !is_usb_interface_candidate(name, desc, randomized_ip),
+                "name='{name}' desc={desc:?} ip={randomized_ip} must not classify as USB tethering"
+            );
+            assert!(
+                !is_usb_interface_candidate(name, desc, legacy_usb_ip),
+                "name='{name}' desc={desc:?} ip={legacy_usb_ip} must not classify as USB tethering"
+            );
+        }
+
+        // Token-aware `bt`, `lte`, and `5g` must not reject valid USB Ethernet adapters.
+        for (name, desc) in [
+            ("usb0", Some("Subtle USB RNDIS Adapter")),
+            ("enx001122334455", Some("Android Debt-Free USB Tether")),
+            ("Ethernet 2", Some("Realtek USB GbE Family Controller")),
+            ("Ethernet 3", Some("USB 2.5GbE Ethernet")),
+            ("Ethernet 4", Some("USB 5GbE Ethernet Adapter")),
+        ] {
+            assert!(
+                is_usb_interface_name_or_desc(name, desc),
+                "name='{name}' desc={desc:?} should classify as USB tethering"
+            );
+            assert!(
+                is_usb_interface_candidate(name, desc, randomized_ip),
+                "name='{name}' desc={desc:?} ip={randomized_ip} should classify as USB tethering"
+            );
+        }
+    }
 }
+

@@ -209,24 +209,47 @@ pub(crate) fn step_group_delay_hysteresis(
 /// On a congested 2.4 GHz link the estimate can flap between lossless and
 /// compressed every few seconds. Every time loss returns within
 /// `SMART_AUTO_RELEASE_REARM_WINDOW` of a release, the hold backs off
-/// (`hold_secs`) 5 -> 15 -> 45 s, so repeated oscillations progressively slow
-/// the codec churn instead of recreating Opus at a fixed 5 s cadence. A long,
+/// (`hold_secs`) 12 -> 36 -> 90 s, so repeated oscillations progressively slow
+/// the codec churn instead of recreating Opus at a fixed 12 s cadence. A long,
 /// uninterrupted sub-threshold stretch (`SMART_AUTO_HOLD_RESET_AFTER`) clears
-/// the back-off back to the base 5 s hold.
+/// the back-off back to the base 12 s hold.
+/// Zero-cost monotonic clock abstraction so production runs on `Instant` while
+/// Kani harnesses execute the exact same governor logic on `Duration` offsets
+/// with zero `unsafe` and zero `clock_gettime` FFI calls.
+pub(crate) trait GovernorClock: Copy + Ord + std::ops::Add<Duration, Output = Self> {
+    fn saturating_duration_since(self, earlier: Self) -> Duration;
+}
+
+impl GovernorClock for Instant {
+    #[inline]
+    fn saturating_duration_since(self, earlier: Self) -> Duration {
+        Instant::saturating_duration_since(&self, earlier)
+    }
+}
+
+impl GovernorClock for Duration {
+    #[inline]
+    fn saturating_duration_since(self, earlier: Self) -> Duration {
+        self.saturating_sub(earlier)
+    }
+}
+
 #[derive(Debug)]
-pub(crate) struct LossGovernor {
+pub(crate) struct LossGovernorGeneric<T> {
     pub(crate) value: u16,
-    pub(crate) hold_until: Instant,
-    pub(crate) last_step: Instant,
+    pub(crate) hold_until: T,
+    pub(crate) last_step: T,
     /// Instant the estimate last crossed from compressed to sub-threshold.
     /// `None` while compressed or before the first release.
-    pub(crate) last_release_at: Option<Instant>,
-    /// Length of the current hold window in seconds (5 -> 15 -> 45).
+    pub(crate) last_release_at: Option<T>,
+    /// Length of the current hold window in seconds (12 -> 36 -> 90).
     pub(crate) hold_secs: u64,
 }
 
-impl LossGovernor {
-    pub(crate) fn new(now: Instant) -> Self {
+pub(crate) type LossGovernor = LossGovernorGeneric<Instant>;
+
+impl<T: GovernorClock> LossGovernorGeneric<T> {
+    pub(crate) fn new(now: T) -> Self {
         Self {
             value: 0,
             hold_until: now,
@@ -237,7 +260,7 @@ impl LossGovernor {
     }
 
     #[cfg(any(test, feature = "sim-internals"))]
-    pub(crate) fn update(&mut self, raw: u16, now: Instant) -> u16 {
+    pub(crate) fn update(&mut self, raw: u16, now: T) -> u16 {
         self.update_with_floor(raw, 0, now)
     }
 
@@ -247,10 +270,10 @@ impl LossGovernor {
     /// governor still steps down through compressed rungs (`160k sf4` ->
     /// `224k sf2` -> `256k/320k sf2`) without crossing into lossless or
     /// prematurely stamping `last_release_at`.
-    pub(crate) fn update_with_floor(&mut self, raw: u16, release_floor: u16, now: Instant) -> u16 {
+    pub(crate) fn update_with_floor(&mut self, raw: u16, release_floor: u16, now: T) -> u16 {
         if raw > SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE {
             // Loss returned shortly after a release: that is the flapping
-            // pattern the plain 5 s hold could not damp. Back the hold window
+            // pattern the plain 12 s hold could not damp. Back the hold window
             // off and consume the release so a burst of high reports in one
             // episode only escalates once.
             if self
@@ -312,16 +335,18 @@ impl LossGovernor {
 /// opportunistic `pair_fec` after a `< 5 s` collapse out of Lossless, and
 /// engages a 300 s Lossless lockout after 2 consecutive `< 5 s` collapses.
 #[derive(Debug)]
-pub(crate) struct SmartAutoProbeGate {
-    pub(crate) dwell_since: Option<Instant>,
-    pub(crate) last_entered_lossless: Option<Instant>,
+pub(crate) struct SmartAutoProbeGateGeneric<T> {
+    pub(crate) dwell_since: Option<T>,
+    pub(crate) last_entered_lossless: Option<T>,
     pub(crate) was_lossless: bool,
     pub(crate) fast_collapses: u8,
-    pub(crate) lockout_until: Option<Instant>,
+    pub(crate) lockout_until: Option<T>,
     pub(crate) suppress_pair_fec: bool,
 }
 
-impl SmartAutoProbeGate {
+pub(crate) type SmartAutoProbeGate = SmartAutoProbeGateGeneric<Instant>;
+
+impl<T: GovernorClock> SmartAutoProbeGateGeneric<T> {
     pub(crate) fn new() -> Self {
         Self {
             dwell_since: None,
@@ -350,8 +375,8 @@ impl SmartAutoProbeGate {
     pub(crate) fn release_floor(
         &mut self,
         raw_loss_permille: u16,
-        governor: &LossGovernor,
-        now: Instant,
+        governor: &LossGovernorGeneric<T>,
+        now: T,
     ) -> (u16, bool) {
         let mut lockout_expired = false;
         if let Some(until) = self.lockout_until {
@@ -380,7 +405,12 @@ impl SmartAutoProbeGate {
     }
 
     /// Arm or clear `dwell_since` based on current governor state.
-    pub(crate) fn sync_dwell(&mut self, raw_loss_permille: u16, governor: &LossGovernor, now: Instant) {
+    pub(crate) fn sync_dwell(
+        &mut self,
+        raw_loss_permille: u16,
+        governor: &LossGovernorGeneric<T>,
+        now: T,
+    ) {
         if governor.value <= SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE
             || raw_loss_permille > SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE
             || governor.value > SMART_AUTO_HIGH_LOSS_THRESHOLD_PERMILLE
@@ -399,7 +429,7 @@ impl SmartAutoProbeGate {
         &mut self,
         codec_mode: CodecMode,
         worst_loss_permille: u16,
-        now: Instant,
+        now: T,
     ) -> bool {
         if codec_mode == CodecMode::StudioLosslessLpc {
             if !self.was_lossless {
@@ -2374,12 +2404,28 @@ mod smart_auto_boundary_tests {
 mod kani_smart_auto_governors {
     use super::*;
 
-    /// Pure deterministic epoch `Instant` for Kani (avoids `clock_gettime` FFI).
+    /// Safe deterministic starting timestamp for Kani (zero `unsafe`, zero FFI).
     #[inline]
-    fn kani_epoch() -> Instant {
-        // SAFETY: On Unix/Linux/Windows std, an all-zero Instant represents a
-        // valid monotonic timestamp with zero sub-second nanoseconds.
-        unsafe { std::mem::zeroed() }
+    fn kani_epoch() -> Duration {
+        Duration::ZERO
+    }
+
+    #[inline]
+    fn release_via_steps(
+        gov: &mut LossGovernorGeneric<Duration>,
+        raw_quiet: u16,
+        start: Duration,
+    ) -> (u16, Duration) {
+        let mut t = start;
+        let mut v_rel = gov.update_with_floor(raw_quiet, 0, t);
+        for _ in 0..2 {
+            if v_rel <= SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE {
+                break;
+            }
+            t += SMART_AUTO_RELEASE_INTERVAL;
+            v_rel = gov.update_with_floor(raw_quiet, 0, t);
+        }
+        (v_rel, t)
     }
 
     #[kani::proof]
@@ -2392,13 +2438,18 @@ mod kani_smart_auto_governors {
         let dt_rearm_s: u64 = kani::any();
         let dt_reset_s: u64 = kani::any();
 
-        kani::assume(raw_attack > SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE && raw_attack <= 1000);
+        // Bounded to <= 120‰ so at most 3 real 500 ms release steps of 25‰
+        // cross <= 45‰ without direct `gov.value` mutation.
+        kani::assume(
+            raw_attack > SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE
+                && raw_attack <= SMART_AUTO_HIGH_LOSS_THRESHOLD_PERMILLE,
+        );
         kani::assume(raw_quiet <= SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE);
         kani::assume(dt_before_hold_ms < SMART_AUTO_LOSS_HOLD.as_millis() as u64);
         kani::assume(dt_rearm_s < SMART_AUTO_RELEASE_REARM_WINDOW.as_secs());
         kani::assume(dt_reset_s < 200);
 
-        let mut gov = LossGovernor::new(base);
+        let mut gov = LossGovernorGeneric::new(base);
         assert_eq!(gov.hold_secs, 12);
 
         // Initial attack sets hold_until = base + 12 s and keeps value >= raw_attack.
@@ -2414,10 +2465,8 @@ mod kani_smart_auto_governors {
         assert!(v_hold >= v1);
         assert!(gov.last_release_at.is_none());
 
-        // Simulate release after hold expiry by stepping down until <= 45‰.
-        let mut t = base + Duration::from_secs(12);
-        gov.value = SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE + 10;
-        let v_rel = gov.update_with_floor(raw_quiet, 0, t);
+        // Real multi-step release after hold expiry (500 ms / 25‰ per step).
+        let (v_rel, mut t) = release_via_steps(&mut gov, raw_quiet, base + Duration::from_secs(12));
         assert!(v_rel <= SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE);
         assert_eq!(gov.last_release_at, Some(t));
 
@@ -2430,11 +2479,11 @@ mod kani_smart_auto_governors {
         assert!(gov.hold_secs <= SMART_AUTO_MAX_HOLD_SECS);
         assert_eq!(gov.hold_until, t + Duration::from_secs(36));
 
-        // Release again and escalate 2: 36 -> 90 s (cap).
-        t += Duration::from_secs(36);
-        gov.value = SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE + 10;
-        let _ = gov.update_with_floor(raw_quiet, 0, t);
-        assert_eq!(gov.last_release_at, Some(t));
+        // Release again via real steps and escalate 2: 36 -> 90 s (cap).
+        let (v_rel2, t2) = release_via_steps(&mut gov, raw_quiet, t + Duration::from_secs(36));
+        assert!(v_rel2 <= SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE);
+        assert_eq!(gov.last_release_at, Some(t2));
+        t = t2;
 
         t += Duration::from_secs(dt_rearm_s);
         let prev_hold = gov.hold_secs;
@@ -2443,11 +2492,9 @@ mod kani_smart_auto_governors {
         assert!(gov.hold_secs >= prev_hold);
         assert!(gov.hold_secs <= SMART_AUTO_MAX_HOLD_SECS);
 
-        // Release again and verify clean reset iff uninterrupted quiet >= 90 s.
-        t += Duration::from_secs(90);
-        gov.value = SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE + 10;
-        let _ = gov.update_with_floor(raw_quiet, 0, t);
-        let t_rel = t;
+        // Release again via real steps and verify clean reset iff uninterrupted quiet >= 90 s.
+        let (v_rel3, t_rel) = release_via_steps(&mut gov, raw_quiet, t + Duration::from_secs(90));
+        assert!(v_rel3 <= SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE);
         assert_eq!(gov.last_release_at, Some(t_rel));
 
         let t_check = t_rel + Duration::from_secs(dt_reset_s);
@@ -2473,7 +2520,7 @@ mod kani_smart_auto_governors {
         kani::assume(raw_quiet <= SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE);
         kani::assume(dt_after_hold_s >= SMART_AUTO_LOSS_HOLD.as_secs() && dt_after_hold_s < 120);
 
-        let mut gov = LossGovernor::new(base);
+        let mut gov = LossGovernorGeneric::new(base);
         gov.update_with_floor(raw_attack, 0, base);
 
         let t_after = base + Duration::from_secs(dt_after_hold_s);
@@ -2492,20 +2539,22 @@ mod kani_smart_auto_governors {
         let base = kani_epoch();
         let gov_value: u16 = kani::any();
         let raw_loss: u16 = kani::any();
+        let hold_secs: u64 = kani::any();
         let dwell_elapsed_s: u64 = kani::any();
         let lockout_active: bool = kani::any();
         let lockout_remaining_s: u64 = kani::any();
 
         kani::assume(gov_value > SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE && gov_value <= 1000);
         kani::assume(raw_loss <= 1000);
+        kani::assume(hold_secs <= SMART_AUTO_LOSS_HOLD.as_secs());
         kani::assume(dwell_elapsed_s <= 30);
         kani::assume(lockout_remaining_s <= 300);
 
-        let mut gov = LossGovernor::new(base);
+        let mut gov = LossGovernorGeneric::new(base);
         gov.value = gov_value;
-        gov.hold_until = base;
+        gov.hold_until = base + Duration::from_secs(hold_secs);
 
-        let mut gate = SmartAutoProbeGate::new();
+        let mut gate = SmartAutoProbeGateGeneric::new();
         gate.dwell_since = Some(base);
         let now = base + Duration::from_secs(dwell_elapsed_s);
         if lockout_active {
@@ -2523,10 +2572,14 @@ mod kani_smart_auto_governors {
             assert!(!expired);
         }
 
-        // High loss or open lockout must never unlock Lossless.
+        // Open lockout, active hold window, or high loss must never unlock Lossless.
         if lockout_active && lockout_remaining_s > 0 {
             assert_eq!(floor, SMART_AUTO_PROBE_HOLD_FLOOR_PERMILLE);
             kani::cover!(true, "lockout_blocks_probe");
+        } else if now < gov.hold_until {
+            assert!(gate.dwell_since.is_none());
+            assert_eq!(floor, SMART_AUTO_PROBE_HOLD_FLOOR_PERMILLE);
+            kani::cover!(true, "hold_window_blocks_probe");
         } else if raw_loss > SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE
             || gov_value > SMART_AUTO_HIGH_LOSS_THRESHOLD_PERMILLE
         {
@@ -2556,7 +2609,7 @@ mod kani_smart_auto_governors {
         kani::assume(elapsed_s <= 30);
         kani::assume(worst_loss <= 1000);
 
-        let mut gate = SmartAutoProbeGate::new();
+        let mut gate = SmartAutoProbeGateGeneric::new();
         gate.was_lossless = true;
         gate.last_entered_lossless = Some(base);
         gate.fast_collapses = prior_collapses;
