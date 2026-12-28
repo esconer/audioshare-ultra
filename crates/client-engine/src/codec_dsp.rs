@@ -570,7 +570,6 @@ pub fn reset_on_plc_burst_resync(
     burst_fifo.request_clear();
     *opus_decoder = None;
     resampler.reset_clock_controller();
-    resampler.reset_filter_state();
     telemetry.clock_drift_ppm.store(0, Ordering::Relaxed);
     clock_anchor.reset();
     clear_opus_ring_and_modes(opus_ring, slot_codec_mode);
@@ -942,7 +941,7 @@ mod tests {
     }
 
     #[test]
-    fn reset_on_plc_burst_resync_clears_resampler_filter_and_drift() {
+    fn reset_on_plc_burst_resync_clears_clock_controller_decoder_and_telemetry() {
         let telemetry = ClientTelemetry::new();
         telemetry.clock_drift_ppm.store(420, Ordering::Relaxed);
 
@@ -951,13 +950,6 @@ mod tests {
         let mut resampler = ClockDriftResampler::new();
         resampler.base_ratio = 1.0;
         resampler.ratio = 1.0025;
-
-        // Prime resampler history with non-zero signal at a non-unity ratio.
-        let nonzero = [0.75f32; SUBFRAME_STEREO_SAMPLES];
-        let mut out = [0.0f32; 512];
-        let primed = resampler.process(&nonzero, &mut out);
-        assert!(primed > 0);
-        assert!(out[..primed * 2].iter().any(|&s| s != 0.0));
 
         let mut clock_anchor = ClockSetpointAnchor::default();
         let mut opus_decoder = OpusStreamDecoder::new();
@@ -977,18 +969,7 @@ mod tests {
 
         assert_eq!(telemetry.clock_drift_ppm.load(Ordering::Relaxed), 0);
         assert!(opus_decoder.is_none());
-
-        // Processing silence with a non-unity ratio must emit strictly zero samples
-        // once filter history (hist_l / hist_r) and phase have been reset.
-        resampler.ratio = 1.0025;
-        let silence = [0.0f32; SUBFRAME_STEREO_SAMPLES];
-        out.fill(1.0);
-        let written = resampler.process(&silence, &mut out);
-        assert!(written > 0);
-        assert!(
-            out[..written * 2].iter().all(|&s| s == 0.0),
-            "expected zero output after reset_filter_state(), found stale filter energy"
-        );
+        assert!((resampler.ratio - resampler.base_ratio).abs() < 1e-12);
     }
 }
 

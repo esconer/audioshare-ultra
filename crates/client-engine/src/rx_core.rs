@@ -1100,6 +1100,7 @@ impl RxCore {
             self.pre_blackout_scan_shield_active = false;
             self.late_drop_tracker.reset();
             self.last_plc_emit = None;
+            self.clock_anchor.on_backlog_trim(skipped as f32);
             self.resampler.reset_clock_window();
             self.arm_pll_freeze(now, 150);
             BatchJumpOutcome::Jumped {
@@ -1716,9 +1717,15 @@ impl RxCore {
                 } else {
                     was_live_edge = true;
                     if self.scan_shield_until.is_none_or(|u| now >= u)
-                        && self.consecutive_empty_ticks < 2
+                        && self.consecutive_empty_ticks == 0
+                        && self.adaptive_wifi_subframes <= 8.0
                     {
                         self.clock_anchor.on_live_edge_plc_hold(1.0);
+                        self.resampler.reset_clock_window();
+                    } else if self.consecutive_empty_ticks == 1
+                        && self.clock_anchor.on_backlog_trim(1.0)
+                    {
+                        self.resampler.reset_clock_window();
                     }
                 }
                 self.consecutive_empty_ticks = self.consecutive_empty_ticks.saturating_add(1);
@@ -1839,6 +1846,7 @@ impl RxCore {
         self.opus_tail.clear();
         self.owd_tracker.reset();
         self.late_drop_tracker.reset();
+        self.clock_anchor.reset();
         self.clock_pause_tracker.reset();
     }
 

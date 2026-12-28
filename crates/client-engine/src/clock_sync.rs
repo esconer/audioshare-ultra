@@ -680,15 +680,30 @@ impl ClockSetpointAnchor {
     /// Shifting the active anchor by the bounded hold step keeps `obs - anchor`
     /// centered around zero so the clock-drift PI loop does not wind positive
     /// from synthetic PLC depth when `raw_setpoint` stays flat or decays.
+    /// Maximum cumulative live-edge PLC hold offset (`2.0 sf` = 5 ms).
+    /// Larger deficits belong to adaptive cushion / backlog-trim / resync,
+    /// not a permanent anchor shift.
+    pub const MAX_LIVE_EDGE_OFFSET_SF: f32 = 2.0;
+
     #[inline]
     pub fn on_live_edge_plc_hold(&mut self, max_step_sf: f32) {
+        let cur_offset = if self.live_edge_offset_sf.is_finite() {
+            self.live_edge_offset_sf.clamp(0.0, Self::MAX_LIVE_EDGE_OFFSET_SF)
+        } else {
+            0.0
+        };
+        self.live_edge_offset_sf = cur_offset;
         if !max_step_sf.is_finite() || max_step_sf <= 0.0 {
             return;
         }
-        let step = max_step_sf.min(1.0);
+        let remaining = (Self::MAX_LIVE_EDGE_OFFSET_SF - cur_offset).max(0.0);
+        let step = max_step_sf.min(1.0).min(remaining);
+        if step <= 0.0 {
+            return;
+        }
         if let Some(anchor) = self.anchored {
             let base = if anchor.is_finite() {
-                anchor.max(1.0)
+                anchor.clamp(1.0, 200.0)
             } else {
                 1.0
             };
@@ -697,21 +712,44 @@ impl ClockSetpointAnchor {
                 let applied = (next - base).max(0.0);
                 self.anchored = Some(next);
                 self.live_edge_offset_sf =
-                    (self.live_edge_offset_sf + applied).clamp(0.0, 200.0);
+                    (cur_offset + applied).clamp(0.0, Self::MAX_LIVE_EDGE_OFFSET_SF);
             }
         }
         self.win_obs_sum = 0.0;
         self.win_obs_count = 0;
     }
 
-    /// Reduce the tracked live-edge PLC offset after a backlog trim skips
-    /// buffered subframes.
+    /// Reduce the tracked live-edge PLC offset (and undo the corresponding
+    /// portion of any synthetic live-edge anchor lift) after a backlog trim,
+    /// live jump, or sustained-gap rollback.
     #[inline]
-    pub fn on_backlog_trim(&mut self, skipped_sf: f32) {
+    pub fn on_backlog_trim(&mut self, skipped_sf: f32) -> bool {
+        let live_offset = if self.live_edge_offset_sf.is_finite() {
+            self.live_edge_offset_sf.clamp(0.0, Self::MAX_LIVE_EDGE_OFFSET_SF)
+        } else {
+            0.0
+        };
         if !skipped_sf.is_finite() || skipped_sf <= 0.0 {
-            return;
+            self.live_edge_offset_sf = live_offset;
+            return false;
         }
-        self.live_edge_offset_sf = (self.live_edge_offset_sf - skipped_sf).max(0.0);
+        let consumed = live_offset.min(skipped_sf);
+        self.live_edge_offset_sf = (live_offset - consumed).max(0.0);
+        if consumed > 0.0 {
+            if let Some(anchor) = self.anchored {
+                let base = if anchor.is_finite() {
+                    anchor.clamp(1.0, 200.0)
+                } else {
+                    1.0
+                };
+                self.anchored = Some((base - consumed).clamp(1.0, 200.0));
+            }
+            self.win_obs_sum = 0.0;
+            self.win_obs_count = 0;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn update(
@@ -775,10 +813,11 @@ impl ClockSetpointAnchor {
             return Some(anchor);
         }
         let live_offset = if self.live_edge_offset_sf.is_finite() {
-            self.live_edge_offset_sf.clamp(0.0, 200.0)
+            self.live_edge_offset_sf.clamp(0.0, Self::MAX_LIVE_EDGE_OFFSET_SF)
         } else {
             0.0
         };
+        let live_inflated = live_offset > 0.0 && anchor > sample.raw_setpoint + 0.25;
         if sample.raw_setpoint < prev_raw - 0.1 {
             let delta = prev_raw - sample.raw_setpoint;
             let drop_floor = anchor
@@ -792,7 +831,11 @@ impl ClockSetpointAnchor {
                 resampler.reset_clock_window();
                 self.pending_drop_sf = 0.0;
             }
-        } else if sample.raw_setpoint > anchor + 1.0 || inflated_above_raw || below_raw {
+        } else if sample.raw_setpoint > anchor + 1.0
+            || inflated_above_raw
+            || live_inflated
+            || below_raw
+        {
             self.win_obs_sum += sample.obs as f64;
             self.win_obs_count += 1;
             if self.win_obs_count >= 200 {
@@ -808,11 +851,13 @@ impl ClockSetpointAnchor {
                     let target_up =
                         mean.min(sample.raw_setpoint).clamp(lower_bound, upper_bound);
                     if target_up > anchor {
+                        let raised = target_up - anchor;
+                        self.live_edge_offset_sf = (live_offset - raised).max(0.0);
                         anchor = target_up;
                         self.pending_drop_sf = 0.0;
                         resampler.reset_clock_window();
                     }
-                } else if inflated_above_raw && mean < anchor - 0.6 {
+                } else if (inflated_above_raw || live_inflated) && mean < anchor - 0.6 {
                     let target_down =
                         mean.max(sample.raw_setpoint).clamp(lower_bound, upper_bound);
                     if target_down < anchor {
@@ -2656,8 +2701,13 @@ mod w8_4_tests {
         assert_eq!(anchor.win_obs_count, 0);
         assert_eq!(anchor.win_obs_sum, 0.0);
 
-        // Oversized step is clamped to 1.0 sf.
+        // Oversized step is clamped to 1.0 sf and cumulative offset caps at MAX_LIVE_EDGE_OFFSET_SF (2.0 sf).
         anchor.on_live_edge_plc_hold(10.0);
+        assert_eq!(anchor.anchored, Some(7.5));
+        assert_eq!(anchor.live_edge_offset_sf, ClockSetpointAnchor::MAX_LIVE_EDGE_OFFSET_SF);
+
+        // Further holds at cap are no-ops.
+        anchor.on_live_edge_plc_hold(1.0);
         assert_eq!(anchor.anchored, Some(7.5));
 
         // Non-finite and non-positive steps are ignored.
@@ -2666,10 +2716,20 @@ mod w8_4_tests {
             assert_eq!(anchor.anchored, Some(7.5));
         }
 
+        // on_backlog_trim symmetrically lowers both live_edge_offset_sf and anchored.
+        assert!(anchor.on_backlog_trim(1.0));
+        assert_eq!(anchor.anchored, Some(6.5));
+        assert_eq!(anchor.live_edge_offset_sf, 1.0);
+        assert!(anchor.on_backlog_trim(5.0));
+        assert_eq!(anchor.anchored, Some(5.5));
+        assert_eq!(anchor.live_edge_offset_sf, 0.0);
+        assert!(!anchor.on_backlog_trim(1.0));
+
         // Upper bound capped at 200.0 sf.
         anchor.anchored = Some(199.75);
         anchor.on_live_edge_plc_hold(1.0);
         assert_eq!(anchor.anchored, Some(200.0));
+        assert!((anchor.live_edge_offset_sf - 0.25).abs() < 1e-6);
     }
 }
 
@@ -2776,27 +2836,72 @@ mod kani_exp_audio_peak {
         let mut anchor = ClockSetpointAnchor::default();
         let has_anchor: bool = kani::any();
         let init_anchor: f32 = kani::any();
+        let init_offset: f32 = kani::any();
         let step_sf: f32 = kani::any();
         if has_anchor {
             anchor.anchored = Some(init_anchor);
         }
+        anchor.live_edge_offset_sf = init_offset;
         anchor.on_live_edge_plc_hold(step_sf);
+        assert!(anchor.live_edge_offset_sf.is_finite());
+        assert!(anchor.live_edge_offset_sf >= 0.0);
+        assert!(anchor.live_edge_offset_sf <= ClockSetpointAnchor::MAX_LIVE_EDGE_OFFSET_SF);
         if let Some(val) = anchor.anchored {
-            if step_sf.is_finite() && step_sf > 0.0 {
+            let cur_off = if init_offset.is_finite() {
+                init_offset.clamp(0.0, ClockSetpointAnchor::MAX_LIVE_EDGE_OFFSET_SF)
+            } else {
+                0.0
+            };
+            let will_apply = step_sf.is_finite()
+                && step_sf > 0.0
+                && cur_off < ClockSetpointAnchor::MAX_LIVE_EDGE_OFFSET_SF;
+            if will_apply {
                 assert!(val.is_finite());
                 assert!(val >= 1.0 && val <= 200.0);
                 if init_anchor.is_finite() && init_anchor >= 1.0 && init_anchor <= 200.0 {
                     assert!(val >= init_anchor);
                     assert!(val <= init_anchor + 1.0 || val == 200.0);
                 }
+                assert!(anchor.live_edge_offset_sf >= cur_off);
+                assert_eq!(anchor.win_obs_count, 0);
+                assert_eq!(anchor.win_obs_sum, 0.0);
             } else {
-                // Non-finite or non-positive step must be a no-op.
                 assert!(has_anchor);
             }
         }
-        if step_sf.is_finite() && step_sf > 0.0 {
+    }
+
+    #[kani::proof]
+    fn kani_clock_setpoint_anchor_backlog_trim_and_reset_invariants() {
+        let mut anchor = ClockSetpointAnchor::default();
+        let init_anchor: f32 = kani::any();
+        let init_offset: f32 = kani::any();
+        let skipped_sf: f32 = kani::any();
+        kani::assume(init_anchor.is_finite() && init_anchor >= 1.0 && init_anchor <= 200.0);
+        anchor.anchored = Some(init_anchor);
+        anchor.live_edge_offset_sf = init_offset;
+
+        let trimmed = anchor.on_backlog_trim(skipped_sf);
+        assert!(anchor.live_edge_offset_sf.is_finite());
+        assert!(anchor.live_edge_offset_sf >= 0.0);
+        assert!(anchor.live_edge_offset_sf <= ClockSetpointAnchor::MAX_LIVE_EDGE_OFFSET_SF);
+        let a = anchor.anchored.unwrap();
+        assert!(a.is_finite() && a >= 1.0 && a <= 200.0);
+        if trimmed {
+            assert!(skipped_sf.is_finite() && skipped_sf > 0.0);
+            assert!(a <= init_anchor);
             assert_eq!(anchor.win_obs_count, 0);
             assert_eq!(anchor.win_obs_sum, 0.0);
+        } else {
+            assert_eq!(a, init_anchor);
         }
+
+        anchor.reset();
+        assert!(anchor.anchored.is_none());
+        assert!(anchor.prev_raw.is_none());
+        assert_eq!(anchor.live_edge_offset_sf, 0.0);
+        assert_eq!(anchor.pending_drop_sf, 0.0);
+        assert_eq!(anchor.win_obs_count, 0);
+        assert_eq!(anchor.win_obs_sum, 0.0);
     }
 }
