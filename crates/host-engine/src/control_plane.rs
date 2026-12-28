@@ -2230,3 +2230,388 @@ mod replay_guard_tests {
     }
 }
 
+#[cfg(test)]
+mod smart_auto_boundary_tests {
+    use super::*;
+
+    #[test]
+    fn fast_collapse_window_exact_ms_bounds_and_5_to_15s_preservation() {
+        let base = Instant::now();
+        let mut gate = SmartAutoProbeGate::new();
+
+        // 4,999 ms (< 5 s) is a fast collapse -> increments count and suppresses pair_fec.
+        assert!(!gate.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, base));
+        assert!(!gate.observe_tx_mode(
+            CodecMode::OpusRld,
+            SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE + 1,
+            base + Duration::from_millis(4_999),
+        ));
+        assert_eq!(gate.fast_collapses, 1);
+        assert!(gate.should_suppress_pair_fec());
+        assert!(gate.lockout_until.is_none());
+
+        // 5,000 ms (== SMART_AUTO_FAST_COLLAPSE_WINDOW) is NOT fast and < 15 s:
+        // preserves fast_collapses without incrementing or resetting.
+        let t1 = base + Duration::from_secs(20);
+        assert!(!gate.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, t1));
+        assert!(!gate.observe_tx_mode(
+            CodecMode::OpusRld,
+            80,
+            t1 + Duration::from_millis(5_000),
+        ));
+        assert_eq!(gate.fast_collapses, 1);
+        assert!(gate.should_suppress_pair_fec());
+        assert!(gate.lockout_until.is_none());
+
+        // 14,999 ms (< 15 s) in Lossless does NOT reset fast_collapses or pair_fec suppression.
+        let t2 = base + Duration::from_secs(40);
+        assert!(!gate.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, t2));
+        assert!(!gate.observe_tx_mode(
+            CodecMode::StudioLosslessLpc,
+            0,
+            t2 + Duration::from_millis(14_999),
+        ));
+        assert_eq!(gate.fast_collapses, 1);
+        assert!(gate.should_suppress_pair_fec());
+
+        // 15,000 ms (== SMART_AUTO_COLLAPSE_RESET_AFTER) resets both.
+        assert!(!gate.observe_tx_mode(
+            CodecMode::StudioLosslessLpc,
+            0,
+            t2 + Duration::from_millis(15_000),
+        ));
+        assert_eq!(gate.fast_collapses, 0);
+        assert!(!gate.should_suppress_pair_fec());
+    }
+
+    #[test]
+    fn probe_gate_dwell_exact_ms_boundary_and_lockout_priority() {
+        let base = Instant::now();
+        let mut governor = LossGovernor::new(base);
+        let mut gate = SmartAutoProbeGate::new();
+
+        governor.update_with_floor(80, 0, base);
+        let after_hold = base + SMART_AUTO_LOSS_HOLD;
+
+        // First call at hold expiry arms dwell_since and holds at 46‰.
+        let (floor, expired) = gate.release_floor(0, &governor, after_hold);
+        assert_eq!(floor, SMART_AUTO_PROBE_HOLD_FLOOR_PERMILLE);
+        assert!(!expired);
+        assert_eq!(gate.dwell_since, Some(after_hold));
+
+        // At 14,999 ms of clean dwell, release_floor must still block Lossless.
+        let (floor, expired) = gate.release_floor(0, &governor, after_hold + Duration::from_millis(14_999));
+        assert_eq!(floor, SMART_AUTO_PROBE_HOLD_FLOOR_PERMILLE);
+        assert!(!expired);
+
+        // At exactly 15,000 ms, probe dwell is met and release_floor unlocks to 0.
+        let (floor, expired) = gate.release_floor(0, &governor, after_hold + Duration::from_millis(15_000));
+        assert_eq!(floor, 0);
+        assert!(!expired);
+
+        // Active lockout overrides satisfied dwell until lockout_until expires.
+        gate.lockout_until = Some(after_hold + Duration::from_secs(300));
+        let (floor, expired) = gate.release_floor(0, &governor, after_hold + Duration::from_millis(299_999));
+        assert_eq!(floor, SMART_AUTO_PROBE_HOLD_FLOOR_PERMILLE);
+        assert!(!expired);
+        let (floor, expired) = gate.release_floor(0, &governor, after_hold + Duration::from_secs(300));
+        assert_eq!(floor, 0);
+        assert!(expired);
+        assert!(gate.lockout_until.is_none());
+    }
+
+    #[test]
+    fn loss_governor_hold_backoff_cap_and_reset_exact_bounds() {
+        let base = Instant::now();
+        let mut gov = LossGovernor::new(base);
+        assert_eq!(gov.hold_secs, 12);
+
+        // Episode 1: 12 s hold -> release.
+        gov.update(60, base);
+        assert_eq!(gov.hold_secs, 12);
+        assert_eq!(gov.hold_until, base + Duration::from_secs(12));
+        // 1 ms before hold expiry must not release.
+        assert_eq!(gov.update(0, base + Duration::from_millis(11_999)), 60);
+        // Step down after hold expiry: 60 -> 35 (<= 45‰) stamps last_release_at.
+        let r1 = base + Duration::from_secs(12);
+        assert_eq!(gov.update(0, r1), 35);
+        assert_eq!(gov.last_release_at, Some(r1));
+
+        // Episode 2 inside rearm window (< 75 s): 12 -> 36 s.
+        let a2 = r1 + Duration::from_secs(10);
+        gov.update(60, a2);
+        assert_eq!(gov.hold_secs, 36);
+        assert_eq!(gov.hold_until, a2 + Duration::from_secs(36));
+        let r2 = a2 + Duration::from_secs(36);
+        assert_eq!(gov.update(0, r2), 35);
+
+        // Episode 3 inside rearm window: 36 -> 90 s (capped from 108 s).
+        let a3 = r2 + Duration::from_secs(10);
+        gov.update(60, a3);
+        assert_eq!(gov.hold_secs, 90);
+        assert_eq!(gov.hold_until, a3 + Duration::from_secs(90));
+        let r3 = a3 + Duration::from_secs(90);
+        assert_eq!(gov.update(0, r3), 35);
+
+        // Episode 4 inside rearm window: stays capped at 90 s.
+        let a4 = r3 + Duration::from_secs(10);
+        gov.update(60, a4);
+        assert_eq!(gov.hold_secs, 90);
+        let r4 = a4 + Duration::from_secs(90);
+        assert_eq!(gov.update(0, r4), 35);
+
+        // 89,999 ms uninterrupted sub-threshold keeps escalated 90 s hold.
+        gov.update(0, r4 + Duration::from_millis(89_999));
+        assert_eq!(gov.hold_secs, 90);
+
+        // 90,000 ms uninterrupted sub-threshold resets hold back to 12 s.
+        gov.update(0, r4 + Duration::from_millis(90_000));
+        assert_eq!(gov.hold_secs, 12);
+    }
+}
+
+#[cfg(kani)]
+mod kani_smart_auto_governors {
+    use super::*;
+
+    /// Pure deterministic epoch `Instant` for Kani (avoids `clock_gettime` FFI).
+    #[inline]
+    fn kani_epoch() -> Instant {
+        // SAFETY: On Unix/Linux/Windows std, an all-zero Instant represents a
+        // valid monotonic timestamp with zero sub-second nanoseconds.
+        unsafe { std::mem::zeroed() }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_loss_governor_hold_backoff_and_no_premature_release() {
+        let base = kani_epoch();
+        let raw_attack: u16 = kani::any();
+        let raw_quiet: u16 = kani::any();
+        let dt_before_hold_ms: u64 = kani::any();
+        let dt_rearm_s: u64 = kani::any();
+        let dt_reset_s: u64 = kani::any();
+
+        kani::assume(raw_attack > SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE && raw_attack <= 1000);
+        kani::assume(raw_quiet <= SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE);
+        kani::assume(dt_before_hold_ms < SMART_AUTO_LOSS_HOLD.as_millis() as u64);
+        kani::assume(dt_rearm_s < SMART_AUTO_RELEASE_REARM_WINDOW.as_secs());
+        kani::assume(dt_reset_s < 200);
+
+        let mut gov = LossGovernor::new(base);
+        assert_eq!(gov.hold_secs, 12);
+
+        // Initial attack sets hold_until = base + 12 s and keeps value >= raw_attack.
+        let v1 = gov.update_with_floor(raw_attack, 0, base);
+        assert_eq!(v1, raw_attack);
+        assert_eq!(gov.hold_secs, 12);
+        assert_eq!(gov.hold_until, base + Duration::from_secs(12));
+        assert!(gov.last_release_at.is_none());
+
+        // No premature release before hold deadline.
+        let t_hold = base + Duration::from_millis(dt_before_hold_ms);
+        let v_hold = gov.update_with_floor(raw_quiet, 0, t_hold);
+        assert!(v_hold >= v1);
+        assert!(gov.last_release_at.is_none());
+
+        // Simulate release after hold expiry by stepping down until <= 45‰.
+        let mut t = base + Duration::from_secs(12);
+        gov.value = SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE + 10;
+        let v_rel = gov.update_with_floor(raw_quiet, 0, t);
+        assert!(v_rel <= SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE);
+        assert_eq!(gov.last_release_at, Some(t));
+
+        // Escalation 1: 12 -> 36 s on re-arm within 75 s.
+        t += Duration::from_secs(dt_rearm_s);
+        let prev_hold = gov.hold_secs;
+        gov.update_with_floor(raw_attack, 0, t);
+        assert_eq!(gov.hold_secs, 36);
+        assert!(gov.hold_secs >= prev_hold);
+        assert!(gov.hold_secs <= SMART_AUTO_MAX_HOLD_SECS);
+        assert_eq!(gov.hold_until, t + Duration::from_secs(36));
+
+        // Release again and escalate 2: 36 -> 90 s (cap).
+        t += Duration::from_secs(36);
+        gov.value = SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE + 10;
+        let _ = gov.update_with_floor(raw_quiet, 0, t);
+        assert_eq!(gov.last_release_at, Some(t));
+
+        t += Duration::from_secs(dt_rearm_s);
+        let prev_hold = gov.hold_secs;
+        gov.update_with_floor(raw_attack, 0, t);
+        assert_eq!(gov.hold_secs, 90);
+        assert!(gov.hold_secs >= prev_hold);
+        assert!(gov.hold_secs <= SMART_AUTO_MAX_HOLD_SECS);
+
+        // Release again and verify clean reset iff uninterrupted quiet >= 90 s.
+        t += Duration::from_secs(90);
+        gov.value = SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE + 10;
+        let _ = gov.update_with_floor(raw_quiet, 0, t);
+        let t_rel = t;
+        assert_eq!(gov.last_release_at, Some(t_rel));
+
+        let t_check = t_rel + Duration::from_secs(dt_reset_s);
+        let _ = gov.update_with_floor(raw_quiet, 0, t_check);
+        if dt_reset_s >= SMART_AUTO_HOLD_RESET_AFTER.as_secs() {
+            assert_eq!(gov.hold_secs, SMART_AUTO_LOSS_HOLD.as_secs());
+            kani::cover!(true, "hold_reset_reached");
+        } else {
+            assert_eq!(gov.hold_secs, SMART_AUTO_MAX_HOLD_SECS);
+            kani::cover!(true, "hold_preserved_before_reset");
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_loss_governor_release_floor_blocks_lossless_and_release_stamp() {
+        let base = kani_epoch();
+        let raw_attack: u16 = kani::any();
+        let raw_quiet: u16 = kani::any();
+        let dt_after_hold_s: u64 = kani::any();
+
+        kani::assume(raw_attack > SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE && raw_attack <= 1000);
+        kani::assume(raw_quiet <= SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE);
+        kani::assume(dt_after_hold_s >= SMART_AUTO_LOSS_HOLD.as_secs() && dt_after_hold_s < 120);
+
+        let mut gov = LossGovernor::new(base);
+        gov.update_with_floor(raw_attack, 0, base);
+
+        let t_after = base + Duration::from_secs(dt_after_hold_s);
+        let out = gov.update_with_floor(raw_quiet, SMART_AUTO_PROBE_HOLD_FLOOR_PERMILLE, t_after);
+
+        // Floor keeps governor strictly above lossless threshold and never stamps last_release_at.
+        assert!(out >= SMART_AUTO_PROBE_HOLD_FLOOR_PERMILLE);
+        assert!(out > SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE);
+        assert!(gov.last_release_at.is_none());
+        kani::cover!(out == SMART_AUTO_PROBE_HOLD_FLOOR_PERMILLE, "clamped_to_floor");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_smart_auto_probe_gate_dwell_and_no_premature_unlock() {
+        let base = kani_epoch();
+        let gov_value: u16 = kani::any();
+        let raw_loss: u16 = kani::any();
+        let dwell_elapsed_s: u64 = kani::any();
+        let lockout_active: bool = kani::any();
+        let lockout_remaining_s: u64 = kani::any();
+
+        kani::assume(gov_value > SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE && gov_value <= 1000);
+        kani::assume(raw_loss <= 1000);
+        kani::assume(dwell_elapsed_s <= 30);
+        kani::assume(lockout_remaining_s <= 300);
+
+        let mut gov = LossGovernor::new(base);
+        gov.value = gov_value;
+        gov.hold_until = base;
+
+        let mut gate = SmartAutoProbeGate::new();
+        gate.dwell_since = Some(base);
+        let now = base + Duration::from_secs(dwell_elapsed_s);
+        if lockout_active {
+            gate.lockout_until = Some(now + Duration::from_secs(lockout_remaining_s));
+        }
+
+        let (floor, expired) = gate.release_floor(raw_loss, &gov, now);
+
+        // Lockout expiry check.
+        if lockout_active && lockout_remaining_s == 0 {
+            assert!(expired);
+            assert!(gate.lockout_until.is_none());
+            kani::cover!(true, "lockout_expired");
+        } else {
+            assert!(!expired);
+        }
+
+        // High loss or open lockout must never unlock Lossless.
+        if lockout_active && lockout_remaining_s > 0 {
+            assert_eq!(floor, SMART_AUTO_PROBE_HOLD_FLOOR_PERMILLE);
+            kani::cover!(true, "lockout_blocks_probe");
+        } else if raw_loss > SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE
+            || gov_value > SMART_AUTO_HIGH_LOSS_THRESHOLD_PERMILLE
+        {
+            assert!(gate.dwell_since.is_none());
+            assert_eq!(floor, SMART_AUTO_PROBE_HOLD_FLOOR_PERMILLE);
+            kani::cover!(true, "high_loss_clears_dwell");
+        } else if dwell_elapsed_s < SMART_AUTO_PROBE_DWELL.as_secs() {
+            assert_eq!(floor, SMART_AUTO_PROBE_HOLD_FLOOR_PERMILLE);
+            kani::cover!(true, "dwell_not_yet_met");
+        } else {
+            assert_eq!(floor, 0);
+            kani::cover!(true, "dwell_met_unlocks");
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_smart_auto_probe_gate_fast_collapse_lockout_and_reset() {
+        let base = kani_epoch();
+        let prior_collapses: u8 = kani::any();
+        let prior_suppress: bool = kani::any();
+        let elapsed_s: u64 = kani::any();
+        let worst_loss: u16 = kani::any();
+        let collapse_to_opus: bool = kani::any();
+
+        kani::assume(prior_collapses <= 3);
+        kani::assume(elapsed_s <= 30);
+        kani::assume(worst_loss <= 1000);
+
+        let mut gate = SmartAutoProbeGate::new();
+        gate.was_lossless = true;
+        gate.last_entered_lossless = Some(base);
+        gate.fast_collapses = prior_collapses;
+        gate.suppress_pair_fec = prior_suppress;
+
+        let now = base + Duration::from_secs(elapsed_s);
+        let next_mode = if collapse_to_opus {
+            CodecMode::OpusRld
+        } else {
+            CodecMode::StudioLosslessLpc
+        };
+
+        let locked_out = gate.observe_tx_mode(next_mode, worst_loss, now);
+
+        if !collapse_to_opus {
+            assert!(gate.was_lossless);
+            assert!(!locked_out);
+            if elapsed_s >= SMART_AUTO_COLLAPSE_RESET_AFTER.as_secs() {
+                assert_eq!(gate.fast_collapses, 0);
+                assert!(!gate.suppress_pair_fec);
+                kani::cover!(true, "lossless_resets_collapses");
+            } else {
+                assert_eq!(gate.fast_collapses, prior_collapses);
+                assert_eq!(gate.suppress_pair_fec, prior_suppress);
+            }
+        } else {
+            assert!(!gate.was_lossless);
+            assert!(gate.last_entered_lossless.is_none());
+            if worst_loss <= SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE {
+                // BT-switch guard: must not count as fast collapse.
+                assert_eq!(gate.fast_collapses, prior_collapses);
+                assert_eq!(gate.suppress_pair_fec, prior_suppress);
+                assert!(!locked_out);
+                kani::cover!(true, "bt_guard_ignores_low_loss");
+            } else if elapsed_s < SMART_AUTO_FAST_COLLAPSE_WINDOW.as_secs() {
+                let expected = prior_collapses.saturating_add(1);
+                assert_eq!(gate.fast_collapses, expected);
+                assert!(gate.suppress_pair_fec);
+                if expected >= SMART_AUTO_LOCKOUT_COLLAPSE_COUNT {
+                    assert!(locked_out);
+                    assert_eq!(gate.lockout_until, Some(now + SMART_AUTO_LOSSLESS_LOCKOUT));
+                    kani::cover!(true, "fast_collapse_triggers_lockout");
+                } else {
+                    assert!(!locked_out);
+                    assert!(gate.lockout_until.is_none());
+                }
+            } else {
+                // 5..15 s (and >= 15 s) collapses intentionally preserve fast_collapses.
+                assert_eq!(gate.fast_collapses, prior_collapses);
+                assert_eq!(gate.suppress_pair_fec, prior_suppress);
+                assert!(!locked_out);
+                kani::cover!(true, "non_fast_collapse_preserves_count");
+            }
+        }
+    }
+}
+
+
