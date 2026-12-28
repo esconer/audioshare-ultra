@@ -5,6 +5,7 @@ import {
   normalizeGitHubRelease,
   parseSha256Sums,
   partitionReleases,
+  resolveReleaseArtifactsForOS,
   type ReleaseRecord,
 } from "./githubReleases";
 
@@ -120,5 +121,43 @@ describe("matchPlatformAssets & normalizeGitHubRelease", () => {
       [mkRelease({ tagName: "v1.2.0", body: "Curated notes" })]
     );
     expect(merged[0].body).toBe("Curated notes");
+  });
+});
+
+describe("resolveReleaseArtifactsForOS", () => {
+  it("renders full rich matrix + extra Linux bundle/CLI for newer releases and filters sidecars", () => {
+    const rel = mkRelease({
+      tagName: "v1.2.0",
+      assets: [
+        { name: "audioshare-ultra_1.2.0_amd64.deb", url: "https://example.com/a.deb", size: 4_000_000, sizeLabel: "3.8 MB" },
+        { name: "audioshare-ultra-gui-1.2.0-x86_64.AppImage", url: "https://example.com/a.AppImage", size: 8_000_000, sizeLabel: "7.6 MB" },
+        { name: "audioshare-ultra-1.2.0-1.x86_64.rpm", url: "https://example.com/a.rpm", size: 4_100_000, sizeLabel: "3.9 MB" },
+        { name: "audioshare-ultra-linux-x86_64-bundle.tar.gz", url: "https://example.com/a.tar.gz", size: 5_000_000, sizeLabel: "4.8 MB" },
+        { name: "audioshare-ultra-cli-linux-x86_64", url: "https://example.com/cli", size: 2_000_000, sizeLabel: "1.9 MB" },
+        { name: "audioshare-ultra_1.2.0_amd64.deb.sigstore.json", url: "https://example.com/sig", size: 1000, sizeLabel: "1 KB" },
+        { name: "SHA256SUMS.txt", url: "https://example.com/sha", size: 500, sizeLabel: "1 KB" },
+      ],
+    });
+    const rows = resolveReleaseArtifactsForOS(rel, "linux");
+    expect(rows.map((r) => r.key)).toEqual([
+      "linux-deb",
+      "linux-appimage",
+      "linux-rpm",
+      "extra-audioshare-ultra-linux-x86_64-bundle.tar.gz",
+      "extra-audioshare-ultra-cli-linux-x86_64",
+    ]);
+  });
+
+  it("renders only actually published assets for sparse older releases with zero ghost rows", () => {
+    const oldRel = mkRelease({
+      tagName: "v1.1.1",
+      assets: [
+        { name: "audioshare-ultra-android.apk", url: "https://example.com/app.apk", size: 10_000_000, sizeLabel: "9.5 MB" },
+        { name: "SHA256SUMS.txt", url: "https://example.com/sha", size: 200, sizeLabel: "1 KB" },
+      ],
+    });
+    expect(resolveReleaseArtifactsForOS(oldRel, "android").map((r) => r.key)).toEqual(["android-apk"]);
+    expect(resolveReleaseArtifactsForOS(oldRel, "linux")).toEqual([]);
+    expect(resolveReleaseArtifactsForOS(oldRel, "windows")).toEqual([]);
   });
 });

@@ -391,3 +391,133 @@ export async function loadReleasesHybrid(
     signal?.removeEventListener("abort", forwardAbort);
   }
 }
+
+export interface ResolvedArtifactRow {
+  key: string;
+  tag: string;
+  format: string;
+  title: string;
+  desc: string;
+  fileName: string;
+  url: string;
+  primary: boolean;
+  sha256?: string;
+}
+
+const SIDECAR_RE = /(\.sigstore\.json|\.asc|\.sha256|^SHA256SUMS\.txt$|^latest\.json$|^RELEASE-SIGNING-KEY\.asc$)/i;
+
+function isSidecarAsset(name: string): boolean {
+  return SIDECAR_RE.test(name);
+}
+
+function classifyAssetOS(name: string): OSId | null {
+  const lower = name.toLowerCase();
+  if (lower.endsWith(".apk") || lower.includes("android")) return "android";
+  if (lower.endsWith(".exe") || lower.endsWith(".msi") || lower.includes("windows") || lower.includes("win64")) {
+    return "windows";
+  }
+  if (
+    lower.endsWith(".deb") ||
+    lower.endsWith(".rpm") ||
+    lower.endsWith(".appimage") ||
+    lower.endsWith(".tar.gz") ||
+    lower.endsWith(".tar.xz") ||
+    lower.includes("linux")
+  ) {
+    return "linux";
+  }
+  return null;
+}
+
+function describeExtraAsset(name: string): { tag: string; title: string; desc: string } {
+  const lower = name.toLowerCase();
+  if (lower.includes("bundle") && lower.endsWith(".tar.gz")) {
+    return {
+      tag: "COMPLETE TARBALL",
+      title: "Full Linux Bundle (.tar.gz)",
+      desc: "Portable archive with Studio Console GUI and headless as-ultra CLI.",
+    };
+  }
+  if (lower.includes("cli")) {
+    return {
+      tag: "HEADLESS CLI",
+      title: "CLI Binary (as-ultra)",
+      desc: "Standalone command-line host, receiver, and LatencySonar binary.",
+    };
+  }
+  return {
+    tag: "RELEASE ASSET",
+    title: name,
+    desc: "Published release binary for this version.",
+  };
+}
+
+/**
+ * Resolves the downloadable rows for a given release & OS:
+ * - Newer releases with full assets get the complete rich PLATFORM_DOWNLOADS matrix
+ *   plus any extra OS binaries (e.g. Linux .tar.gz bundle / CLI).
+ * - Older sparse releases only show assets actually published in that tag (zero ghost rows),
+ *   filtering out signature/checksum sidecars.
+ * - Offline fallback (release.assets.length === 0) shows the standard matrix linking to GitHub.
+ */
+export function resolveReleaseArtifactsForOS(
+  release: ReleaseRecord | null,
+  os: OSId
+): ResolvedArtifactRow[] {
+  const plat = PLATFORM_DOWNLOADS[os];
+  const fallbackUrl = release?.htmlUrl ?? RELEASES_LATEST_URL;
+
+  if (!release || release.assets.length === 0) {
+    return plat.artifacts.map((art) => ({
+      key: art.slot,
+      tag: art.tag,
+      format: art.format,
+      title: art.title,
+      desc: art.desc,
+      fileName: art.defaultFile,
+      url: fallbackUrl,
+      primary: Boolean(art.primary),
+    }));
+  }
+
+  const rows: ResolvedArtifactRow[] = [];
+  const usedNames = new Set<string>();
+
+  for (const art of plat.artifacts) {
+    const found = release.assets.find((a) => art.matcher(a.name));
+    if (found) {
+      usedNames.add(found.name);
+      rows.push({
+        key: art.slot,
+        tag: art.tag,
+        format: found.sizeLabel || art.format,
+        title: art.title,
+        desc: art.desc,
+        fileName: found.name,
+        url: found.url,
+        primary: Boolean(art.primary),
+        sha256: release.sha256Map[found.name],
+      });
+    }
+  }
+
+  for (const asset of release.assets) {
+    if (usedNames.has(asset.name) || isSidecarAsset(asset.name)) continue;
+    if (classifyAssetOS(asset.name) !== os) continue;
+    usedNames.add(asset.name);
+    const meta = describeExtraAsset(asset.name);
+    rows.push({
+      key: `extra-${asset.name}`,
+      tag: meta.tag,
+      format: asset.sizeLabel || "Binary",
+      title: meta.title,
+      desc: meta.desc,
+      fileName: asset.name,
+      url: asset.url,
+      primary: rows.length === 0,
+      sha256: release.sha256Map[asset.name],
+    });
+  }
+
+  return rows;
+}

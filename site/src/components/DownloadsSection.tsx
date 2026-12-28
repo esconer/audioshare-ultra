@@ -5,6 +5,7 @@ import {
   matchPlatformAssets,
   RELEASES_LATEST_URL,
   RELEASES_PAGE_URL,
+  resolveReleaseArtifactsForOS,
   type PartitionedReleases,
   type ReleaseRecord,
 } from "../utils/githubReleases";
@@ -22,8 +23,15 @@ type ChannelId = "stable" | "beta";
 
 export function DownloadsSection(props: DownloadsSectionProps) {
   const [channel, setChannel] = createSignal<ChannelId>("stable");
+  const [selectedArchiveTag, setSelectedArchiveTag] = createSignal<string | null>(null);
   const [archiveOpen, setArchiveOpen] = createSignal(false);
   const [showSha, setShowSha] = createSignal(false);
+
+  const selectedArchiveRelease = createMemo<ReleaseRecord | null>(() => {
+    const tag = selectedArchiveTag();
+    if (!tag) return null;
+    return props.partitioned().allReleases.find((r) => r.tagName === tag) ?? null;
+  });
 
   const activeChannel = createMemo<ChannelId>(() => {
     if (channel() === "beta" && !props.partitioned().latestBeta) {
@@ -33,12 +41,26 @@ export function DownloadsSection(props: DownloadsSectionProps) {
   });
 
   const activeRelease = createMemo<ReleaseRecord | null>(() => {
+    const archived = selectedArchiveRelease();
+    if (archived) return archived;
     const p = props.partitioned();
     return activeChannel() === "beta" ? p.latestBeta ?? p.latestStable : p.latestStable;
   });
 
+  const isViewingArchive = createMemo(() => {
+    const archived = selectedArchiveRelease();
+    if (!archived) return false;
+    const p = props.partitioned();
+    return (
+      archived.tagName !== p.latestStable?.tagName && archived.tagName !== p.latestBeta?.tagName
+    );
+  });
+
   const matchedAssets = createMemo(() => matchPlatformAssets(activeRelease()));
   const activePlatform = createMemo(() => PLATFORM_DOWNLOADS[props.selectedOS()]);
+  const resolvedRows = createMemo(() =>
+    resolveReleaseArtifactsForOS(activeRelease(), props.selectedOS())
+  );
 
   const releaseTag = createMemo(() => activeRelease()?.tagName ?? "LATEST");
   const releasePageUrl = createMemo(() => activeRelease()?.htmlUrl ?? RELEASES_LATEST_URL);
@@ -47,14 +69,32 @@ export function DownloadsSection(props: DownloadsSectionProps) {
     if (!rel) return "COSIGN KEYLESS OIDC · GITHUB SLSA";
     const dt = formatReleaseDate(rel.publishedAt);
     const channelTag = rel.prerelease ? "PRE-RELEASE" : "STABLE";
-    return dt ? `${dt.toUpperCase()} · ${channelTag} · COSIGN + SLSA` : `${channelTag} · COSIGN + SLSA`;
+    return dt
+      ? `${dt.toUpperCase()} · ${channelTag} · COSIGN + SLSA`
+      : `${channelTag} · COSIGN + SLSA`;
   });
 
-  const hasAnySha = createMemo(() =>
-    Object.values(matchedAssets().bySlot).some((a) => Boolean(a.sha256))
-  );
-
+  const hasAnySha = createMemo(() => resolvedRows().some((r) => Boolean(r.sha256)));
   const archiveCount = createMemo(() => props.partitioned().allReleases.length);
+
+  const selectChannel = (next: ChannelId) => {
+    setSelectedArchiveTag(null);
+    setChannel(next);
+  };
+
+  const selectArchiveVersion = (rel: ReleaseRecord) => {
+    const p = props.partitioned();
+    if (rel.tagName === p.latestStable?.tagName) {
+      setSelectedArchiveTag(null);
+      setChannel("stable");
+    } else if (rel.tagName === p.latestBeta?.tagName) {
+      setSelectedArchiveTag(null);
+      setChannel("beta");
+    } else {
+      setSelectedArchiveTag(rel.tagName);
+    }
+    setArchiveOpen(false);
+  };
 
   return (
     <section id="binaries" class="bench-panel border-b border-[var(--line)]">
@@ -112,10 +152,10 @@ export function DownloadsSection(props: DownloadsSectionProps) {
             <button
               type="button"
               role="tab"
-              aria-selected={activeChannel() === "stable" ? "true" : "false"}
-              onClick={() => setChannel("stable")}
+              aria-selected={!isViewingArchive() && activeChannel() === "stable" ? "true" : "false"}
+              onClick={() => selectChannel("stable")}
               class={`px-3 py-2 border cursor-pointer transition flex items-center gap-2 ${
-                activeChannel() === "stable"
+                !isViewingArchive() && activeChannel() === "stable"
                   ? "border-[var(--phosphor)] bg-[var(--phosphor)]/15 text-[var(--ink)] font-bold"
                   : "border-[var(--line)] text-[var(--ink-muted)] hover:border-[var(--line-strong)]"
               }`}
@@ -129,10 +169,10 @@ export function DownloadsSection(props: DownloadsSectionProps) {
                 <button
                   type="button"
                   role="tab"
-                  aria-selected={activeChannel() === "beta" ? "true" : "false"}
-                  onClick={() => setChannel("beta")}
+                  aria-selected={!isViewingArchive() && activeChannel() === "beta" ? "true" : "false"}
+                  onClick={() => selectChannel("beta")}
                   class={`px-3 py-2 border cursor-pointer transition flex items-center gap-2 ${
-                    activeChannel() === "beta"
+                    !isViewingArchive() && activeChannel() === "beta"
                       ? "border-[var(--warn)] bg-[var(--warn)]/15 text-[var(--ink)] font-bold"
                       : "border-[var(--line)] text-[var(--ink-muted)] hover:border-[var(--warn)]"
                   }`}
@@ -176,7 +216,7 @@ export function DownloadsSection(props: DownloadsSectionProps) {
                 aria-controls="release-archive-drawer"
                 onClick={() => setArchiveOpen((o) => !o)}
                 class={`px-3 py-2 border cursor-pointer transition ${
-                  archiveOpen()
+                  archiveOpen() || isViewingArchive()
                     ? "border-[var(--ink)] bg-[var(--ink)] text-[var(--bg)] font-bold"
                     : "border-[var(--line-strong)] text-[var(--ink)] hover:border-[var(--signal)]"
                 }`}
@@ -187,8 +227,27 @@ export function DownloadsSection(props: DownloadsSectionProps) {
           </div>
         </div>
 
+        {/* Archived Version Banner */}
+        <Show when={isViewingArchive() && activeRelease()}>
+          {(rel) => (
+            <div class="px-5 sm:px-8 py-2.5 border-b border-[var(--line)] bg-[var(--usb)]/12 font-mono text-[11px] flex flex-wrap items-center justify-between gap-2">
+              <span class="text-[var(--ink)]">
+                <strong class="text-[var(--usb)]">ARCHIVED VERSION ({rel().tagName}):</strong>{" "}
+                Showing only the binaries actually published in this release.
+              </span>
+              <button
+                type="button"
+                onClick={() => selectChannel("stable")}
+                class="px-2.5 py-1 border border-[var(--phosphor)] text-[var(--phosphor)] font-bold hover:bg-[var(--phosphor)]/15 cursor-pointer transition"
+              >
+                RETURN TO LATEST STABLE ({props.partitioned().latestStable?.tagName ?? "LATEST"})
+              </button>
+            </div>
+          )}
+        </Show>
+
         {/* Pre-release caution bar when Beta channel is active */}
-        <Show when={activeChannel() === "beta" && props.partitioned().latestBeta}>
+        <Show when={!isViewingArchive() && activeChannel() === "beta" && props.partitioned().latestBeta}>
           {(beta) => (
             <div class="px-5 sm:px-8 py-2.5 border-b border-[var(--line)] bg-[var(--warn)]/10 font-mono text-[11px] flex flex-wrap items-center justify-between gap-2">
               <span class="text-[var(--ink)]">
@@ -240,54 +299,69 @@ export function DownloadsSection(props: DownloadsSectionProps) {
           {activePlatform().subtitle}
         </div>
 
-        {/* Raw Architectural Firmware Rows */}
+        {/* Raw Architectural Firmware Rows (Asset-Driven: Full Matrix for Newer Releases, Exact Files for Older Tags) */}
         <div class="divide-y divide-[var(--line)]">
-          <For each={activePlatform().artifacts}>
-            {(art) => {
-              const live = () => matchedAssets().bySlot[art.slot];
-              return (
-                <div class="px-5 sm:px-8 py-5 grid grid-cols-1 md:grid-cols-12 gap-4 items-center hover:bg-[var(--hover-bg)] transition">
-                  <div class="md:col-span-5 min-w-0">
-                    <div class="flex items-center gap-2 font-mono text-[10px]">
-                      <span class="px-1.5 py-0.5 border border-[var(--line-strong)] text-[var(--phosphor)] font-bold">
-                        {art.tag}
-                      </span>
-                      <span class="text-[var(--ink-dim)]">{live()?.size || art.format}</span>
-                    </div>
-                    <h3 class="mt-1.5 text-lg font-bold">{art.title}</h3>
-                    <p class="mt-1 text-xs text-[var(--ink-muted)]">{art.desc}</p>
+          <For
+            each={resolvedRows()}
+            fallback={
+              <div class="px-5 sm:px-8 py-7 font-mono text-xs text-[var(--ink-muted)] flex flex-wrap items-center justify-between gap-3">
+                <span>
+                  No {activePlatform().label} binaries were published for{" "}
+                  <strong class="text-[var(--ink)]">{releaseTag()}</strong>. Switch OS tabs or view all files on GitHub.
+                </span>
+                <a
+                  href={releasePageUrl()}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="px-3 py-2 border border-[var(--line-strong)] text-[var(--usb)] font-bold hover:border-[var(--usb)] transition"
+                >
+                  VIEW {releaseTag()} ON GITHUB ↗
+                </a>
+              </div>
+            }
+          >
+            {(row) => (
+              <div class="px-5 sm:px-8 py-5 grid grid-cols-1 md:grid-cols-12 gap-4 items-center hover:bg-[var(--hover-bg)] transition">
+                <div class="md:col-span-5 min-w-0">
+                  <div class="flex items-center gap-2 font-mono text-[10px]">
+                    <span class="px-1.5 py-0.5 border border-[var(--line-strong)] text-[var(--phosphor)] font-bold">
+                      {row.tag}
+                    </span>
+                    <span class="text-[var(--ink-dim)]">{row.format}</span>
                   </div>
-
-                  <div class="md:col-span-4 min-w-0 space-y-1.5">
-                    <div class="px-3 py-2 border border-[var(--line)] bg-[var(--surface-solid)] font-mono text-[11px] text-[var(--ink-muted)] truncate">
-                      {live()?.name || art.defaultFile}
-                    </div>
-                    <Show when={showSha() && live()?.sha256}>
-                      {(hash) => (
-                        <div class="px-3 py-1.5 border border-[var(--line)] bg-[var(--surface-solid)] font-mono text-[10px] text-[var(--ink-dim)] overflow-x-auto thin-scroll">
-                          SHA256: <span class="text-[var(--phosphor)]">{hash()}</span>
-                        </div>
-                      )}
-                    </Show>
-                  </div>
-
-                  <div class="md:col-span-3 flex md:justify-end">
-                    <a
-                      href={live()?.url || releasePageUrl()}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      class={`w-full md:w-auto px-5 py-3 font-mono text-xs font-bold tracking-wider text-center transition ${
-                        art.primary
-                          ? "bg-[var(--signal)] text-white hover:opacity-90"
-                          : "border border-[var(--line-strong)] hover:border-[var(--ink)]"
-                      }`}
-                    >
-                      {art.cta.toUpperCase()} ↓
-                    </a>
-                  </div>
+                  <h3 class="mt-1.5 text-lg font-bold">{row.title}</h3>
+                  <p class="mt-1 text-xs text-[var(--ink-muted)]">{row.desc}</p>
                 </div>
-              );
-            }}
+
+                <div class="md:col-span-4 min-w-0 space-y-1.5">
+                  <div class="px-3 py-2 border border-[var(--line)] bg-[var(--surface-solid)] font-mono text-[11px] text-[var(--ink-muted)] truncate">
+                    {row.fileName}
+                  </div>
+                  <Show when={showSha() && row.sha256}>
+                    {(hash) => (
+                      <div class="px-3 py-1.5 border border-[var(--line)] bg-[var(--surface-solid)] font-mono text-[10px] text-[var(--ink-dim)] overflow-x-auto thin-scroll">
+                        SHA256: <span class="text-[var(--phosphor)]">{hash()}</span>
+                      </div>
+                    )}
+                  </Show>
+                </div>
+
+                <div class="md:col-span-3 flex md:justify-end">
+                  <a
+                    href={row.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class={`w-full md:w-auto px-5 py-3 font-mono text-xs font-bold tracking-wider text-center transition ${
+                      row.primary
+                        ? "bg-[var(--signal)] text-white hover:opacity-90"
+                        : "border border-[var(--line-strong)] hover:border-[var(--ink)]"
+                    }`}
+                  >
+                    DOWNLOAD ↓
+                  </a>
+                </div>
+              </div>
+            )}
           </For>
         </div>
 
@@ -299,7 +373,7 @@ export function DownloadsSection(props: DownloadsSectionProps) {
           >
             <div class="px-5 sm:px-8 py-3.5 border-b border-[var(--line)] flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
               <span class="font-bold tracking-[0.12em] text-[var(--ink)]">
-                RELEASE ARCHIVE — ALL PUBLISHED VERSIONS (STABLE &amp; PRE-RELEASE)
+                RELEASE ARCHIVE — SELECT ANY VERSION TO LOAD ITS PUBLISHED BINARIES
               </span>
               <a
                 href={RELEASES_PAGE_URL}
@@ -318,6 +392,7 @@ export function DownloadsSection(props: DownloadsSectionProps) {
                   const deb = matched.bySlot["linux-deb"];
                   const appImg = matched.bySlot["linux-appimage"];
                   const apk = matched.bySlot["android-apk"];
+                  const isActive = () => activeRelease()?.tagName === rel.tagName;
                   return (
                     <div class="px-5 sm:px-8 py-4 grid grid-cols-1 lg:grid-cols-12 gap-3 items-center font-mono text-xs">
                       <div class="lg:col-span-4 flex flex-wrap items-center gap-2 min-w-0">
@@ -344,6 +419,17 @@ export function DownloadsSection(props: DownloadsSectionProps) {
                       </div>
 
                       <div class="lg:col-span-8 flex flex-wrap items-center gap-2 lg:justify-end text-[11px]">
+                        <button
+                          type="button"
+                          onClick={() => selectArchiveVersion(rel)}
+                          class={`px-2.5 py-1.5 border font-bold cursor-pointer transition ${
+                            isActive()
+                              ? "border-[var(--phosphor)] bg-[var(--phosphor)]/15 text-[var(--phosphor)]"
+                              : "border-[var(--signal)] text-[var(--signal)] hover:bg-[var(--signal)] hover:text-white"
+                          }`}
+                        >
+                          {isActive() ? "SELECTED ✓" : "SELECT"}
+                        </button>
                         <Show when={win}>
                           {(a) => (
                             <a
@@ -403,16 +489,6 @@ export function DownloadsSection(props: DownloadsSectionProps) {
                               SHA256 ↗
                             </a>
                           )}
-                        </Show>
-                        <Show when={!win && !deb && !appImg && !apk}>
-                          <a
-                            href={rel.htmlUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            class="px-2.5 py-1.5 border border-[var(--line-strong)] text-[var(--usb)] hover:border-[var(--usb)] transition"
-                          >
-                            VIEW ASSETS ON GITHUB ↗
-                          </a>
                         </Show>
                       </div>
                     </div>
