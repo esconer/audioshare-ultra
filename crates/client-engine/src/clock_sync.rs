@@ -658,6 +658,7 @@ pub struct ClockSetpointAnchor {
     win_obs_sum: f64,
     win_obs_count: u16,
     pending_drop_sf: f32,
+    live_edge_offset_sf: f32,
 }
 
 impl ClockSetpointAnchor {
@@ -670,6 +671,47 @@ impl ClockSetpointAnchor {
         self.win_obs_sum = 0.0;
         self.win_obs_count = 0;
         self.pending_drop_sf = 0.0;
+        self.live_edge_offset_sf = 0.0;
+    }
+
+    /// Account for a discrete playhead hold when a live-edge PLC tick pushes
+    /// concealment audio into `burst_fifo` without advancing `next_play_seq`.
+    ///
+    /// Shifting the active anchor by the bounded hold step keeps `obs - anchor`
+    /// centered around zero so the clock-drift PI loop does not wind positive
+    /// from synthetic PLC depth when `raw_setpoint` stays flat or decays.
+    #[inline]
+    pub fn on_live_edge_plc_hold(&mut self, max_step_sf: f32) {
+        if !max_step_sf.is_finite() || max_step_sf <= 0.0 {
+            return;
+        }
+        let step = max_step_sf.min(1.0);
+        if let Some(anchor) = self.anchored {
+            let base = if anchor.is_finite() {
+                anchor.max(1.0)
+            } else {
+                1.0
+            };
+            let next = (base + step).clamp(1.0, 200.0);
+            if next.is_finite() {
+                let applied = (next - base).max(0.0);
+                self.anchored = Some(next);
+                self.live_edge_offset_sf =
+                    (self.live_edge_offset_sf + applied).clamp(0.0, 200.0);
+            }
+        }
+        self.win_obs_sum = 0.0;
+        self.win_obs_count = 0;
+    }
+
+    /// Reduce the tracked live-edge PLC offset after a backlog trim skips
+    /// buffered subframes.
+    #[inline]
+    pub fn on_backlog_trim(&mut self, skipped_sf: f32) {
+        if !skipped_sf.is_finite() || skipped_sf <= 0.0 {
+            return;
+        }
+        self.live_edge_offset_sf = (self.live_edge_offset_sf - skipped_sf).max(0.0);
     }
 
     pub fn update(
@@ -732,9 +774,17 @@ impl ClockSetpointAnchor {
             self.anchored = Some(anchor);
             return Some(anchor);
         }
+        let live_offset = if self.live_edge_offset_sf.is_finite() {
+            self.live_edge_offset_sf.clamp(0.0, 200.0)
+        } else {
+            0.0
+        };
         if sample.raw_setpoint < prev_raw - 0.1 {
             let delta = prev_raw - sample.raw_setpoint;
-            anchor = (anchor - delta).max(sample.raw_setpoint.min(sample.base_setpoint));
+            let drop_floor = anchor
+                .min(sample.raw_setpoint.min(sample.base_setpoint) + live_offset)
+                .clamp(1.0, upper_bound);
+            anchor = (anchor - delta).max(drop_floor);
             self.win_obs_sum = 0.0;
             self.win_obs_count = 0;
             self.pending_drop_sf += delta;
@@ -766,6 +816,8 @@ impl ClockSetpointAnchor {
                     let target_down =
                         mean.max(sample.raw_setpoint).clamp(lower_bound, upper_bound);
                     if target_down < anchor {
+                        let dropped = anchor - target_down;
+                        self.live_edge_offset_sf = (live_offset - dropped).max(0.0);
                         anchor = target_down;
                         self.pending_drop_sf = 0.0;
                         resampler.reset_clock_window();
@@ -2581,6 +2633,44 @@ mod w8_4_tests {
             "sawtooth oscillation must not reset resampler clock window"
         );
     }
+
+    #[test]
+    fn clock_setpoint_anchor_live_edge_plc_hold_shifts_and_bounds() {
+        let mut anchor = ClockSetpointAnchor {
+            win_obs_sum: 12.0,
+            win_obs_count: 3,
+            ..Default::default()
+        };
+        // During warmup (anchored == None), hold is a no-op except clearing win_obs.
+        anchor.on_live_edge_plc_hold(1.0);
+        assert_eq!(anchor.anchored, None);
+        assert_eq!(anchor.win_obs_count, 0);
+        assert_eq!(anchor.win_obs_sum, 0.0);
+
+        // Active anchor shifts by bounded step <= 1.0 sf.
+        anchor.anchored = Some(5.5);
+        anchor.win_obs_sum = 42.0;
+        anchor.win_obs_count = 7;
+        anchor.on_live_edge_plc_hold(1.0);
+        assert_eq!(anchor.anchored, Some(6.5));
+        assert_eq!(anchor.win_obs_count, 0);
+        assert_eq!(anchor.win_obs_sum, 0.0);
+
+        // Oversized step is clamped to 1.0 sf.
+        anchor.on_live_edge_plc_hold(10.0);
+        assert_eq!(anchor.anchored, Some(7.5));
+
+        // Non-finite and non-positive steps are ignored.
+        for bad in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            anchor.on_live_edge_plc_hold(bad);
+            assert_eq!(anchor.anchored, Some(7.5));
+        }
+
+        // Upper bound capped at 200.0 sf.
+        anchor.anchored = Some(199.75);
+        anchor.on_live_edge_plc_hold(1.0);
+        assert_eq!(anchor.anchored, Some(200.0));
+    }
 }
 
 
@@ -2679,5 +2769,34 @@ mod kani_exp_audio_peak {
         assert!(anchor.pending_drop_sf.is_finite());
         assert!(anchor.pending_drop_sf >= 0.0);
         assert!(anchor.pending_drop_sf < 0.5);
+    }
+
+    #[kani::proof]
+    fn kani_clock_setpoint_anchor_live_edge_plc_hold_bounds() {
+        let mut anchor = ClockSetpointAnchor::default();
+        let has_anchor: bool = kani::any();
+        let init_anchor: f32 = kani::any();
+        let step_sf: f32 = kani::any();
+        if has_anchor {
+            anchor.anchored = Some(init_anchor);
+        }
+        anchor.on_live_edge_plc_hold(step_sf);
+        if let Some(val) = anchor.anchored {
+            if step_sf.is_finite() && step_sf > 0.0 {
+                assert!(val.is_finite());
+                assert!(val >= 1.0 && val <= 200.0);
+                if init_anchor.is_finite() && init_anchor >= 1.0 && init_anchor <= 200.0 {
+                    assert!(val >= init_anchor);
+                    assert!(val <= init_anchor + 1.0 || val == 200.0);
+                }
+            } else {
+                // Non-finite or non-positive step must be a no-op.
+                assert!(has_anchor);
+            }
+        }
+        if step_sf.is_finite() && step_sf > 0.0 {
+            assert_eq!(anchor.win_obs_count, 0);
+            assert_eq!(anchor.win_obs_sum, 0.0);
+        }
     }
 }

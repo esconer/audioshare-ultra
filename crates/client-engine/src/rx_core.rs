@@ -720,6 +720,7 @@ impl RxCore {
             self.resampler.reset_filter_state();
         }
         self.clock_anchor.reset();
+        self.clock_pause_tracker.reset();
         clear_opus_ring_and_modes(&mut self.opus_ring, &mut self.slot_codec_mode);
     }
 
@@ -1360,6 +1361,26 @@ impl RxCore {
         self.clear_pll_freeze();
     }
 
+    /// Clear link-scoped timing and PLL freeze state after a UDP socket rebind.
+    /// When the rebind follows an audio RX silence blackout (`>= 1 s`), also
+    /// reset the clock controller, setpoint anchor, pause tracker, and
+    /// `last_plc_emit`, returning `true` so callers can zero telemetry ppm.
+    pub(crate) fn on_udp_rebind_checked(&mut self, now: Instant) -> bool {
+        self.on_udp_rebind();
+        let silence_blackout = self
+            .last_audio_rx_instant
+            .is_some_and(|rx_at| now.saturating_duration_since(rx_at) >= Duration::from_secs(1));
+        if silence_blackout {
+            self.resampler.reset_clock_controller();
+            self.clock_anchor.reset();
+            self.clock_pause_tracker.reset();
+            self.last_plc_emit = None;
+            true
+        } else {
+            false
+        }
+    }
+
     #[inline]
     fn arm_pll_freeze(&mut self, now: Instant, duration_ms: u64) {
         let expired_or_none = self.pll_freeze_until.is_none_or(|u| now >= u);
@@ -1426,6 +1447,9 @@ impl RxCore {
             );
         }
         let skipped = self.next_play_seq.wrapping_sub(old_play_seq) as i16;
+        if skipped > 0 {
+            self.clock_anchor.on_backlog_trim(skipped as f32);
+        }
         self.resampler.reset_clock_window();
         self.arm_pll_freeze(now, 600);
         self.opus_tail.clear();
@@ -1691,6 +1715,11 @@ impl RxCore {
                     self.next_play_seq = self.next_play_seq.wrapping_add(1);
                 } else {
                     was_live_edge = true;
+                    if self.scan_shield_until.is_none_or(|u| now >= u)
+                        && self.consecutive_empty_ticks < 2
+                    {
+                        self.clock_anchor.on_live_edge_plc_hold(1.0);
+                    }
                 }
                 self.consecutive_empty_ticks = self.consecutive_empty_ticks.saturating_add(1);
                 self.last_plc_emit = if was_live_edge { Some(now) } else { None };
@@ -1810,6 +1839,7 @@ impl RxCore {
         self.opus_tail.clear();
         self.owd_tracker.reset();
         self.late_drop_tracker.reset();
+        self.clock_pause_tracker.reset();
     }
 
     /// Resample `raw_subframe`, soft-limit inter-sample peaks, and push to `burst_fifo`.
@@ -2340,6 +2370,28 @@ mod store_opus_primary_guard_tests {
             true,
         );
         assert!(rx.usb_clean_boot);
+    }
+
+    #[test]
+    fn udp_rebind_checked_resets_clock_state_after_silence_blackout() {
+        let t0 = Instant::now();
+        let mut rx = RxCore::new(RxCoreConfig::production(4.0, false), 48_000, t0);
+        rx.last_audio_rx_instant = Some(t0);
+        rx.last_plc_emit = Some(t0 + Duration::from_millis(200));
+        rx.resampler.ratio = 1.00025;
+        rx.clock_anchor.on_live_edge_plc_hold(1.0);
+
+        // Short gap (< 1 s) does NOT reset clock controller.
+        let did_reset_short = rx.on_udp_rebind_checked(t0 + Duration::from_millis(999));
+        assert!(!did_reset_short);
+        assert!(rx.last_plc_emit.is_some());
+        assert!((rx.resampler.ratio - 1.00025).abs() < 1e-7);
+
+        // Silence blackout (>= 1 s) resets clock controller, anchor, pause tracker, and last_plc_emit.
+        let did_reset_long = rx.on_udp_rebind_checked(t0 + Duration::from_secs(1));
+        assert!(did_reset_long);
+        assert_eq!(rx.last_plc_emit, None);
+        assert!((rx.resampler.ratio - 1.0).abs() < 1e-7);
     }
 
     #[test]

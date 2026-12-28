@@ -2297,7 +2297,9 @@ impl ClientEngine {
                                 &mut rx.jitter_estimate_us,
                                 &telemetry.network_jitter_us,
                             );
-                            rx.on_udp_rebind();
+                            if rx.on_udp_rebind_checked(Instant::now()) {
+                                telemetry.clock_drift_ppm.store(0, Ordering::Relaxed);
+                            }
                             consecutive_send_route_errors = 0;
                             negotiated_caps = 0;
                             preferred_rx_suite = CipherSuite::ChaCha20Poly1305;
@@ -3069,6 +3071,7 @@ impl ClientEngine {
                 rx.resampler.reset_clock_controller();
                 telemetry.clock_drift_ppm.store(0, Ordering::Relaxed);
                 rx.clock_anchor.reset();
+                rx.clock_pause_tracker.reset();
             }
             let hal_burst_sf = rx.resampler.samples_to_subframes(hal_burst_samples);
             last_hal_burst_sf = hal_burst_sf;
