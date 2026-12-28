@@ -5,9 +5,13 @@ on:
     branches: ["main"]
     paths:
       - "site/**"
+      - "CHANGELOG.md"
       - "assets/icons/**"
       - "assets/screenshots/**"
       - ".github/workflows/pages.yml"
+  workflow_run:
+    workflows: ["Build & Release (Linux, Windows, Android APK)"]
+    types: [completed]
   workflow_dispatch:
 
 permissions:
@@ -21,6 +25,7 @@ concurrency:
 
 jobs:
   build:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -31,14 +36,17 @@ jobs:
         with:
           bun-version: 1.5.0
 
-      - name: Install site dependencies, typecheck (TypeScript 7), test & build
+      - name: Install site dependencies, fetch releases snapshot, typecheck (TypeScript 7), test & build
         working-directory: site
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if [ -f bun.lock ] || [ -f bun.lockb ]; then
             bun install --frozen-lockfile
           else
             bun install
           fi
+          bun run scripts/fetch-releases.ts
           bun check
           bunx tsc --noEmit
           bun test

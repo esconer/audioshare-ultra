@@ -1,0 +1,65 @@
+import type { ReleaseRecord } from "../utils/githubReleases";
+
+const REPO_RELEASES = "https://github.com/esconer/audioshare-ultra/releases/tag";
+
+export const FALLBACK_RELEASES: ReleaseRecord[] = [
+  {
+    tagName: "v1.3.0-beta.1",
+    name: "v1.3.0-beta.1 (Pre-release)",
+    publishedAt: "2026-12-27T00:00:00Z",
+    prerelease: true,
+    draft: false,
+    htmlUrl: `${REPO_RELEASES}/v1.3.0-beta.1`,
+    assets: [],
+    sha256Map: {},
+    body: [
+      "### Performance, Protocol & Transport",
+      "- **Hardware-Accelerated `AES-128-GCM` (`CAP_CIPHER_AES128_GCM`):** Negotiated via `ASULCAP1` with automatic `ChaCha20-Poly1305` fallback.",
+      "- **Adaptive Subframe Bundling (`0xB3` / `CAP_SUBFRAME_BUNDLE`):** Bundles 2–4 subframes per datagram on clean Wi-Fi with lock-free loss-gated hysteresis.",
+      "- **`OpusComplexity` Tiers & Polyphase Sinc / SIMD Speedups:** Added `LowPower(5)` / `Balanced(8)` / `HighQuality(10)` Opus tiers and polyphase Kaiser-sinc resampler tables.",
+      "- **Linux/Android Batched Sockets & ADPF:** Added `recvmmsg` + `SO_TIMESTAMPNS`, `sendmmsg`, `TCP_QUICKACK` on ADB tunnels, Android ADPF, and `USB · ADB` vs `USB · Tether` badges.",
+      "",
+      "### Features & Audio Quality",
+      "- **Cinema Mode Lip-Sync (`127.0.0.1:19847/v1/lipsync`):** Added loopback HTTP lip-sync API with `mpv` and `VLC` sync helpers.",
+      "- **Phone Mic Uplink Overhaul:** Switched Android capture to `VOICE_RECOGNITION`, added pre-RNNoise `MicInputGainSmoother` + soft-knee limiter, and opt-in `SpeakerBleedDucker`.",
+      "- **RX Hardening & PLL Freeze:** Added tier-upgrading PLL freeze, deep-cushion backlog trim tightening, and `rx_silence`-gated `scan_shield` escalation.",
+    ].join("\n"),
+  },
+  {
+    tagName: "v1.2.0",
+    name: "v1.2.0 (Stable)",
+    publishedAt: "2026-12-22T00:00:00Z",
+    prerelease: false,
+    draft: false,
+    htmlUrl: `${REPO_RELEASES}/v1.2.0`,
+    assets: [],
+    sha256Map: {},
+    body: [
+      "### Architecture, Protocol & SIMD",
+      "- **Capability Negotiation (`ASULCAP1` / `0x80`):** Forward-compatible capability handshake on `wire v3` (`0xA5` / `ASULCTR3`).",
+      "- **Unified `RxCore` Pipeline:** Consolidated desktop and Android JNI receive pipelines into `crates/client-engine/src/rx_core.rs`.",
+      "- **Targeted `aarch64` NEON & `x86_64` AVX2/AVX-512 SIMD:** Explicit ARM64 NEON and x86_64 SIMD kernels for `ClockDriftResampler` and `WSOLA PLC`.",
+      "",
+      "### Features & UX",
+      "- **Browser WebAudio Party Listener (`--web-listener`):** Zero-install phone/laptop/tablet browser audio receiver with ephemeral `?token=<hex>` QR auth.",
+      "- **`LatencySonar` Acoustic Calibration & `<10 ms` Android Mic Sidetone:** Automated acoustic round-trip chirp calibration and zero-lock mic sidetone.",
+      "- **Warm-Standby USB → Wi-Fi Cord-Pull Failover:** Seamless transport handoff without dropping audio playback.",
+      "- **Opt-In Auto-Update Checker:** Disabled by default (`auto_check_updates = false`), with SHA-256 verification on Desktop and native `DownloadManager` on Android.",
+    ].join("\n"),
+  },
+  {
+    tagName: "v1.1.1",
+    name: "v1.1.1",
+    publishedAt: "2026-12-10T00:00:00Z",
+    prerelease: false,
+    draft: false,
+    htmlUrl: `${REPO_RELEASES}/v1.1.1`,
+    assets: [],
+    sha256Map: {},
+    body: [
+      "### Highlights",
+      "- **Android PC Companion & USB Copy:** Added Android PC companion card (`Get PC App` / `USB Setup` modal sheet) and standardized `USB ADB` / `USB Tethering` docs.",
+      "- **Security & Real-Time Hardening:** Introduced pre-keyed non-`Copy` `SessionKey`, zero-allocation Android RT `OpusStreamEncoder::reset_state`, native p95 ADPF work-duration reporting, and `<50 ms` mesh/BSSID roam socket rebind.",
+    ].join("\n"),
+  },
+];

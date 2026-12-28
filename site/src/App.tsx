@@ -1,10 +1,13 @@
 import { createEffect, createMemo, createSignal, For, onCleanup, Show, type Component } from "solid-js";
 import type { AcousticField3DProps } from "./components/AcousticField3D";
 import { dspEngine } from "./audio/dspEngine";
+import { ChangelogSection } from "./components/ChangelogSection";
 import { DirectDragEQ } from "./components/DirectDragEQ";
+import { DownloadsSection } from "./components/DownloadsSection";
 import { LatencyTapPad } from "./components/LatencyTapPad";
 import { RoomStage2D } from "./components/RoomStage2D";
 import { StereoPPMMeter } from "./components/StereoPPMMeter";
+import { FALLBACK_RELEASES } from "./data/changelog";
 import {
   ANDROID_SHOTS,
   DESKTOP_SHOTS,
@@ -17,13 +20,16 @@ import {
   type PresetId,
   type ScreenshotItem,
 } from "./data/content";
+import {
+  loadReleasesHybrid,
+  matchPlatformAssets,
+  partitionReleases,
+  RELEASES_LATEST_URL,
+  REPO,
+  type ReleasesSnapshot,
+} from "./utils/githubReleases";
 
-
-
-const REPO = "esconer/audioshare-ultra";
 const BRAND_ICON = "./assets/icons/app-icon-studio-bridge.svg";
-const RELEASES_LATEST_URL = `https://github.com/${REPO}/releases/latest`;
-const RELEASES_API_URL = `https://api.github.com/repos/${REPO}/releases/latest`;
 
 function detectOS(): OSId {
   const ua = (navigator.userAgent || "").toLowerCase();
@@ -31,12 +37,6 @@ function detectOS(): OSId {
   if (ua.includes("win")) return "windows";
   if (ua.includes("linux") || ua.includes("x11")) return "linux";
   return "windows";
-}
-
-function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return "";
-  const mb = bytes / (1024 * 1024);
-  return mb >= 1 ? `${mb.toFixed(1)} MB` : `${Math.round(bytes / 1024)} KB`;
 }
 
 function readInitialTheme(): "dark" | "light" {
@@ -115,12 +115,11 @@ export function App() {
   const [mobileMenuOpen, setMobileMenuOpen] = createSignal(false);
 
   const [selectedOS, setSelectedOS] = createSignal<OSId>(detectedOS);
-  const [releaseTag, setReleaseTag] = createSignal("LATEST");
-  const [releaseMeta, setReleaseMeta] = createSignal("COSIGN KEYLESS OIDC · GITHUB SLSA");
-  const [releasePageUrl, setReleasePageUrl] = createSignal(RELEASES_LATEST_URL);
-  const [hydratedAssets, setHydratedAssets] = createSignal<
-    Record<string, { url: string; name: string; size: string }>
-  >({});
+  const [releasesSnapshot, setReleasesSnapshot] = createSignal<ReleasesSnapshot>({
+    generatedAt: "",
+    source: "fallback",
+    releases: FALLBACK_RELEASES,
+  });
   const [copiedId, setCopiedId] = createSignal<string | null>(null);
   const [Field3D, setField3D] = createSignal<Component<AcousticField3DProps> | null>(null);
 
@@ -212,13 +211,16 @@ export function App() {
   const activeShot = createMemo(
     () => activeShots().find((s) => s.id === selectedShotId()) || activeShots()[0]
   );
-  const activePlatform = createMemo(() => PLATFORM_DOWNLOADS[selectedOS()]);
+  const partitionedReleases = createMemo(() => partitionReleases(releasesSnapshot().releases));
+  const releaseSource = createMemo(() => releasesSnapshot().source);
+  const releaseTag = createMemo(() => partitionedReleases().latestStable?.tagName ?? "LATEST");
 
-  // 1-Click Direct Hero Download: binds directly to hydrated GitHub Release asset for detectedOS
+  // 1-Click Direct Hero Download: locked strictly to Latest Stable release asset for detectedOS
   const heroPrimaryArtifact = createMemo(() => {
     const plat = PLATFORM_DOWNLOADS[detectedOS];
     const primary = plat.artifacts.find((a) => a.primary) || plat.artifacts[0];
-    const live = hydratedAssets()[primary.slot];
+    const matched = matchPlatformAssets(partitionedReleases().latestStable);
+    const live = matched.bySlot[primary.slot];
     return {
       href: live?.url || "#binaries",
       external: Boolean(live?.url),
@@ -254,76 +256,17 @@ export function App() {
     }
   );
 
-  // Live GitHub Releases Hydration (silent fallback offline/local)
+  // Hybrid GitHub Releases Hydration (baked snapshot + cached live refresh)
   createEffect(
     () => undefined,
     () => {
-      if (
-        location.protocol === "file:" ||
-        location.hostname === "127.0.0.1" ||
-        location.hostname === "localhost" ||
-        location.hostname.endsWith(".local")
-      ) {
-        return;
-      }
       const controller = new AbortController();
-      const timer = window.setTimeout(() => controller.abort(), 4500);
-      fetch(RELEASES_API_URL, {
-        headers: { Accept: "application/vnd.github+json" },
-        signal: controller.signal,
-      })
-        .then((res) => (res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`))))
-        .then((data) => {
-          const toSafeHttpsUrl = (raw: unknown): string | null => {
-            if (typeof raw !== "string") return null;
-            try {
-              const u = new URL(raw);
-              return u.protocol === "https:" ? u.href : null;
-            } catch {
-              return null;
-            }
-          };
-          if (typeof data.tag_name === "string") setReleaseTag(data.tag_name);
-          const safeReleaseUrl = toSafeHttpsUrl(data.html_url);
-          if (safeReleaseUrl) setReleasePageUrl(safeReleaseUrl);
-          if (data.published_at) {
-            const dt = new Date(data.published_at).toLocaleDateString(undefined, {
-              year: "numeric",
-              month: "short",
-              day: "numeric",
-            });
-            setReleaseMeta(`${dt.toUpperCase()} · COSIGN + SLSA`);
-          }
-          const assets = Array.isArray(data.assets) ? data.assets : [];
-          const map: Record<string, { url: string; name: string; size: string }> = {};
-          (Object.values(PLATFORM_DOWNLOADS) as Array<(typeof PLATFORM_DOWNLOADS)[OSId]>).forEach(
-            (plat) => {
-              plat.artifacts.forEach((art) => {
-                const found = assets.find(
-                  (a: { name?: string }) => typeof a.name === "string" && art.matcher(a.name)
-                );
-                const safeDownloadUrl = toSafeHttpsUrl(found?.browser_download_url);
-                if (safeDownloadUrl && typeof found?.name === "string") {
-                  map[art.slot] = {
-                    url: safeDownloadUrl,
-                    name: found.name,
-                    size: formatBytes(found.size || 0),
-                  };
-                }
-              });
-            }
-          );
-          setHydratedAssets(map);
-        })
-        .catch(() => {
-          // graceful offline fallback
-        })
-        .finally(() => window.clearTimeout(timer));
-
-      onCleanup(() => {
-        window.clearTimeout(timer);
-        controller.abort();
-      });
+      void loadReleasesHybrid(
+        FALLBACK_RELEASES,
+        (snap) => setReleasesSnapshot(snap),
+        controller.signal
+      );
+      onCleanup(() => controller.abort());
     }
   );
 
@@ -516,9 +459,15 @@ export function App() {
             </a>
             <a
               href="#binaries"
-              class="h-full px-3 flex items-center border-x border-[var(--line)] hover:bg-[var(--hover-bg)] transition"
+              class="h-full px-3 flex items-center border-l border-[var(--line)] hover:bg-[var(--hover-bg)] transition"
             >
               05_BINARIES
+            </a>
+            <a
+              href="#changelog"
+              class="h-full px-3 flex items-center border-x border-[var(--line)] hover:bg-[var(--hover-bg)] transition"
+            >
+              06_CHANGELOG
             </a>
           </nav>
 
@@ -617,6 +566,9 @@ export function App() {
               </a>
               <a href="#binaries" onClick={() => setMobileMenuOpen(false)} class="py-3 border-b border-[var(--line)]">
                 05_ALL-SYSTEMS BINARIES
+              </a>
+              <a href="#changelog" onClick={() => setMobileMenuOpen(false)} class="py-3 border-b border-[var(--line)]">
+                06_RELEASE CHANGELOG
               </a>
             </nav>
           </div>
@@ -1284,159 +1236,21 @@ export function App() {
           </div>
         </section>
 
-        {/* ACT V: ALL-SYSTEMS BINARY SPEC SHEET (Braun Firmware Matrix) */}
-        <section id="binaries" class="bench-panel">
-          <div class="max-w-[1440px] mx-auto">
-            <div class="px-5 sm:px-8 py-6 border-b border-[var(--line)] flex flex-col md:flex-row md:items-end justify-between gap-4">
-              <div>
-                <div class="font-mono text-[11px] tracking-[0.16em] text-[var(--signal)]">
-                  05 // ALL-SYSTEMS RELEASE MATRIX · {releaseTag()}
-                </div>
-                <h2 class="mt-1.5 font-display text-3xl sm:text-5xl font-extrabold uppercase tracking-[-0.035em]">
-                  Get the binary.
-                </h2>
-              </div>
-              <div class="font-mono text-[11px] text-[var(--ink-muted)] flex flex-wrap items-center gap-3">
-                <span>{releaseMeta()}</span>
-                <a
-                  href={releasePageUrl()}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  class="text-[var(--usb)] underline font-bold"
-                >
-                  GITHUB RELEASES ↗
-                </a>
-              </div>
-            </div>
+        {/* ACT V: ALL-SYSTEMS BINARY SPEC SHEET (Stable / Beta / Archive) */}
+        <DownloadsSection
+          detectedOS={detectedOS}
+          selectedOS={selectedOS}
+          setSelectedOS={setSelectedOS}
+          partitioned={partitionedReleases}
+          copiedId={copiedId}
+          onCopyCmd={copyCmd}
+        />
 
-            {/* 30-Second Quick-Start Strip */}
-            <div class="grid grid-cols-1 md:grid-cols-3 divide-y md:divide-y-0 md:divide-x divide-[var(--line)] border-b border-[var(--line)] bg-[var(--surface-solid)] font-mono text-xs">
-              <div class="px-5 sm:px-8 py-3.5 flex items-center gap-3">
-                <span class="text-[var(--signal)] font-bold">01</span>
-                <span class="text-[var(--ink-muted)]">
-                  Install <strong class="text-[var(--ink)]">PC Host</strong> +{" "}
-                  <strong class="text-[var(--ink)]">Android APK</strong>
-                </span>
-              </div>
-              <div class="px-5 sm:px-8 py-3.5 flex items-center gap-3">
-                <span class="text-[var(--usb)] font-bold">02</span>
-                <span class="text-[var(--ink-muted)]">
-                  Plug <strong class="text-[var(--ink)]">USB</strong> or scan{" "}
-                  <strong class="text-[var(--ink)]">Pairing QR</strong>
-                </span>
-              </div>
-              <div class="px-5 sm:px-8 py-3.5 flex items-center gap-3">
-                <span class="text-[var(--phosphor)] font-bold">03</span>
-                <span class="text-[var(--ink-muted)]">
-                  Stream <strong class="text-[var(--ink)]">&lt;17 ms</strong> or flip{" "}
-                  <strong class="text-[var(--ink)]">RNNoise Mic</strong>
-                </span>
-              </div>
-            </div>
-
-            {/* OS Selector Bar */}
-            <div class="grid grid-cols-3 border-b border-[var(--line)] font-mono text-xs">
-              <For each={["windows", "linux", "android"] as OSId[]}>
-                {(os) => (
-                  <button
-                    type="button"
-                    data-os-tab={os}
-                    onClick={() => setSelectedOS(os)}
-                    class={`py-4 px-3 sm:px-6 text-left border-r last:border-r-0 border-[var(--line)] cursor-pointer transition flex flex-wrap items-center justify-between gap-2 ${
-                      selectedOS() === os
-                        ? "bg-[var(--ink)] text-[var(--bg)] font-bold"
-                        : "hover:bg-[var(--hover-bg)] text-[var(--ink-muted)]"
-                    }`}
-                  >
-                    <span class="tracking-widest">
-                      {PLATFORM_DOWNLOADS[os].label.toUpperCase()}
-                    </span>
-                    <Show when={os === detectedOS}>
-                      <span class="text-[10px] px-1.5 py-0.5 bg-[var(--signal)] text-white font-bold">
-                        YOUR OS
-                      </span>
-                    </Show>
-                  </button>
-                )}
-              </For>
-            </div>
-
-            {/* Spec Subtitle */}
-            <div class="px-5 sm:px-8 py-3 border-b border-[var(--line)] font-mono text-[11px] text-[var(--ink-muted)]">
-              {activePlatform().subtitle}
-            </div>
-
-            {/* Raw Architectural Firmware Rows */}
-            <div class="divide-y divide-[var(--line)]">
-              <For each={activePlatform().artifacts}>
-                {(art) => {
-                  const live = () => hydratedAssets()[art.slot];
-                  return (
-                    <div class="px-5 sm:px-8 py-5 grid grid-cols-1 md:grid-cols-12 gap-4 items-center hover:bg-[var(--hover-bg)] transition">
-                      <div class="md:col-span-5 min-w-0">
-                        <div class="flex items-center gap-2 font-mono text-[10px]">
-                          <span class="px-1.5 py-0.5 border border-[var(--line-strong)] text-[var(--phosphor)] font-bold">
-                            {art.tag}
-                          </span>
-                          <span class="text-[var(--ink-dim)]">{live()?.size || art.format}</span>
-                        </div>
-                        <h3 class="mt-1.5 text-lg font-bold">{art.title}</h3>
-                        <p class="mt-1 text-xs text-[var(--ink-muted)]">{art.desc}</p>
-                      </div>
-
-                      <div class="md:col-span-4 min-w-0">
-                        <div class="px-3 py-2 border border-[var(--line)] bg-[var(--surface-solid)] font-mono text-[11px] text-[var(--ink-muted)] truncate">
-                          {live()?.name || art.defaultFile}
-                        </div>
-                      </div>
-
-                      <div class="md:col-span-3 flex md:justify-end">
-                        <a
-                          href={live()?.url || RELEASES_LATEST_URL}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          class={`w-full md:w-auto px-5 py-3 font-mono text-xs font-bold tracking-wider text-center transition ${
-                            art.primary
-                              ? "bg-[var(--signal)] text-white hover:opacity-90"
-                              : "border border-[var(--line-strong)] hover:border-[var(--ink)]"
-                          }`}
-                        >
-                          {art.cta.toUpperCase()} ↓
-                        </a>
-                      </div>
-                    </div>
-                  );
-                }}
-              </For>
-            </div>
-
-            {/* Copyable Install & Supply-Chain Verification Strip */}
-            <div class="grid grid-cols-1 md:grid-cols-2 divide-y md:divide-y-0 md:divide-x divide-[var(--line)] border-t border-[var(--line)] bg-[var(--surface-solid)]">
-              <For each={activePlatform().commands}>
-                {(c) => (
-                  <div class="p-5 sm:px-8 min-w-0">
-                    <div class="flex items-center justify-between gap-2 mb-2 font-mono text-[10px]">
-                      <span class="text-[var(--ink-dim)] tracking-widest uppercase">
-                        {c.label}
-                      </span>
-                      <button
-                        type="button"
-                        data-copy-btn={c.id}
-                        onClick={() => copyCmd(c.id, c.cmd)}
-                        class="px-2.5 py-1 border border-[var(--line-strong)] hover:border-[var(--signal)] cursor-pointer text-[10px] font-bold"
-                      >
-                        {copiedId() === c.id ? "COPIED!" : "COPY"}
-                      </button>
-                    </div>
-                    <pre class="overflow-x-auto thin-scroll font-mono text-xs text-[var(--phosphor)] m-0 pb-1">
-                      <code>{c.cmd}</code>
-                    </pre>
-                  </div>
-                )}
-              </For>
-            </div>
-          </div>
-        </section>
+        {/* ACT VI: AUTO-UPDATING RELEASE CHANGELOG */}
+        <ChangelogSection
+          partitioned={partitionedReleases}
+          source={releaseSource}
+        />
       </main>
 
       {/* Raw Technical Footer */}
