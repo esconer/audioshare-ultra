@@ -465,9 +465,10 @@ pub(super) fn snap_trim_target_to_packet_boundary(
 /// Invalidate every skipped slot across `[old_play_seq, new_play_seq)` in the
 /// sequencer, Opus ring, and per-slot codec-mode table. When a jump skips more
 /// than 4 subframes (>10 ms), pre-scan the last 4 skipped slots for a valid
-/// Opus payload before allocating a fresh `OpusStreamDecoder` (zero allocation
-/// on lossless or empty-gap skips), then warm-recover CELT MDCT overlap and
-/// band-energy predictors before clearing all skipped slots.
+/// Opus payload, reuse the existing `OpusStreamDecoder` in place via `reset()`
+/// (falling back to `OpusStreamDecoder::new()` only if absent or reset fails),
+/// then warm-recover CELT MDCT overlap and band-energy predictors before
+/// clearing all skipped slots.
 #[inline]
 pub fn clear_skipped_playhead_slots(
     old_play_seq: u16,
@@ -485,7 +486,16 @@ pub fn clear_skipped_playhead_slots(
         let warmup = (skipped as u16).min(OPUS_SKIP_WARMUP_SUBFRAMES);
         let warm_start = new_play_seq.wrapping_sub(warmup);
         if has_opus_warmup_slot(warm_start, new_play_seq, opus_ring) {
-            let mut warmed_decoder = OpusStreamDecoder::new();
+            let mut warmed_decoder = match opus_decoder.take() {
+                Some(mut dec) => {
+                    if dec.reset() {
+                        Some(dec)
+                    } else {
+                        OpusStreamDecoder::new()
+                    }
+                }
+                None => OpusStreamDecoder::new(),
+            };
             let mut warmed = false;
             if let Some(dec) = warmed_decoder.as_mut() {
                 let mut discard = [0.0f32; SUBFRAME_STEREO_SAMPLES];
@@ -560,6 +570,7 @@ pub fn reset_on_plc_burst_resync(
     burst_fifo.request_clear();
     *opus_decoder = None;
     resampler.reset_clock_controller();
+    resampler.reset_filter_state();
     telemetry.clock_drift_ppm.store(0, Ordering::Relaxed);
     clock_anchor.reset();
     clear_opus_ring_and_modes(opus_ring, slot_codec_mode);
@@ -878,4 +889,107 @@ pub fn heal_packet_fec_with_modes(
         slot_codec_mode,
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use audioshare_protocol::opus_codec::OpusStreamEncoder;
+
+    #[test]
+    fn clear_skipped_playhead_slots_reuses_and_warms_existing_opus_decoder() {
+        let mut encoder = OpusStreamEncoder::new(128).expect("create Opus encoder");
+        let mut pcm = [0i16; SUBFRAME_STEREO_SAMPLES];
+        for i in 0..SUBFRAME_FRAMES {
+            let s = ((i as f32) * 0.1).sin() * 8_000.0;
+            pcm[i * 2] = s as i16;
+            pcm[i * 2 + 1] = -s as i16;
+        }
+        let mut encoded = [0u8; MAX_OPUS_SUBFRAME_BYTES];
+        let enc_len = encoder
+            .encode_subframe(&pcm, 128, &mut encoded)
+            .expect("encode 2.5ms Opus subframe");
+
+        let sequencer = ZeroJitterSequencer::new();
+        let mut opus_ring = vec![OpusPacketSlot::default(); RING_SLOTS];
+        let mut slot_codec_mode = vec![None; RING_SLOTS];
+        let mut opus_decoder = OpusStreamDecoder::new();
+        assert!(opus_decoder.is_some(), "expected initial OpusStreamDecoder");
+
+        let old_play_seq = 10u16;
+        let new_play_seq = 16u16; // skipped = 6 > 4
+        let warm_seq = new_play_seq.wrapping_sub(1);
+        let warm_idx = (warm_seq as usize) & (RING_SLOTS - 1);
+        opus_ring[warm_idx].seq = Some(warm_seq);
+        opus_ring[warm_idx].len = enc_len as u16;
+        opus_ring[warm_idx].data[..enc_len].copy_from_slice(&encoded[..enc_len]);
+        slot_codec_mode[warm_idx] = Some((warm_seq, CodecMode::OpusRld));
+
+        clear_skipped_playhead_slots(
+            old_play_seq,
+            new_play_seq,
+            &sequencer,
+            &mut opus_ring,
+            &mut slot_codec_mode,
+            &mut opus_decoder,
+        );
+
+        assert!(
+            opus_decoder.is_some(),
+            "existing OpusStreamDecoder must be reset, warmed, and preserved"
+        );
+        assert_eq!(opus_ring[warm_idx].seq, None);
+        assert_eq!(slot_codec_mode[warm_idx], None);
+    }
+
+    #[test]
+    fn reset_on_plc_burst_resync_clears_resampler_filter_and_drift() {
+        let telemetry = ClientTelemetry::new();
+        telemetry.clock_drift_ppm.store(420, Ordering::Relaxed);
+
+        let mut sequencer = ZeroJitterSequencer::new();
+        let burst_fifo = BurstDecouplerRing::new();
+        let mut resampler = ClockDriftResampler::new();
+        resampler.base_ratio = 1.0;
+        resampler.ratio = 1.0025;
+
+        // Prime resampler history with non-zero signal at a non-unity ratio.
+        let nonzero = [0.75f32; SUBFRAME_STEREO_SAMPLES];
+        let mut out = [0.0f32; 512];
+        let primed = resampler.process(&nonzero, &mut out);
+        assert!(primed > 0);
+        assert!(out[..primed * 2].iter().any(|&s| s != 0.0));
+
+        let mut clock_anchor = ClockSetpointAnchor::default();
+        let mut opus_decoder = OpusStreamDecoder::new();
+        let mut opus_ring = vec![OpusPacketSlot::default(); RING_SLOTS];
+        let mut slot_codec_mode = vec![None; RING_SLOTS];
+
+        reset_on_plc_burst_resync(
+            &telemetry,
+            &mut sequencer,
+            &burst_fifo,
+            &mut resampler,
+            &mut clock_anchor,
+            &mut opus_decoder,
+            &mut opus_ring,
+            &mut slot_codec_mode,
+        );
+
+        assert_eq!(telemetry.clock_drift_ppm.load(Ordering::Relaxed), 0);
+        assert!(opus_decoder.is_none());
+
+        // Processing silence with a non-unity ratio must emit strictly zero samples
+        // once filter history (hist_l / hist_r) and phase have been reset.
+        resampler.ratio = 1.0025;
+        let silence = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        out.fill(1.0);
+        let written = resampler.process(&silence, &mut out);
+        assert!(written > 0);
+        assert!(
+            out[..written * 2].iter().all(|&s| s == 0.0),
+            "expected zero output after reset_filter_state(), found stale filter energy"
+        );
+    }
+}
+
 
