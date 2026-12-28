@@ -7814,7 +7814,58 @@ fn gs2_group_sync_fractional_pad_samples_is_stereo_aligned() {
     );
 }
 
+#[test]
+fn t05_reset_on_plc_burst_resync_zeros_clock_drift_ppm() {
+    let telemetry = ClientTelemetry::default();
+    telemetry.clock_drift_ppm.store(142, Ordering::Relaxed);
+    let mut sequencer = ZeroJitterSequencer::new();
+    let burst_fifo = BurstDecouplerRing::new();
+    let mut resampler = ClockDriftResampler::new();
+    let mut clock_anchor = ClockSetpointAnchor::default();
+    let mut opus_decoder = None;
+    let mut opus_ring = vec![codec_dsp::OpusPacketSlot::default(); RING_SLOTS];
+    let mut slot_codec_mode = vec![None; RING_SLOTS];
 
+    reset_on_plc_burst_resync(
+        &telemetry,
+        &mut sequencer,
+        &burst_fifo,
+        &mut resampler,
+        &mut clock_anchor,
+        &mut opus_decoder,
+        &mut opus_ring,
+        &mut slot_codec_mode,
+    );
 
+    assert_eq!(
+        telemetry.clock_drift_ppm.load(Ordering::Relaxed),
+        0,
+        "reset_on_plc_burst_resync must zero clock_drift_ppm"
+    );
+}
 
+#[test]
+fn t05_apply_dtx_heartbeat_zeros_clock_drift_ppm() {
+    let telemetry = ClientTelemetry::default();
+    telemetry.clock_drift_ppm.store(-87, Ordering::Relaxed);
+    let mut rx = RxCore::new(RxCoreConfig::production(10.0, false), 48_000, Instant::now());
+    rx.stream_initialized = true;
+    rx.latest_rx_seq = 100;
+    let mut batch_was_dtx = false;
+    let mut batch_packets = 5usize;
+
+    assert!(apply_dtx_heartbeat_telemetry(
+        &mut rx,
+        &telemetry,
+        105,
+        &mut batch_was_dtx,
+        &mut batch_packets,
+        0,
+    ));
+    assert_eq!(
+        telemetry.clock_drift_ppm.load(Ordering::Relaxed),
+        0,
+        "DTX silence entry must zero clock_drift_ppm"
+    );
+}
 

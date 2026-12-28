@@ -560,6 +560,7 @@ pub fn reset_on_plc_burst_resync(
     burst_fifo.request_clear();
     *opus_decoder = None;
     resampler.reset_clock_controller();
+    telemetry.clock_drift_ppm.store(0, Ordering::Relaxed);
     clock_anchor.reset();
     clear_opus_ring_and_modes(opus_ring, slot_codec_mode);
 }

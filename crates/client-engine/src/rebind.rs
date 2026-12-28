@@ -401,11 +401,11 @@ pub(crate) const REBIND_BACKOFF_INITIAL_MS: u64 = 3_000;
 pub(crate) const REBIND_BACKOFF_MAX_MS: u64 = 60_000;
 
 /// Initial delay between silence-blackout or route-error UDP socket rebinds.
-#[allow(dead_code)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const REBIND_BACKOFF_INITIAL: Duration = Duration::from_millis(REBIND_BACKOFF_INITIAL_MS);
 
 /// Maximum delay between silence-blackout or route-error UDP socket rebinds.
-#[allow(dead_code)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const REBIND_BACKOFF_MAX: Duration = Duration::from_millis(REBIND_BACKOFF_MAX_MS);
 
 /// Initial interval (ms) for capability probes during sustained silence blackout.
@@ -442,14 +442,13 @@ impl RebindBackoff {
     }
 
     /// Default backoff for UDP silence-blackout and route-error rebinds (3 s -> 60 s).
-    #[allow(dead_code)]
     #[inline]
     pub(crate) const fn default_blackout() -> Self {
         Self::new(REBIND_BACKOFF_INITIAL_MS, REBIND_BACKOFF_MAX_MS)
     }
 
     /// Default backoff for capability probes during sustained silence blackout (150 ms -> 5 s).
-    #[allow(dead_code)]
+    #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
     pub(crate) const fn default_capability_probe() -> Self {
         Self::new(
@@ -459,7 +458,7 @@ impl RebindBackoff {
     }
 
     /// Returns the number of consecutive backoff steps taken since creation or last `reset()`.
-    #[allow(dead_code)]
+    #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
     pub(crate) const fn consecutive_attempts(&self) -> u32 {
         self.consecutive_attempts
@@ -488,7 +487,6 @@ impl RebindBackoff {
     }
 
     /// Computes the current backoff delay as a `Duration` without advancing state.
-    #[allow(dead_code)]
     #[inline]
     pub(crate) const fn current_delay(&self) -> Duration {
         Duration::from_millis(self.current_delay_ms())
@@ -519,7 +517,6 @@ impl RebindBackoff {
     /// Returns the bounded capability probe interval (ms) during a sustained
     /// silence blackout, scaled by `self.consecutive_attempts` from 150 ms up to
     /// 5_000 ms without mutating `self`.
-    #[allow(dead_code)]
     #[inline]
     pub(crate) const fn probe_interval_ms_during_blackout(&self) -> u64 {
         let probe = Self {
@@ -532,7 +529,6 @@ impl RebindBackoff {
 
     /// Returns the bounded capability probe interval during a sustained silence
     /// blackout as a `Duration` without mutating `self`.
-    #[allow(dead_code)]
     #[inline]
     pub(crate) const fn probe_interval_during_blackout(&self) -> Duration {
         Duration::from_millis(self.probe_interval_ms_during_blackout())

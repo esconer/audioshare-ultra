@@ -1544,6 +1544,8 @@ impl ClientEngine {
         let mut last_packet_instant = Instant::now();
         let mut consecutive_send_route_errors: u32 = 0;
         let mut last_socket_rebind: Option<Instant> = None;
+        let mut blackout_rebind_backoff = RebindBackoff::default_blackout();
+        let mut last_blackout_cap_probe: Option<Instant> = None;
         let mut observed_rebind_seq: u32 = 0;
         let mut staged_handoff_retry: Option<StagedHandoffRetry> = None;
         let mut usb_failover_exhausted = false;
@@ -1652,6 +1654,7 @@ impl ClientEngine {
             macro_rules! finish_output_reopen {
                 () => {{
                     reset_resampler_on_output_reopen(&mut rx.resampler);
+                    telemetry.clock_drift_ppm.store(0, Ordering::Relaxed);
                     let was_initialized = rx.stream_initialized;
                     reset_tracking_on_output_reopen(
                         &telemetry,
@@ -1985,6 +1988,7 @@ impl ClientEngine {
             // refresh every two seconds so a host restart or reconnect converges
             // without overwriting explicit mid-session quality overrides.
             let gaming_lock_now = telemetry.gaming_mode_hard_lock.load(Ordering::Relaxed);
+            rx.gaming_lock = gaming_lock_now;
             let preset_now =
                 StreamPreset::from_u8(telemetry.latency_preset.load(Ordering::Relaxed));
             if try_queue_heartbeat_command(
@@ -2195,14 +2199,14 @@ impl ClientEngine {
                 }
                 let route_error_triggered = consecutive_send_route_errors >= 2;
                 let can_rebind = !rx.usb_link && !effective_server_addr.ip().is_loopback();
+                let rebind_backoff_delay = blackout_rebind_backoff.current_delay();
                 let rebind_due = staged_handoff_target.is_some()
                     || (can_rebind
                         && (forced_rebind_requested
                             || ((route_error_triggered || silence_blackout_now)
                                 && last_socket_rebind
                                     .map(|t| {
-                                        pass_now.saturating_duration_since(t)
-                                            >= Duration::from_secs(3)
+                                        pass_now.saturating_duration_since(t) >= rebind_backoff_delay
                                     })
                                     .unwrap_or(true))));
                 if !rebind_due {
@@ -2217,10 +2221,30 @@ impl ClientEngine {
                         Err(_) => {}
                     }
                     if negotiated_caps == 0 {
-                        pending_cap_probe_salt = Some(send_capability_probe(&socket, config.server_addr, active_key.as_ref()));
+                        let cap_probe_due = if silence_blackout_now {
+                            let interval = blackout_rebind_backoff.probe_interval_during_blackout();
+                            last_blackout_cap_probe
+                                .map(|t| pass_now.saturating_duration_since(t) >= interval)
+                                .unwrap_or(true)
+                        } else {
+                            true
+                        };
+                        if cap_probe_due {
+                            if silence_blackout_now {
+                                last_blackout_cap_probe = Some(pass_now);
+                            }
+                            pending_cap_probe_salt = Some(send_capability_probe(&socket, config.server_addr, active_key.as_ref()));
+                        }
                     }
                 } else {
                     last_socket_rebind = Some(pass_now);
+                    if staged_handoff_target.is_some() || forced_rebind_requested {
+                        blackout_rebind_backoff.reset();
+                        last_blackout_cap_probe = None;
+                    } else if route_error_triggered || silence_blackout_now {
+                        let _ = blackout_rebind_backoff.next_delay();
+                        last_blackout_cap_probe = Some(pass_now);
+                    }
                     feedback_seq = feedback_seq.wrapping_add(1).max(1);
                     let bye_seq = feedback_seq;
                     match execute_udp_rebind(
@@ -2239,7 +2263,9 @@ impl ClientEngine {
                         rebind_client_udp_socket,
                     ) {
                         Ok(new_socket) => {
-                            on_staged_handoff_bind_succeeded(&mut staged_handoff_retry);
+                            if staged_handoff_target.is_some() {
+                                on_staged_handoff_bind_succeeded(&mut staged_handoff_retry);
+                            }
                             usb_failover_exhausted = false;
                             if staged_handoff_target.is_some() && !rx.usb_link {
                                 if let Some(ref stop) = adb_bridge_stop {
@@ -2390,8 +2416,10 @@ impl ClientEngine {
             // audio still queued), blocking is correct and spinning is not.
             let slot_missing_now = rx.sequencer.is_slot_missing(rx.next_play_seq) && !opus_ready_now;
             let missing_delta_now = rx.latest_rx_seq.wrapping_sub(rx.next_play_seq) as i16;
-            let in_flight_wait_now =
-                in_flight_wait_for_cushion(rx.last_pkt_subframe_count, rx.adaptive_wifi_subframes);
+            let in_flight_wait_now = in_flight_wait_for_cushion(
+                rx.last_pkt_subframe_count,
+                rx.effective_cushion_subframes(gaming_lock_now, pass_now),
+            );
             let live_edge_miss_now = slot_missing_now && missing_delta_now < 0;
             let plc_pace_ok = rx
                 .last_plc_emit
@@ -2616,6 +2644,8 @@ impl ClientEngine {
                         last_packet_instant = pkt_now;
                         latest_pass_now = pkt_now;
                         consecutive_send_route_errors = 0;
+                        blackout_rebind_backoff.reset();
+                        last_blackout_cap_probe = None;
                         if telemetry.packet_trace_enabled.load(Ordering::Relaxed) {
                             if !trace_was_enabled {
                                 trace_tracker.reset_sequence_epoch();
@@ -2738,6 +2768,7 @@ impl ClientEngine {
                                 }
                                 batch_packets = 0;
                                 telemetry.prebuffer_ready.store(false, Ordering::Relaxed);
+                                telemetry.clock_drift_ppm.store(0, Ordering::Relaxed);
                                 trace_batch.flush(&packet_trace);
                                 snapshot_batch.flush(&audio_snapshot);
                                 trace_tracker.reset_sequence_epoch();
@@ -3036,11 +3067,13 @@ impl ClientEngine {
             if hal_burst_samples.abs_diff(last_hal_burst_samples) >= 120 {
                 last_hal_burst_samples = hal_burst_samples;
                 rx.resampler.reset_clock_controller();
+                telemetry.clock_drift_ppm.store(0, Ordering::Relaxed);
                 rx.clock_anchor.reset();
             }
             let hal_burst_sf = rx.resampler.samples_to_subframes(hal_burst_samples);
             last_hal_burst_sf = hal_burst_sf;
             let gaming_lock = telemetry.gaming_mode_hard_lock.load(Ordering::Relaxed);
+            rx.gaming_lock = gaming_lock;
             let hal_margin_sf = hal_burst_margin_for_mode(hal_burst_sf, rx.usb_link, gaming_lock);
             // Detect silent `BurstDecouplerRing` partial/empty underruns from
             // the audio callback (invisible to HAL XRun counts because the
@@ -3473,7 +3506,9 @@ impl ClientEngine {
             // Publish the adaptive cushion and prebuffer state for the live
             // debug views. The audio path itself never reads these atomics.
             telemetry.adaptive_buffer_us.store(
-                (rx.adaptive_wifi_subframes.max(0.0) * 2500.0) as u32,
+                (rx.effective_cushion_subframes(gaming_lock, post_refill_now)
+                    .max(0.0)
+                    * 2500.0) as u32,
                 Ordering::Relaxed,
             );
             telemetry.scan_shield_active.store(
@@ -3535,6 +3570,7 @@ pub(crate) fn apply_dtx_heartbeat_telemetry(
     telemetry.client_vu_peak_pct.store(0, Ordering::Relaxed);
     telemetry.client_vu_peak_lr_packed.store(0, Ordering::Relaxed);
     telemetry.prebuffer_ready.store(false, Ordering::Relaxed);
+    telemetry.clock_drift_ppm.store(0, Ordering::Relaxed);
     rx.last_observed_ring_underruns = ring_underruns;
     true
 }
