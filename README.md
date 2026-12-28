@@ -334,7 +334,7 @@ Requirements:
 cargo build --release -p audioshare-desktop-gui
 cargo build --release -p audioshare-cli
 
-# Full test suite (1,287 default workspace tests + 23 #[ignore] = 1,310 total, including 23 CI quality gates)
+# Full test suite (1,316 default workspace tests + 23 #[ignore] = 1,339 total, including 23 CI quality gates)
 cargo test --release --workspace
 
 # Optional: Kani formal verification harnesses (77 proofs across 4 crates; requires cargo-kani)

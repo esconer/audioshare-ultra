@@ -4,6 +4,7 @@ import {
   RELEASES_PAGE_URL,
   type PartitionedReleases,
   type ReleaseRecord,
+  type ReleasesSnapshot,
 } from "../utils/githubReleases";
 import {
   classifyReleaseBadges,
@@ -14,7 +15,7 @@ import {
 
 export interface ChangelogSectionProps {
   partitioned: Accessor<PartitionedReleases>;
-  source: Accessor<"fallback" | "baked" | "live">;
+  source: Accessor<ReleasesSnapshot["source"]>;
 }
 
 type FilterMode = "all" | "stable" | "prerelease";
@@ -149,6 +150,7 @@ export function ChangelogSection(props: ChangelogSectionProps) {
 
   const syncLabel = createMemo(() => {
     if (props.source() === "live") return "SYNCED LIVE · GITHUB RELEASES";
+    if (props.source() === "cache") return "CACHED · REFRESHING FROM GITHUB";
     if (props.source() === "baked") return "SNAPSHOT · AUTO-UPDATED ON RELEASE";
     return "CURATED CHANGELOG · AUTO-SYNCS ONLINE";
   });

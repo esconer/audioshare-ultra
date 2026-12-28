@@ -15,6 +15,15 @@ export interface ReleaseBadge {
   tone: "warn" | "phosphor" | "usb" | "signal";
 }
 
+const GITHUB_ALLOWED_HOSTS = new Set([
+  "github.com",
+  "objects.githubusercontent.com",
+  "release-assets.githubusercontent.com",
+  "github-releases.githubusercontent.com",
+  "raw.githubusercontent.com",
+  "esconer.github.io",
+]);
+
 export function toSafeHttpsUrl(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
@@ -27,40 +36,99 @@ export function toSafeHttpsUrl(raw: unknown): string | null {
   }
 }
 
+export function toSafeGitHubHttpsUrl(raw: unknown): string | null {
+  const safe = toSafeHttpsUrl(raw);
+  if (!safe) return null;
+  try {
+    const parsed = new URL(safe);
+    return GITHUB_ALLOWED_HOSTS.has(parsed.hostname.toLowerCase()) ? parsed.href : null;
+  } catch {
+    return null;
+  }
+}
+
+function scanBalancedUrl(input: string, start: number): { url: string; end: number } | null {
+  let depth = 0;
+  let j = start;
+  while (j < input.length) {
+    const ch = input[j];
+    if (ch === "\n" || ch === " " || ch === "\t") {
+      return null;
+    }
+    if (ch === "(") {
+      depth++;
+    } else if (ch === ")") {
+      if (depth === 0) {
+        if (j === start) return null;
+        return { url: input.slice(start, j), end: j + 1 };
+      }
+      depth--;
+    }
+    j++;
+  }
+  return null;
+}
+
 export function parseInlineMarkdown(input: string): MarkdownInline[] {
   const result: MarkdownInline[] = [];
-  const tokenRe = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\[([^\]\n]+)\]\(((?:\([^)\s]*\)|[^)\s])+)\))/g;
-  let lastIndex = 0;
+  let textStart = 0;
+  let i = 0;
 
-  for (const match of input.matchAll(tokenRe)) {
-    const index = match.index ?? 0;
-    if (index > lastIndex) {
-      result.push({ kind: "text", text: input.slice(lastIndex, index) });
+  const flushText = (end: number) => {
+    if (end > textStart) {
+      result.push({ kind: "text", text: input.slice(textStart, end) });
     }
+  };
 
-    const token = match[0];
-    if (token.startsWith("`") && token.endsWith("`")) {
-      result.push({ kind: "code", text: token.slice(1, -1) });
-    } else if (token.startsWith("**") && token.endsWith("**")) {
-      result.push({ kind: "bold", text: token.slice(2, -2) });
-    } else if (token.startsWith("[")) {
-      const label = match[2] ?? "";
-      const rawHref = match[3] ?? "";
-      const safeHref = toSafeHttpsUrl(rawHref);
-      if (safeHref) {
-        result.push({ kind: "link", text: label, href: safeHref });
-      } else {
-        result.push({ kind: "text", text: label });
+  while (i < input.length) {
+    const ch = input[i];
+
+    if (ch === "`") {
+      const close = input.indexOf("`", i + 1);
+      if (close > i + 1 && !input.slice(i + 1, close).includes("\n")) {
+        flushText(i);
+        result.push({ kind: "code", text: input.slice(i + 1, close) });
+        i = close + 1;
+        textStart = i;
+        continue;
+      }
+    } else if (ch === "*" && input[i + 1] === "*") {
+      const close = input.indexOf("**", i + 2);
+      if (close > i + 2 && !input.slice(i + 2, close).includes("\n")) {
+        flushText(i);
+        result.push({ kind: "bold", text: input.slice(i + 2, close) });
+        i = close + 2;
+        textStart = i;
+        continue;
+      }
+    } else if (ch === "[") {
+      const labelEnd = input.indexOf("]", i + 1);
+      if (
+        labelEnd > i + 1 &&
+        input[labelEnd + 1] === "(" &&
+        !input.slice(i + 1, labelEnd).includes("\n")
+      ) {
+        const scanned = scanBalancedUrl(input, labelEnd + 2);
+        if (scanned) {
+          flushText(i);
+          const label = input.slice(i + 1, labelEnd);
+          const safeHref = toSafeHttpsUrl(scanned.url);
+          if (safeHref) {
+            result.push({ kind: "link", text: label, href: safeHref });
+          } else {
+            result.push({ kind: "text", text: label });
+          }
+          i = scanned.end;
+          textStart = i;
+          continue;
+        }
       }
     }
 
-    lastIndex = index + token.length;
+    i++;
   }
 
-  if (lastIndex < input.length) {
-    result.push({ kind: "text", text: input.slice(lastIndex) });
-  }
-
+  flushText(input.length);
   return result.length > 0 ? result : [{ kind: "text", text: input }];
 }
 
@@ -79,11 +147,14 @@ export function parseReleaseMarkdown(markdown: string): MarkdownBlock[] {
       continue;
     }
 
-    // Fenced code block
-    if (trimmed.startsWith("```")) {
+    // Fenced code block (variable-length backtick fences)
+    const fenceOpen = /^(`{3,})/.exec(trimmed);
+    if (fenceOpen) {
+      const fenceLen = fenceOpen[1].length;
+      const fenceCloseRe = new RegExp(`^\`{${fenceLen},}\\s*$`);
       const codeLines: string[] = [];
       i++;
-      while (i < lines.length && !lines[i].trim().startsWith("```")) {
+      while (i < lines.length && !fenceCloseRe.test(lines[i].trim())) {
         codeLines.push(lines[i]);
         i++;
       }
@@ -105,12 +176,11 @@ export function parseReleaseMarkdown(markdown: string): MarkdownBlock[] {
       continue;
     }
 
-    // Bullet list (- or *)
-    if (/^[-*]\s+/.test(trimmed)) {
+    // Bullet list (- or *, including nested indented bullets)
+    if (/^\s*[-*]\s+/.test(line)) {
       const items: MarkdownInline[][] = [];
       while (i < lines.length) {
-        const cur = lines[i].trim();
-        const itemMatch = /^[-*]\s+(.+)$/.exec(cur);
+        const itemMatch = /^\s*[-*]\s+(.+)$/.exec(lines[i]);
         if (!itemMatch) break;
         items.push(parseInlineMarkdown(itemMatch[1].trim()));
         i++;
@@ -127,9 +197,9 @@ export function parseReleaseMarkdown(markdown: string): MarkdownBlock[] {
       const cur = lines[i].trim();
       if (
         !cur ||
-        cur.startsWith("```") ||
+        /^`{3,}/.test(cur) ||
         /^#{1,4}\s+/.test(cur) ||
-        /^[-*]\s+/.test(cur) ||
+        /^\s*[-*]\s+/.test(lines[i]) ||
         /^---+$/.test(cur)
       ) {
         break;
@@ -155,13 +225,13 @@ export function classifyReleaseBadges(body: string, prerelease: boolean): Releas
   if (prerelease) {
     badges.push({ label: "PRE-RELEASE", tone: "warn" });
   }
-  if (/(perf|latency|speed|simd|throughput|benchmark|neon|avx|alloc|throttle)/.test(lower)) {
+  if (/\b(perf|performance|latency|speed|simd|throughput|benchmark|neon|avx|avx2|alloc|allocation|throttle|throttling)\b/.test(lower)) {
     badges.push({ label: "PERFORMANCE", tone: "phosphor" });
   }
-  if (/(security|crypto|aead|chacha|aes-128-gcm|cosign|slsa|kani|miri|token|replay)/.test(lower)) {
+  if (/\b(security|crypto|aead|chacha|chacha20|aes-128-gcm|cosign|slsa|kani|miri|token|replay)\b/.test(lower)) {
     badges.push({ label: "SECURITY", tone: "usb" });
   }
-  if (/(fix|bug|crash|regression|race|leak|deadlock|windup|hardening)/.test(lower)) {
+  if (/\b(fix|fixes|fixed|bug|bugs|crash|crashes|regression|race|leak|deadlock|windup|hardening)\b/.test(lower)) {
     badges.push({ label: "BUG FIXES", tone: "signal" });
   }
 

@@ -34,8 +34,12 @@ export function DownloadsSection(props: DownloadsSectionProps) {
   });
 
   const activeChannel = createMemo<ChannelId>(() => {
-    if (channel() === "beta" && !props.partitioned().latestBeta) {
+    const p = props.partitioned();
+    if (channel() === "beta" && !p.latestBeta) {
       return "stable";
+    }
+    if (channel() === "stable" && !p.latestStable && p.latestBeta) {
+      return "beta";
     }
     return channel();
   });
@@ -44,7 +48,9 @@ export function DownloadsSection(props: DownloadsSectionProps) {
     const archived = selectedArchiveRelease();
     if (archived) return archived;
     const p = props.partitioned();
-    return activeChannel() === "beta" ? p.latestBeta ?? p.latestStable : p.latestStable;
+    return activeChannel() === "beta"
+      ? (p.latestBeta ?? p.latestStable)
+      : (p.latestStable ?? p.latestBeta);
   });
 
   const isViewingArchive = createMemo(() => {
@@ -61,17 +67,78 @@ export function DownloadsSection(props: DownloadsSectionProps) {
   const resolvedRows = createMemo(() =>
     resolveReleaseArtifactsForOS(activeRelease(), props.selectedOS())
   );
+  const hasProvenance = createMemo(() =>
+    Boolean(activeRelease()?.assets.some((a) => a.name.toLowerCase().endsWith(".sigstore.json")))
+  );
+  const hasEmptyAssets = createMemo(() => {
+    const rel = activeRelease();
+    return rel !== null && rel.assets.length === 0;
+  });
+
+  const resolvedCommands = createMemo(() => {
+    const bySlot = matchedAssets().bySlot;
+    const shaUrl = matchedAssets().sha256SumsUrl;
+    const prov = hasProvenance();
+    const out: Array<{ id: string; label: string; cmd: string }> = [];
+
+    for (const c of activePlatform().commands) {
+      if (c.id === "cmd-win-verify") {
+        const winGui = bySlot["win-gui"];
+        if (!winGui) continue;
+        out.push({
+          ...c,
+          cmd: c.cmd.replaceAll("audioshare-ultra-gui-windows-x86_64.exe", winGui.name),
+        });
+      } else if (c.id === "cmd-win-slsa") {
+        const winGui = bySlot["win-gui"];
+        if (!winGui || !prov) continue;
+        out.push({
+          ...c,
+          cmd: c.cmd.replaceAll("audioshare-ultra-gui-windows-x86_64.exe", winGui.name),
+        });
+      } else if (c.id === "cmd-linux-deb") {
+        const deb = bySlot["linux-deb"];
+        if (!deb) continue;
+        out.push({
+          ...c,
+          cmd: c.cmd.replaceAll("audioshare-ultra_*_amd64.deb", deb.name),
+        });
+      } else if (c.id === "cmd-linux-appimage") {
+        const appImg = bySlot["linux-appimage"];
+        if (!appImg) continue;
+        out.push({
+          ...c,
+          cmd: c.cmd.replaceAll("audioshare-ultra-gui-*-x86_64.AppImage", appImg.name),
+        });
+      } else if (c.id === "cmd-android-adb") {
+        const apk = bySlot["android-apk"];
+        if (!apk) continue;
+        out.push({
+          ...c,
+          cmd: c.cmd.replaceAll("audioshare-ultra-android.apk", apk.name),
+        });
+      } else if (c.id === "cmd-android-sha") {
+        if (!shaUrl) continue;
+        out.push(c);
+      } else {
+        out.push(c);
+      }
+    }
+    return out;
+  });
 
   const releaseTag = createMemo(() => activeRelease()?.tagName ?? "LATEST");
   const releasePageUrl = createMemo(() => activeRelease()?.htmlUrl ?? RELEASES_LATEST_URL);
   const releaseMeta = createMemo(() => {
     const rel = activeRelease();
-    if (!rel) return "COSIGN KEYLESS OIDC · GITHUB SLSA";
+    if (!rel) return "SIGNED RELEASES";
     const dt = formatReleaseDate(rel.publishedAt);
     const channelTag = rel.prerelease ? "PRE-RELEASE" : "STABLE";
-    return dt
-      ? `${dt.toUpperCase()} · ${channelTag} · COSIGN + SLSA`
-      : `${channelTag} · COSIGN + SLSA`;
+    const parts: string[] = [];
+    if (dt) parts.push(dt.toUpperCase());
+    parts.push(channelTag);
+    if (hasProvenance()) parts.push("COSIGN + SLSA");
+    return parts.join(" · ");
   });
 
   const hasAnySha = createMemo(() => resolvedRows().some((r) => Boolean(r.sha256)));
@@ -306,8 +373,17 @@ export function DownloadsSection(props: DownloadsSectionProps) {
             fallback={
               <div class="px-5 sm:px-8 py-7 font-mono text-xs text-[var(--ink-muted)] flex flex-wrap items-center justify-between gap-3">
                 <span>
-                  No {activePlatform().label} binaries were published for{" "}
-                  <strong class="text-[var(--ink)]">{releaseTag()}</strong>. Switch OS tabs or view all files on GitHub.
+                  {hasEmptyAssets() ? (
+                    <>
+                      Release asset metadata for <strong class="text-[var(--ink)]">{releaseTag()}</strong> is
+                      unavailable offline. View release assets on GitHub.
+                    </>
+                  ) : (
+                    <>
+                      No {activePlatform().label} binaries were published for{" "}
+                      <strong class="text-[var(--ink)]">{releaseTag()}</strong>. Switch OS tabs or view all files on GitHub.
+                    </>
+                  )}
                 </span>
                 <a
                   href={releasePageUrl()}
@@ -328,6 +404,9 @@ export function DownloadsSection(props: DownloadsSectionProps) {
                       {row.tag}
                     </span>
                     <span class="text-[var(--ink-dim)]">{row.format}</span>
+                    <Show when={row.sizeLabel}>
+                      {(size) => <span class="text-[var(--ink-dim)]">· {size()}</span>}
+                    </Show>
                   </div>
                   <h3 class="mt-1.5 text-lg font-bold">{row.title}</h3>
                   <p class="mt-1 text-xs text-[var(--ink-muted)]">{row.desc}</p>
@@ -500,30 +579,32 @@ export function DownloadsSection(props: DownloadsSectionProps) {
         </Show>
 
         {/* Copyable Install & Supply-Chain Verification Strip */}
-        <div class="grid grid-cols-1 md:grid-cols-2 divide-y md:divide-y-0 md:divide-x divide-[var(--line)] border-t border-[var(--line)] bg-[var(--surface-solid)]">
-          <For each={activePlatform().commands}>
-            {(c) => (
-              <div class="p-5 sm:px-8 min-w-0">
-                <div class="flex items-center justify-between gap-2 mb-2 font-mono text-[10px]">
-                  <span class="text-[var(--ink-dim)] tracking-widest uppercase">
-                    {c.label}
-                  </span>
-                  <button
-                    type="button"
-                    data-copy-btn={c.id}
-                    onClick={() => props.onCopyCmd(c.id, c.cmd)}
-                    class="px-2.5 py-1 border border-[var(--line-strong)] hover:border-[var(--signal)] cursor-pointer text-[10px] font-bold"
-                  >
-                    {props.copiedId() === c.id ? "COPIED!" : "COPY"}
-                  </button>
+        <Show when={resolvedCommands().length > 0}>
+          <div class="grid grid-cols-1 md:grid-cols-2 divide-y md:divide-y-0 md:divide-x divide-[var(--line)] border-t border-[var(--line)] bg-[var(--surface-solid)]">
+            <For each={resolvedCommands()}>
+              {(c) => (
+                <div class="p-5 sm:px-8 min-w-0">
+                  <div class="flex items-center justify-between gap-2 mb-2 font-mono text-[10px]">
+                    <span class="text-[var(--ink-dim)] tracking-widest uppercase">
+                      {c.label}
+                    </span>
+                    <button
+                      type="button"
+                      data-copy-btn={c.id}
+                      onClick={() => props.onCopyCmd(c.id, c.cmd)}
+                      class="px-2.5 py-1 border border-[var(--line-strong)] hover:border-[var(--signal)] cursor-pointer text-[10px] font-bold"
+                    >
+                      {props.copiedId() === c.id ? "COPIED!" : "COPY"}
+                    </button>
+                  </div>
+                  <pre class="overflow-x-auto thin-scroll font-mono text-xs text-[var(--phosphor)] m-0 pb-1">
+                    <code>{c.cmd}</code>
+                  </pre>
                 </div>
-                <pre class="overflow-x-auto thin-scroll font-mono text-xs text-[var(--phosphor)] m-0 pb-1">
-                  <code>{c.cmd}</code>
-                </pre>
-              </div>
-            )}
-          </For>
-        </div>
+              )}
+            </For>
+          </div>
+        </Show>
       </div>
     </section>
   );

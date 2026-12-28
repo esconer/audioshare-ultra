@@ -7,7 +7,7 @@ import {
   type ReleaseAsset,
   type ReleaseRecord,
 } from "../src/utils/githubReleases";
-import { toSafeHttpsUrl } from "../src/utils/safeMarkdown";
+import { toSafeGitHubHttpsUrl } from "../src/utils/safeMarkdown";
 
 const OUTPUT_PATH = resolve(import.meta.dir, "../public/releases.json");
 const MAX_SHA_FETCHES = 10;
@@ -37,6 +37,7 @@ async function fetchTextWithTimeout(url: string, headers: Record<string, string>
 }
 
 async function main() {
+  const strict = process.env.CI === "true" || process.argv.includes("--strict");
   const token = process.env.GITHUB_TOKEN || process.env.GH_TOKEN || "";
   const headers: Record<string, string> = {
     Accept: "application/vnd.github+json",
@@ -50,12 +51,22 @@ async function main() {
   try {
     const data = await fetchJsonWithTimeout(RELEASES_API_URL, headers);
     if (!Array.isArray(data)) {
-      console.warn("[fetch-releases] Unexpected response shape; skipping snapshot.");
+      const msg = "[fetch-releases] Unexpected response shape; skipping snapshot.";
+      if (strict) {
+        console.error(msg);
+        process.exit(1);
+      }
+      console.warn(msg);
       return;
     }
     rawReleases = data;
   } catch (err) {
-    console.warn(`[fetch-releases] Skipping snapshot (offline/API unavailable): ${String(err)}`);
+    const msg = `[fetch-releases] Snapshot fetch failed (offline/API unavailable): ${String(err)}`;
+    if (strict) {
+      console.error(msg);
+      process.exit(1);
+    }
+    console.warn(msg);
     return;
   }
 
@@ -69,7 +80,7 @@ async function main() {
     const tagName = typeof r.tag_name === "string" ? r.tag_name.trim() : "";
     if (!tagName) continue;
 
-    const htmlUrl = toSafeHttpsUrl(r.html_url);
+    const htmlUrl = toSafeGitHubHttpsUrl(r.html_url);
     if (!htmlUrl) continue;
 
     const rawAssets = Array.isArray(r.assets) ? r.assets : [];
@@ -78,8 +89,8 @@ async function main() {
       if (!aItem || typeof aItem !== "object") continue;
       const a = aItem as Record<string, unknown>;
       const name = typeof a.name === "string" ? a.name : "";
-      const url = toSafeHttpsUrl(a.browser_download_url);
-      const size = typeof a.size === "number" ? a.size : 0;
+      const url = toSafeGitHubHttpsUrl(a.browser_download_url);
+      const size = typeof a.size === "number" && Number.isFinite(a.size) && a.size >= 0 ? a.size : 0;
       if (name && url) {
         assets.push({ name, url, size, sizeLabel: formatBytes(size) });
       }

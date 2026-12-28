@@ -1,5 +1,5 @@
 import { PLATFORM_DOWNLOADS, type OSId } from "../data/content";
-import { toSafeHttpsUrl } from "./safeMarkdown";
+import { toSafeGitHubHttpsUrl } from "./safeMarkdown";
 
 export const REPO = "esconer/audioshare-ultra";
 export const RELEASES_PAGE_URL = `https://github.com/${REPO}/releases`;
@@ -30,7 +30,7 @@ export interface ReleaseRecord {
 
 export interface ReleasesSnapshot {
   generatedAt: string;
-  source: "fallback" | "baked" | "live";
+  source: "fallback" | "baked" | "cache" | "live";
   releases: ReleaseRecord[];
 }
 
@@ -67,6 +67,7 @@ export function formatReleaseDate(iso: string): string {
     year: "numeric",
     month: "short",
     day: "numeric",
+    timeZone: "UTC",
   });
 }
 
@@ -86,9 +87,114 @@ export function parseSha256Sums(text: string): Record<string, string> {
   return map;
 }
 
+export function lookupSha256(
+  sha256Map: Record<string, string>,
+  fileName: string
+): string | undefined {
+  if (Object.prototype.hasOwnProperty.call(sha256Map, fileName)) {
+    return sha256Map[fileName];
+  }
+  const normalizedTarget = fileName.replace(/~/g, ".");
+  if (Object.prototype.hasOwnProperty.call(sha256Map, normalizedTarget)) {
+    return sha256Map[normalizedTarget];
+  }
+  for (const [key, hash] of Object.entries(sha256Map)) {
+    if (key.replace(/~/g, ".") === normalizedTarget) {
+      return hash;
+    }
+  }
+  return undefined;
+}
+
 function parseTimestamp(iso: string): number {
   const t = Date.parse(iso);
   return Number.isFinite(t) ? t : 0;
+}
+
+interface ParsedSemver {
+  major: number;
+  minor: number;
+  patch: number;
+  prerelease: string[];
+}
+
+function parseSemver(tag: string): ParsedSemver | null {
+  const cleaned = tag.trim().replace(/^v/i, "").split("+")[0];
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/.exec(cleaned);
+  if (!match) return null;
+  return {
+    major: Number.parseInt(match[1], 10),
+    minor: Number.parseInt(match[2], 10),
+    patch: Number.parseInt(match[3], 10),
+    prerelease: match[4] ? match[4].split(".") : [],
+  };
+}
+
+function compareSemverAsc(a: ParsedSemver, b: ParsedSemver): number {
+  if (a.major !== b.major) return a.major - b.major;
+  if (a.minor !== b.minor) return a.minor - b.minor;
+  if (a.patch !== b.patch) return a.patch - b.patch;
+
+  const aPre = a.prerelease;
+  const bPre = b.prerelease;
+  if (aPre.length === 0 && bPre.length === 0) return 0;
+  if (aPre.length === 0) return 1;
+  if (bPre.length === 0) return -1;
+
+  const len = Math.min(aPre.length, bPre.length);
+  for (let i = 0; i < len; i++) {
+    const ai = aPre[i];
+    const bi = bPre[i];
+    if (ai === bi) continue;
+    const aNum = /^\d+$/.test(ai);
+    const bNum = /^\d+$/.test(bi);
+    if (aNum && bNum) return Number.parseInt(ai, 10) - Number.parseInt(bi, 10);
+    if (aNum) return -1;
+    if (bNum) return 1;
+    return ai < bi ? -1 : 1;
+  }
+  return aPre.length - bPre.length;
+}
+
+export function compareReleasesDesc(a: ReleaseRecord, b: ReleaseRecord): number {
+  const sa = parseSemver(a.tagName);
+  const sb = parseSemver(b.tagName);
+  if (sa && sb) {
+    const diff = compareSemverAsc(sb, sa);
+    if (diff !== 0) return diff;
+  }
+  return parseTimestamp(b.publishedAt) - parseTimestamp(a.publishedAt);
+}
+
+function normalizeSha256Map(rawSha: unknown): Record<string, string> {
+  const sha256Map: Record<string, string> = {};
+  if (rawSha && typeof rawSha === "object" && !Array.isArray(rawSha)) {
+    for (const [k, v] of Object.entries(rawSha as Record<string, unknown>)) {
+      if (typeof v === "string" && /^[a-fA-F0-9]{64}$/.test(v)) {
+        sha256Map[k] = v.toLowerCase();
+      }
+    }
+  }
+  return sha256Map;
+}
+
+function normalizeAssets(rawAssets: unknown, allowUrlField: boolean): ReleaseAsset[] {
+  if (!Array.isArray(rawAssets)) return [];
+  const assets: ReleaseAsset[] = [];
+  for (const item of rawAssets) {
+    if (!item || typeof item !== "object") continue;
+    const a = item as Record<string, unknown>;
+    const assetName = typeof a.name === "string" ? a.name.trim() : "";
+    const candidateUrl = allowUrlField
+      ? (a.browser_download_url ?? a.url)
+      : a.browser_download_url;
+    const url = toSafeGitHubHttpsUrl(candidateUrl);
+    const size = typeof a.size === "number" && Number.isFinite(a.size) && a.size >= 0 ? a.size : 0;
+    if (assetName && url) {
+      assets.push({ name: assetName, url, size, sizeLabel: formatBytes(size) });
+    }
+  }
+  return assets;
 }
 
 export function normalizeGitHubRelease(raw: unknown): ReleaseRecord | null {
@@ -99,35 +205,12 @@ export function normalizeGitHubRelease(raw: unknown): ReleaseRecord | null {
   if (!tagName) return null;
 
   const htmlUrl =
-    toSafeHttpsUrl(r.html_url) ?? `${RELEASES_PAGE_URL}/tag/${encodeURIComponent(tagName)}`;
+    toSafeGitHubHttpsUrl(r.html_url) ?? `${RELEASES_PAGE_URL}/tag/${encodeURIComponent(tagName)}`;
   const name =
     typeof r.name === "string" && r.name.trim().length > 0 ? r.name.trim() : tagName;
   const publishedAt = typeof r.published_at === "string" ? r.published_at : "";
   const prerelease = r.prerelease === true;
   const body = typeof r.body === "string" ? r.body : "";
-
-  const rawAssets = Array.isArray(r.assets) ? r.assets : [];
-  const assets: ReleaseAsset[] = [];
-  for (const item of rawAssets) {
-    if (!item || typeof item !== "object") continue;
-    const a = item as Record<string, unknown>;
-    const assetName = typeof a.name === "string" ? a.name : "";
-    const url = toSafeHttpsUrl(a.browser_download_url ?? a.url);
-    const size = typeof a.size === "number" ? a.size : 0;
-    if (assetName && url) {
-      assets.push({ name: assetName, url, size, sizeLabel: formatBytes(size) });
-    }
-  }
-
-  const rawSha = r.sha256Map;
-  const sha256Map: Record<string, string> = {};
-  if (rawSha && typeof rawSha === "object" && !Array.isArray(rawSha)) {
-    for (const [k, v] of Object.entries(rawSha as Record<string, unknown>)) {
-      if (typeof v === "string" && /^[a-fA-F0-9]{64}$/.test(v)) {
-        sha256Map[k] = v.toLowerCase();
-      }
-    }
-  }
 
   return {
     tagName,
@@ -137,8 +220,47 @@ export function normalizeGitHubRelease(raw: unknown): ReleaseRecord | null {
     draft: false,
     htmlUrl,
     body,
-    assets,
-    sha256Map,
+    assets: normalizeAssets(r.assets, false),
+    sha256Map: normalizeSha256Map(r.sha256Map),
+  };
+}
+
+function normalizeStoredRelease(raw: unknown): ReleaseRecord | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  if (r.draft === true) return null;
+  const tagName =
+    typeof r.tagName === "string"
+      ? r.tagName.trim()
+      : typeof r.tag_name === "string"
+        ? r.tag_name.trim()
+        : "";
+  if (!tagName) return null;
+
+  const htmlUrl =
+    toSafeGitHubHttpsUrl(r.htmlUrl ?? r.html_url) ??
+    `${RELEASES_PAGE_URL}/tag/${encodeURIComponent(tagName)}`;
+  const name =
+    typeof r.name === "string" && r.name.trim().length > 0 ? r.name.trim() : tagName;
+  const publishedAt =
+    typeof r.publishedAt === "string"
+      ? r.publishedAt
+      : typeof r.published_at === "string"
+        ? r.published_at
+        : "";
+  const prerelease = r.prerelease === true;
+  const body = typeof r.body === "string" ? r.body : "";
+
+  return {
+    tagName,
+    name,
+    publishedAt,
+    prerelease,
+    draft: false,
+    htmlUrl,
+    body,
+    assets: normalizeAssets(r.assets, true),
+    sha256Map: normalizeSha256Map(r.sha256Map),
   };
 }
 
@@ -148,30 +270,32 @@ export function normalizeBakedSnapshot(raw: unknown): ReleaseRecord[] {
   const list = Array.isArray(snap.releases) ? snap.releases : [];
   const out: ReleaseRecord[] = [];
   for (const item of list) {
-    if (!item || typeof item !== "object") continue;
-    const r = item as Record<string, unknown>;
-    if (r.draft === true) continue;
-    const tagName =
-      typeof r.tagName === "string"
-        ? r.tagName.trim()
-        : typeof r.tag_name === "string"
-          ? r.tag_name.trim()
-          : "";
-    if (!tagName) continue;
-    const normalized = normalizeGitHubRelease({
-      tag_name: tagName,
-      name: r.name,
-      published_at: r.publishedAt ?? r.published_at,
-      prerelease: r.prerelease,
-      draft: r.draft,
-      html_url: r.htmlUrl ?? r.html_url,
-      body: r.body,
-      assets: r.assets,
-      sha256Map: r.sha256Map,
-    });
+    const normalized = normalizeStoredRelease(item);
     if (normalized) out.push(normalized);
   }
   return out;
+}
+
+function enrichAuthoritativeReleases(
+  authoritative: ReleaseRecord[],
+  supplemental: ReleaseRecord[]
+): ReleaseRecord[] {
+  const byTag = new Map<string, ReleaseRecord>();
+  for (const sup of supplemental) {
+    if (!sup.draft) byTag.set(sup.tagName, sup);
+  }
+  const out: ReleaseRecord[] = [];
+  for (const live of authoritative) {
+    if (live.draft) continue;
+    const existing = byTag.get(live.tagName);
+    out.push({
+      ...live,
+      body: live.body.trim().length > 0 ? live.body : existing?.body ?? "",
+      sha256Map:
+        Object.keys(live.sha256Map).length > 0 ? live.sha256Map : existing?.sha256Map ?? {},
+    });
+  }
+  return out.sort(compareReleasesDesc);
 }
 
 export function mergeReleases(
@@ -192,16 +316,11 @@ export function mergeReleases(
         Object.keys(live.sha256Map).length > 0 ? live.sha256Map : existing?.sha256Map ?? {},
     });
   }
-  return Array.from(byTag.values()).sort(
-    (a, b) => parseTimestamp(b.publishedAt) - parseTimestamp(a.publishedAt)
-  );
+  return Array.from(byTag.values()).sort(compareReleasesDesc);
 }
 
 export function partitionReleases(releases: ReleaseRecord[]): PartitionedReleases {
-  const visible = releases
-    .filter((r) => !r.draft)
-    .slice()
-    .sort((a, b) => parseTimestamp(b.publishedAt) - parseTimestamp(a.publishedAt));
+  const visible = releases.filter((r) => !r.draft).slice().sort(compareReleasesDesc);
 
   const latestStable = visible.find((r) => !r.prerelease) ?? null;
   const newestBeta = visible.find((r) => r.prerelease) ?? null;
@@ -209,8 +328,7 @@ export function partitionReleases(releases: ReleaseRecord[]): PartitionedRelease
   // Only surface Beta channel pill when a pre-release is strictly newer than Latest Stable
   // (or when no stable release exists yet).
   const latestBeta =
-    newestBeta &&
-    (!latestStable || parseTimestamp(newestBeta.publishedAt) > parseTimestamp(latestStable.publishedAt))
+    newestBeta && (!latestStable || compareReleasesDesc(newestBeta, latestStable) < 0)
       ? newestBeta
       : null;
 
@@ -240,7 +358,7 @@ export function matchPlatformAssets(release: ReleaseRecord | null): MatchedRelea
           url: found.url,
           name: found.name,
           size: found.sizeLabel,
-          sha256: release.sha256Map[found.name],
+          sha256: lookupSha256(release.sha256Map, found.name),
         };
       }
     }
@@ -263,9 +381,26 @@ function readCache(): CachedPayload | null {
   try {
     const raw = localStorage.getItem(CACHE_KEY);
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as CachedPayload;
-    if (!parsed || !Array.isArray(parsed.releases)) return null;
-    return parsed;
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const obj = parsed as Record<string, unknown>;
+    if (typeof obj.fetchedAt !== "number" || !Number.isFinite(obj.fetchedAt) || obj.fetchedAt <= 0) {
+      return null;
+    }
+    if (!Array.isArray(obj.releases)) return null;
+
+    const sanitized: ReleaseRecord[] = [];
+    for (const item of obj.releases) {
+      const normalized = normalizeStoredRelease(item);
+      if (normalized) sanitized.push(normalized);
+    }
+    if (sanitized.length === 0) return null;
+
+    return {
+      fetchedAt: obj.fetchedAt,
+      etag: typeof obj.etag === "string" ? obj.etag : undefined,
+      releases: sanitized,
+    };
   } catch {
     return null;
   }
@@ -298,17 +433,28 @@ export async function loadReleasesHybrid(
   signal?: AbortSignal
 ): Promise<void> {
   let current = fallback;
+  let bakedGeneratedAt = 0;
 
   // 1. Try build-time baked ./releases.json (0 external API calls, works offline on Pages)
   if (!isLocalDevHost() || location.protocol.startsWith("http")) {
     try {
       const res = await fetch("./releases.json", { signal });
       if (res.ok) {
-        const baked = normalizeBakedSnapshot(await res.json());
+        const rawJson = (await res.json()) as unknown;
+        if (rawJson && typeof rawJson === "object" && !Array.isArray(rawJson)) {
+          const gen = (rawJson as Record<string, unknown>).generatedAt;
+          if (typeof gen === "string") {
+            bakedGeneratedAt = parseTimestamp(gen);
+          }
+        }
+        const baked = normalizeBakedSnapshot(rawJson);
         if (baked.length > 0) {
           current = mergeReleases(baked, fallback);
           onUpdate({
-            generatedAt: new Date().toISOString(),
+            generatedAt:
+              bakedGeneratedAt > 0
+                ? new Date(bakedGeneratedAt).toISOString()
+                : new Date().toISOString(),
             source: "baked",
             releases: current,
           });
@@ -325,17 +471,23 @@ export async function loadReleasesHybrid(
   }
 
   // 3. Check localStorage TTL cache + ETag conditional refresh
-  const cached = readCache();
-  if (cached && cached.releases.length > 0) {
-    current = mergeReleases(cached.releases, current);
-    onUpdate({
-      generatedAt: new Date(cached.fetchedAt).toISOString(),
-      source: "live",
-      releases: current,
-    });
-    if (Date.now() - cached.fetchedAt < CACHE_TTL_MS) {
-      return;
+  let cached: CachedPayload | null = null;
+  try {
+    cached = readCache();
+    const cacheIsFresher = cached !== null && (bakedGeneratedAt === 0 || cached.fetchedAt > bakedGeneratedAt);
+    if (cached && cached.releases.length > 0 && cacheIsFresher) {
+      current = mergeReleases(cached.releases, current);
+      onUpdate({
+        generatedAt: new Date(cached.fetchedAt).toISOString(),
+        source: "cache",
+        releases: current,
+      });
+      if (Date.now() - cached.fetchedAt < CACHE_TTL_MS) {
+        return;
+      }
     }
+  } catch {
+    cached = null;
   }
 
   const controller = new AbortController();
@@ -347,7 +499,7 @@ export async function loadReleasesHybrid(
     const headers: Record<string, string> = {
       Accept: "application/vnd.github+json",
     };
-    if (cached?.etag) {
+    if (cached?.etag && (bakedGeneratedAt === 0 || cached.fetchedAt > bakedGeneratedAt)) {
       headers["If-None-Match"] = cached.etag;
     }
 
@@ -372,16 +524,18 @@ export async function loadReleasesHybrid(
     }
 
     if (live.length > 0) {
-      const merged = mergeReleases(live, current);
+      // Authoritative live list: enrich missing body/sha256Map only for tags present in live
+      // so deleted/yanked tags are pruned instead of resurrected from cache.
+      const authoritative = enrichAuthoritativeReleases(live, current);
       writeCache({
         fetchedAt: Date.now(),
         etag: res.headers.get("etag") ?? undefined,
-        releases: merged,
+        releases: authoritative,
       });
       onUpdate({
         generatedAt: new Date().toISOString(),
         source: "live",
-        releases: merged,
+        releases: authoritative,
       });
     }
   } catch {
@@ -396,6 +550,7 @@ export interface ResolvedArtifactRow {
   key: string;
   tag: string;
   format: string;
+  sizeLabel?: string;
   title: string;
   desc: string;
   fileName: string;
@@ -458,28 +613,17 @@ function describeExtraAsset(name: string): { tag: string; title: string; desc: s
  *   plus any extra OS binaries (e.g. Linux .tar.gz bundle / CLI).
  * - Older sparse releases only show assets actually published in that tag (zero ghost rows),
  *   filtering out signature/checksum sidecars.
- * - Offline fallback (release.assets.length === 0) shows the standard matrix linking to GitHub.
+ * - Offline/fallback releases with no assets return [] so UI renders a clean GitHub link fallback.
  */
 export function resolveReleaseArtifactsForOS(
   release: ReleaseRecord | null,
   os: OSId
 ): ResolvedArtifactRow[] {
-  const plat = PLATFORM_DOWNLOADS[os];
-  const fallbackUrl = release?.htmlUrl ?? RELEASES_LATEST_URL;
-
   if (!release || release.assets.length === 0) {
-    return plat.artifacts.map((art) => ({
-      key: art.slot,
-      tag: art.tag,
-      format: art.format,
-      title: art.title,
-      desc: art.desc,
-      fileName: art.defaultFile,
-      url: fallbackUrl,
-      primary: Boolean(art.primary),
-    }));
+    return [];
   }
 
+  const plat = PLATFORM_DOWNLOADS[os];
   const rows: ResolvedArtifactRow[] = [];
   const usedNames = new Set<string>();
 
@@ -490,13 +634,14 @@ export function resolveReleaseArtifactsForOS(
       rows.push({
         key: art.slot,
         tag: art.tag,
-        format: found.sizeLabel || art.format,
+        format: art.format,
+        sizeLabel: found.sizeLabel || undefined,
         title: art.title,
         desc: art.desc,
         fileName: found.name,
         url: found.url,
         primary: Boolean(art.primary),
-        sha256: release.sha256Map[found.name],
+        sha256: lookupSha256(release.sha256Map, found.name),
       });
     }
   }
@@ -509,13 +654,14 @@ export function resolveReleaseArtifactsForOS(
     rows.push({
       key: `extra-${asset.name}`,
       tag: meta.tag,
-      format: asset.sizeLabel || "Binary",
+      format: "Binary",
+      sizeLabel: asset.sizeLabel || undefined,
       title: meta.title,
       desc: meta.desc,
       fileName: asset.name,
       url: asset.url,
       primary: rows.length === 0,
-      sha256: release.sha256Map[asset.name],
+      sha256: lookupSha256(release.sha256Map, asset.name),
     });
   }
 

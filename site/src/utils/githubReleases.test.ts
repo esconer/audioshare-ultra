@@ -1,5 +1,8 @@
 import { describe, expect, it } from "bun:test";
 import {
+  formatReleaseDate,
+  loadReleasesHybrid,
+  lookupSha256,
   matchPlatformAssets,
   mergeReleases,
   normalizeGitHubRelease,
@@ -7,6 +10,7 @@ import {
   partitionReleases,
   resolveReleaseArtifactsForOS,
   type ReleaseRecord,
+  type ReleasesSnapshot,
 } from "./githubReleases";
 
 function mkRelease(overrides: Partial<ReleaseRecord>): ReleaseRecord {
@@ -63,9 +67,30 @@ describe("partitionReleases", () => {
     expect(p.latestBeta).toBeNull();
     expect(p.archiveReleases.map((r) => r.tagName)).toEqual(["v1.3.0-beta.1"]);
   });
+
+  it("sorts by SemVer descending so later-published v1.2.1 never beats v1.3.0 (#14)", () => {
+    const releases = [
+      mkRelease({ tagName: "v1.2.1", publishedAt: "2026-12-31T00:00:00Z" }),
+      mkRelease({ tagName: "v1.3.0", publishedAt: "2026-12-20T00:00:00Z" }),
+      mkRelease({ tagName: "v1.3.1-beta.1", publishedAt: "2026-12-25T00:00:00Z", prerelease: true }),
+      mkRelease({ tagName: "v1.3.1-beta.2", publishedAt: "2026-12-24T00:00:00Z", prerelease: true }),
+      mkRelease({ tagName: "v1.3.1-beta.10", publishedAt: "2026-12-23T00:00:00Z", prerelease: true }),
+    ];
+
+    const p = partitionReleases(releases);
+    expect(p.latestStable?.tagName).toBe("v1.3.0");
+    expect(p.latestBeta?.tagName).toBe("v1.3.1-beta.10");
+    expect(p.allReleases.map((r) => r.tagName)).toEqual([
+      "v1.3.1-beta.10",
+      "v1.3.1-beta.2",
+      "v1.3.1-beta.1",
+      "v1.3.0",
+      "v1.2.1",
+    ]);
+  });
 });
 
-describe("parseSha256Sums", () => {
+describe("parseSha256Sums & lookupSha256", () => {
   it("parses standard sha256sum lines including binary marker and leading ./", () => {
     const hashA = "a".repeat(64);
     const hashB = "B".repeat(64);
@@ -75,11 +100,32 @@ describe("parseSha256Sums", () => {
     expect(map["audioshare-ultra-android.apk"]).toBe(hashA);
     expect(map["audioshare-ultra-gui-windows-x86_64.exe"]).toBe("b".repeat(64));
   });
+
+  it("matches ~ and . normalized prerelease filenames (#17)", () => {
+    const hashDeb = "d".repeat(64);
+    const hashRpm = "e".repeat(64);
+    const map = {
+      "audioshare-ultra_1.3.0~beta.1_amd64.deb": hashDeb,
+      "audioshare-ultra-1.3.0.beta.1-1.x86_64.rpm": hashRpm,
+    };
+    expect(lookupSha256(map, "audioshare-ultra_1.3.0.beta.1_amd64.deb")).toBe(hashDeb);
+    expect(lookupSha256(map, "audioshare-ultra-1.3.0~beta.1-1.x86_64.rpm")).toBe(hashRpm);
+    expect(lookupSha256(map, "missing.deb")).toBeUndefined();
+  });
+});
+
+describe("formatReleaseDate", () => {
+  it("formats dates in UTC regardless of host timezone", () => {
+    const formatted = formatReleaseDate("2026-12-22T00:30:00Z");
+    expect(formatted).toContain("22");
+    expect(formatted).toContain("2026");
+  });
 });
 
 describe("matchPlatformAssets & normalizeGitHubRelease", () => {
   it("matches release.yml asset names including ~beta deb/rpm naming and SHA256SUMS.txt", () => {
     const hashApk = "c".repeat(64);
+    const hashDeb = "f".repeat(64);
     const normalized = normalizeGitHubRelease({
       tag_name: "v1.3.0-beta.1",
       name: "v1.3.0-beta.1",
@@ -90,8 +136,8 @@ describe("matchPlatformAssets & normalizeGitHubRelease", () => {
       body: "Beta release",
       assets: [
         {
-          name: "audioshare-ultra_1.3.0~beta.1_amd64.deb",
-          browser_download_url: "https://github.com/esconer/audioshare-ultra/releases/download/v1.3.0-beta.1/audioshare-ultra_1.3.0~beta.1_amd64.deb",
+          name: "audioshare-ultra_1.3.0.beta.1_amd64.deb",
+          browser_download_url: "https://github.com/esconer/audioshare-ultra/releases/download/v1.3.0-beta.1/audioshare-ultra_1.3.0.beta.1_amd64.deb",
           size: 5_242_880,
         },
         {
@@ -105,14 +151,33 @@ describe("matchPlatformAssets & normalizeGitHubRelease", () => {
           size: 1024,
         },
       ],
-      sha256Map: { "audioshare-ultra-android.apk": hashApk },
+      sha256Map: {
+        "audioshare-ultra-android.apk": hashApk,
+        "audioshare-ultra_1.3.0~beta.1_amd64.deb": hashDeb,
+      },
     });
 
     expect(normalized).not.toBeNull();
     const matched = matchPlatformAssets(normalized);
-    expect(matched.bySlot["linux-deb"]?.name).toBe("audioshare-ultra_1.3.0~beta.1_amd64.deb");
+    expect(matched.bySlot["linux-deb"]?.name).toBe("audioshare-ultra_1.3.0.beta.1_amd64.deb");
+    expect(matched.bySlot["linux-deb"]?.sha256).toBe(hashDeb);
     expect(matched.bySlot["android-apk"]?.sha256).toBe(hashApk);
     expect(matched.sha256SumsUrl).toContain("SHA256SUMS.txt");
+  });
+
+  it("never falls back to REST metadata a.url when browser_download_url is absent (#15)", () => {
+    const normalized = normalizeGitHubRelease({
+      tag_name: "v1.2.0",
+      html_url: "https://github.com/esconer/audioshare-ultra/releases/tag/v1.2.0",
+      assets: [
+        {
+          name: "audioshare-ultra-android.apk",
+          url: "https://api.github.com/repos/esconer/audioshare-ultra/releases/assets/12345",
+          size: 10_000,
+        },
+      ],
+    });
+    expect(normalized?.assets).toEqual([]);
   });
 
   it("merges live releases with fallback body when live body is empty", () => {
@@ -125,17 +190,17 @@ describe("matchPlatformAssets & normalizeGitHubRelease", () => {
 });
 
 describe("resolveReleaseArtifactsForOS", () => {
-  it("renders full rich matrix + extra Linux bundle/CLI for newer releases and filters sidecars", () => {
+  it("renders full rich matrix + extra Linux bundle/CLI and keeps format separate from sizeLabel", () => {
     const rel = mkRelease({
       tagName: "v1.2.0",
       assets: [
-        { name: "audioshare-ultra_1.2.0_amd64.deb", url: "https://example.com/a.deb", size: 4_000_000, sizeLabel: "3.8 MB" },
-        { name: "audioshare-ultra-gui-1.2.0-x86_64.AppImage", url: "https://example.com/a.AppImage", size: 8_000_000, sizeLabel: "7.6 MB" },
-        { name: "audioshare-ultra-1.2.0-1.x86_64.rpm", url: "https://example.com/a.rpm", size: 4_100_000, sizeLabel: "3.9 MB" },
-        { name: "audioshare-ultra-linux-x86_64-bundle.tar.gz", url: "https://example.com/a.tar.gz", size: 5_000_000, sizeLabel: "4.8 MB" },
-        { name: "audioshare-ultra-cli-linux-x86_64", url: "https://example.com/cli", size: 2_000_000, sizeLabel: "1.9 MB" },
-        { name: "audioshare-ultra_1.2.0_amd64.deb.sigstore.json", url: "https://example.com/sig", size: 1000, sizeLabel: "1 KB" },
-        { name: "SHA256SUMS.txt", url: "https://example.com/sha", size: 500, sizeLabel: "1 KB" },
+        { name: "audioshare-ultra_1.2.0_amd64.deb", url: "https://github.com/esconer/audioshare-ultra/releases/download/v1.2.0/a.deb", size: 4_000_000, sizeLabel: "3.8 MB" },
+        { name: "audioshare-ultra-gui-1.2.0-x86_64.AppImage", url: "https://github.com/esconer/audioshare-ultra/releases/download/v1.2.0/a.AppImage", size: 8_000_000, sizeLabel: "7.6 MB" },
+        { name: "audioshare-ultra-1.2.0-1.x86_64.rpm", url: "https://github.com/esconer/audioshare-ultra/releases/download/v1.2.0/a.rpm", size: 4_100_000, sizeLabel: "3.9 MB" },
+        { name: "audioshare-ultra-linux-x86_64-bundle.tar.gz", url: "https://github.com/esconer/audioshare-ultra/releases/download/v1.2.0/a.tar.gz", size: 5_000_000, sizeLabel: "4.8 MB" },
+        { name: "audioshare-ultra-cli-linux-x86_64", url: "https://github.com/esconer/audioshare-ultra/releases/download/v1.2.0/cli", size: 2_000_000, sizeLabel: "1.9 MB" },
+        { name: "audioshare-ultra_1.2.0_amd64.deb.sigstore.json", url: "https://github.com/esconer/audioshare-ultra/releases/download/v1.2.0/sig", size: 1000, sizeLabel: "1 KB" },
+        { name: "SHA256SUMS.txt", url: "https://github.com/esconer/audioshare-ultra/releases/download/v1.2.0/sha", size: 500, sizeLabel: "1 KB" },
       ],
     });
     const rows = resolveReleaseArtifactsForOS(rel, "linux");
@@ -146,18 +211,172 @@ describe("resolveReleaseArtifactsForOS", () => {
       "extra-audioshare-ultra-linux-x86_64-bundle.tar.gz",
       "extra-audioshare-ultra-cli-linux-x86_64",
     ]);
+    expect(rows[0].format).toBe("amd64 .deb");
+    expect(rows[0].sizeLabel).toBe("3.8 MB");
+  });
+
+  it("returns empty rows when release has no assets instead of fabricating ghost matrix (#16)", () => {
+    const fallbackRel = mkRelease({ tagName: "v1.1.1", assets: [] });
+    expect(resolveReleaseArtifactsForOS(fallbackRel, "windows")).toEqual([]);
+    expect(resolveReleaseArtifactsForOS(fallbackRel, "linux")).toEqual([]);
+    expect(resolveReleaseArtifactsForOS(fallbackRel, "android")).toEqual([]);
+    expect(resolveReleaseArtifactsForOS(null, "windows")).toEqual([]);
   });
 
   it("renders only actually published assets for sparse older releases with zero ghost rows", () => {
     const oldRel = mkRelease({
       tagName: "v1.1.1",
       assets: [
-        { name: "audioshare-ultra-android.apk", url: "https://example.com/app.apk", size: 10_000_000, sizeLabel: "9.5 MB" },
-        { name: "SHA256SUMS.txt", url: "https://example.com/sha", size: 200, sizeLabel: "1 KB" },
+        { name: "audioshare-ultra-android.apk", url: "https://github.com/esconer/audioshare-ultra/releases/download/v1.1.1/app.apk", size: 10_000_000, sizeLabel: "9.5 MB" },
+        { name: "SHA256SUMS.txt", url: "https://github.com/esconer/audioshare-ultra/releases/download/v1.1.1/sha", size: 200, sizeLabel: "1 KB" },
       ],
     });
     expect(resolveReleaseArtifactsForOS(oldRel, "android").map((r) => r.key)).toEqual(["android-apk"]);
     expect(resolveReleaseArtifactsForOS(oldRel, "linux")).toEqual([]);
     expect(resolveReleaseArtifactsForOS(oldRel, "windows")).toEqual([]);
+  });
+});
+
+describe("loadReleasesHybrid cache security & freshness (#4, #13)", () => {
+  function withMockEnv(
+    cacheValue: string | null,
+    handler: (url: string) => Response | Promise<Response>
+  ) {
+    const prevLocation = (globalThis as { location?: unknown }).location;
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const prevStorage = (globalThis as { localStorage?: unknown }).localStorage;
+    const prevFetch = globalThis.fetch;
+
+    const store = new Map<string, string>();
+    if (cacheValue !== null) {
+      store.set("audioshare_releases_cache_v1", cacheValue);
+    }
+
+    (globalThis as { location?: unknown }).location = {
+      protocol: "https:",
+      hostname: "esconer.github.io",
+    };
+    (globalThis as { window?: unknown }).window = {
+      setTimeout: globalThis.setTimeout.bind(globalThis),
+      clearTimeout: globalThis.clearTimeout.bind(globalThis),
+    };
+    (globalThis as { localStorage?: unknown }).localStorage = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        store.set(k, v);
+      },
+      removeItem: (k: string) => {
+        store.delete(k);
+      },
+    };
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      return handler(url);
+    }) as typeof fetch;
+
+    return {
+      store,
+      restore: () => {
+        (globalThis as { location?: unknown }).location = prevLocation;
+        (globalThis as { window?: unknown }).window = prevWindow;
+        (globalThis as { localStorage?: unknown }).localStorage = prevStorage;
+        globalThis.fetch = prevFetch;
+      },
+    };
+  }
+
+  it("sanitizes poisoned localStorage URLs and body without throwing or aborting live refresh (#4)", async () => {
+    const poisoned = JSON.stringify({
+      fetchedAt: Date.now() - 60 * 60 * 1000,
+      releases: [
+        {
+          tagName: "v1.2.0",
+          htmlUrl: "javascript:alert(1)",
+          body: 12345,
+          assets: [
+            { name: "evil.apk", url: "https://evil.example.com/evil.apk", size: 10 },
+            { name: "ok.apk", url: "https://github.com/esconer/audioshare-ultra/releases/download/v1.2.0/ok.apk", size: 1024 },
+          ],
+          sha256Map: { "ok.apk": "not-a-hash" },
+        },
+      ],
+    });
+
+    const updates: ReleasesSnapshot[] = [];
+    const env = withMockEnv(poisoned, (url) => {
+      if (url === "./releases.json") {
+        return new Response("not found", { status: 404 });
+      }
+      return new Response(
+        JSON.stringify([
+          {
+            tag_name: "v1.2.0",
+            published_at: "2026-12-22T00:00:00Z",
+            html_url: "https://github.com/esconer/audioshare-ultra/releases/tag/v1.2.0",
+            body: "Clean live release",
+            assets: [],
+          },
+        ]),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    });
+
+    try {
+      await loadReleasesHybrid([], (s) => updates.push(s));
+      expect(updates.length).toBe(2);
+      expect(updates[0].source).toBe("cache");
+      expect(updates[0].releases[0].htmlUrl).toBe(
+        "https://github.com/esconer/audioshare-ultra/releases/tag/v1.2.0"
+      );
+      expect(updates[0].releases[0].body).toBe("");
+      expect(updates[0].releases[0].assets.map((a) => a.name)).toEqual(["ok.apk"]);
+      expect(updates[0].releases[0].sha256Map).toEqual({});
+      expect(updates[1].source).toBe("live");
+      expect(updates[1].releases[0].body).toBe("Clean live release");
+    } finally {
+      env.restore();
+    }
+  });
+
+  it("does not let stale cache override fresher baked snapshot and prunes yanked tags on live success (#13)", async () => {
+    const staleCache = JSON.stringify({
+      fetchedAt: Date.parse("2026-12-20T00:00:00Z"),
+      releases: [
+        mkRelease({ tagName: "v9.9.9-yanked", publishedAt: "2026-12-20T00:00:00Z" }),
+      ],
+    });
+    const updates: ReleasesSnapshot[] = [];
+    const env = withMockEnv(staleCache, (url) => {
+      if (url === "./releases.json") {
+        return new Response(
+          JSON.stringify({
+            generatedAt: "2026-12-25T00:00:00Z",
+            releases: [mkRelease({ tagName: "v1.2.0", publishedAt: "2026-12-22T00:00:00Z" })],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      return new Response(
+        JSON.stringify([
+          {
+            tag_name: "v1.2.0",
+            published_at: "2026-12-22T00:00:00Z",
+            html_url: "https://github.com/esconer/audioshare-ultra/releases/tag/v1.2.0",
+            body: "Authoritative live",
+            assets: [],
+          },
+        ]),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    });
+
+    try {
+      await loadReleasesHybrid([], (s) => updates.push(s));
+      expect(updates.map((u) => u.source)).toEqual(["baked", "live"]);
+      expect(updates[0].releases.map((r) => r.tagName)).toEqual(["v1.2.0"]);
+      expect(updates[1].releases.map((r) => r.tagName)).toEqual(["v1.2.0"]);
+    } finally {
+      env.restore();
+    }
   });
 });

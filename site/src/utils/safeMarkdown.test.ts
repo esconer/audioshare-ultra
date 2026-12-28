@@ -3,6 +3,7 @@ import {
   classifyReleaseBadges,
   parseInlineMarkdown,
   parseReleaseMarkdown,
+  toSafeGitHubHttpsUrl,
   toSafeHttpsUrl,
 } from "./safeMarkdown";
 
@@ -22,6 +23,37 @@ describe("toSafeHttpsUrl", () => {
   });
 });
 
+describe("toSafeGitHubHttpsUrl", () => {
+  it("allows official GitHub HTTPS hosts", () => {
+    expect(toSafeGitHubHttpsUrl("https://github.com/esconer/audioshare-ultra/releases/tag/v1.2.0")).toBe(
+      "https://github.com/esconer/audioshare-ultra/releases/tag/v1.2.0"
+    );
+    expect(toSafeGitHubHttpsUrl("https://objects.githubusercontent.com/some/asset")).toBe(
+      "https://objects.githubusercontent.com/some/asset"
+    );
+    expect(toSafeGitHubHttpsUrl("https://release-assets.githubusercontent.com/a")).toBe(
+      "https://release-assets.githubusercontent.com/a"
+    );
+    expect(toSafeGitHubHttpsUrl("https://github-releases.githubusercontent.com/a")).toBe(
+      "https://github-releases.githubusercontent.com/a"
+    );
+    expect(toSafeGitHubHttpsUrl("https://raw.githubusercontent.com/esconer/audioshare-ultra/main/README.md")).toBe(
+      "https://raw.githubusercontent.com/esconer/audioshare-ultra/main/README.md"
+    );
+    expect(toSafeGitHubHttpsUrl("https://esconer.github.io/audioshare-ultra/")).toBe(
+      "https://esconer.github.io/audioshare-ultra/"
+    );
+  });
+
+  it("rejects non-allowlisted hosts, spoofed suffixes, and non-https schemes", () => {
+    expect(toSafeGitHubHttpsUrl("https://evil.example.com/app.apk")).toBeNull();
+    expect(toSafeGitHubHttpsUrl("https://evilgithub.com/app.apk")).toBeNull();
+    expect(toSafeGitHubHttpsUrl("https://api.github.com/repos/esconer/audioshare-ultra/releases/assets/1")).toBeNull();
+    expect(toSafeGitHubHttpsUrl("javascript:alert(1)")).toBeNull();
+    expect(toSafeGitHubHttpsUrl("http://github.com/esconer/audioshare-ultra")).toBeNull();
+  });
+});
+
 describe("parseInlineMarkdown", () => {
   it("parses bold, code, and safe https links", () => {
     const nodes = parseInlineMarkdown(
@@ -36,6 +68,21 @@ describe("parseInlineMarkdown", () => {
       { kind: "link", text: "docs", href: "https://github.com/esconer/audioshare-ultra" },
       { kind: "text", text: ")." },
     ]);
+  });
+
+  it("handles balanced parentheses inside link URLs and stays linear on pathological input", () => {
+    const nodes = parseInlineMarkdown("See [wiki](https://en.wikipedia.org/wiki/Audio_(sound))");
+    expect(nodes).toEqual([
+      { kind: "text", text: "See " },
+      { kind: "link", text: "wiki", href: "https://en.wikipedia.org/wiki/Audio_(sound)" },
+    ]);
+
+    const t0 = performance.now();
+    const evil = `[a](${"(".repeat(2000)}x`;
+    const parsed = parseInlineMarkdown(evil);
+    const elapsedMs = performance.now() - t0;
+    expect(elapsedMs).toBeLessThan(100);
+    expect(parsed[0].kind).toBe("text");
   });
 
   it("downgrades unsafe link protocols to plain text", () => {
@@ -77,6 +124,31 @@ describe("parseReleaseMarkdown", () => {
     expect(blocks[2]).toEqual({ kind: "code", text: "sha256sum -c SHA256SUMS.txt" });
     expect(blocks[3].kind).toBe("paragraph");
   });
+
+  it("supports variable-length code fences and nested bullet items", () => {
+    const md = [
+      "- Outer item",
+      "  - Nested detail",
+      "- Second outer",
+      "",
+      "````markdown",
+      "```",
+      "inside fence",
+      "```",
+      "````",
+    ].join("\n");
+
+    const blocks = parseReleaseMarkdown(md);
+    expect(blocks.length).toBe(2);
+    expect(blocks[0].kind).toBe("list");
+    if (blocks[0].kind === "list") {
+      expect(blocks[0].items.length).toBe(3);
+    }
+    expect(blocks[1]).toEqual({
+      kind: "code",
+      text: "```\ninside fence\n```",
+    });
+  });
 });
 
 describe("classifyReleaseBadges", () => {
@@ -91,5 +163,13 @@ describe("classifyReleaseBadges", () => {
       "SECURITY",
       "BUG FIXES",
     ]);
+  });
+
+  it("avoids substring false positives via word boundaries", () => {
+    const badges = classifyReleaseBadges(
+      "Updated prefix handling, bleak color palette, and perfume notes.",
+      false
+    );
+    expect(badges).toEqual([]);
   });
 });
