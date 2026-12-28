@@ -1679,7 +1679,7 @@ pub(crate) struct ClientRxState {
     limiter: TruePeakLimiter,
     rx_ts_offset_us: u32,
     last_rx_packet_ms: Option<f64>,
-    gaming_mode_hard_lock: bool,
+    pub(crate) gaming_mode_hard_lock: bool,
     ring_underruns: u32,
     dither_rng: u32,
 }
