@@ -2,9 +2,23 @@ use std::sync::Condvar;
 
 use super::*;
 
-/// Interval between ADB reverse-tunnel reconnect attempts after the TCP stream
-/// hits EOF or an error (a USB cable yank silently kills `adb reverse`).
+/// Initial interval between ADB reverse-tunnel reconnect attempts after the TCP
+/// stream hits EOF or an error (a USB cable yank silently kills `adb reverse`).
 pub(crate) const ADB_TCP_RECONNECT_INTERVAL: Duration = Duration::from_millis(400);
+
+/// Maximum interval between ADB reverse-tunnel reconnect attempts under
+/// sustained failure so the supervisor never polls indefinitely at 400 ms.
+pub(crate) const ADB_TCP_RECONNECT_MAX_INTERVAL: Duration = Duration::from_millis(10_000);
+
+/// Creates the bounded exponential backoff state machine used by
+/// [`AdbTcpClientBridge`]'s supervisor loop (400 ms doubling up to 10 s).
+#[inline]
+pub(crate) fn adb_reconnect_backoff() -> crate::rebind::RebindBackoff {
+    crate::rebind::RebindBackoff::new(
+        ADB_TCP_RECONNECT_INTERVAL.as_millis() as u64,
+        ADB_TCP_RECONNECT_MAX_INTERVAL.as_millis() as u64,
+    )
+}
 
 /// Upper bound on completing one length-prefixed TCP frame. Each `read` on the
 /// tunnel is itself capped by the 200 ms socket read timeout, so the deadline
@@ -336,6 +350,7 @@ impl AdbTcpClientBridge {
                 // Reuse the probe as the first session when already connected.
                 let mut pending_stream = probe;
                 let mut next_connect = Instant::now();
+                let mut reconnect_backoff = adb_reconnect_backoff();
                 let mut first_connect = true;
 
                 while run_supervisor.load(Ordering::Acquire) {
@@ -357,7 +372,7 @@ impl AdbTcpClientBridge {
                         ) {
                             Ok(stream) => stream,
                             Err(_) => {
-                                next_connect = Instant::now() + ADB_TCP_RECONNECT_INTERVAL;
+                                next_connect = Instant::now() + reconnect_backoff.next_delay();
                                 continue;
                             }
                         }
@@ -372,7 +387,7 @@ impl AdbTcpClientBridge {
                         let mut discard = [0u8; MAX_SAFE_UDP_PAYLOAD];
                         while udp_base.recv(&mut discard).is_ok() {}
                         if udp_base.set_nonblocking(false).is_err() {
-                            next_connect = Instant::now() + ADB_TCP_RECONNECT_INTERVAL;
+                            next_connect = Instant::now() + reconnect_backoff.next_delay();
                             continue;
                         }
                         let _ = udp_base.set_read_timeout(Some(Duration::from_millis(200)));
@@ -401,10 +416,12 @@ impl AdbTcpClientBridge {
                         (Ok(tw), Ok(utx), Ok(urx)) => (tw, utx, urx),
                         _ => {
                             *active_tcp_sup.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                            next_connect = Instant::now() + ADB_TCP_RECONNECT_INTERVAL;
+                            next_connect = Instant::now() + reconnect_backoff.next_delay();
                             continue;
                         }
                     };
+                    // Reset backoff once the TCP connection and session clones succeed.
+                    reconnect_backoff.reset();
 
                     // One TCP session: two short-lived I/O threads. Either
                     // side ending the session (EOF/error) drops `session_alive`
@@ -523,7 +540,7 @@ impl AdbTcpClientBridge {
                         let _ = udp_base.send_to(&[], local_udp_addr);
                         let _ = h.join();
                     }
-                    next_connect = Instant::now() + ADB_TCP_RECONNECT_INTERVAL;
+                    next_connect = Instant::now() + reconnect_backoff.next_delay();
                 }
             })
             .ok();
@@ -593,5 +610,22 @@ mod tests {
             "stop_handle().stop() must clear running flag for failover cleanup"
         );
         drop(bridge);
+    }
+
+    #[test]
+    fn test_adb_reconnect_backoff_bounds_and_resets() {
+        let mut backoff = adb_reconnect_backoff();
+        assert_eq!(backoff.consecutive_attempts(), 0);
+        let expected_ms = [400, 800, 1_600, 3_200, 6_400, 10_000, 10_000];
+        for (idx, &expected) in expected_ms.iter().enumerate() {
+            assert_eq!(backoff.consecutive_attempts(), idx as u32);
+            assert_eq!(backoff.next_delay(), Duration::from_millis(expected));
+        }
+        assert_eq!(backoff.current_delay(), ADB_TCP_RECONNECT_MAX_INTERVAL);
+
+        // Reset restores the initial 400 ms reconnect delay.
+        backoff.reset();
+        assert_eq!(backoff.consecutive_attempts(), 0);
+        assert_eq!(backoff.next_delay(), ADB_TCP_RECONNECT_INTERVAL);
     }
 }
