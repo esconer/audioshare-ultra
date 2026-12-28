@@ -950,8 +950,10 @@ private fun MainScreenContent(
                     }
                 }
                 val currentTelemetry = vm.telemetry.value
+                val currentVu = vm.vuState.value
                 if (!streamingNow && !partyNow && !micNow &&
-                    (currentTelemetry.rxPackets != 0L || currentTelemetry.partyPacked != 0L || currentTelemetry.vuPeak != 0L)
+                    (currentTelemetry.rxPackets != 0L || currentTelemetry.partyPacked != 0L ||
+                        currentTelemetry.vuPeak != 0L || currentVu.vuPeak != 0L || currentVu.partyVu != 0)
                 ) {
                     vm.resetTelemetry()
                 }
@@ -1403,6 +1405,7 @@ private fun MainScreenContent(
                 } else {
                     LiveStageScreen(
                         telemetryFlow = vm.telemetry,
+                        vuStateFlow = vm.vuState,
                         partyPeersFlow = vm.partyPeers,
                         discoveredHosts = state.discoveredHosts,
                         hostLabel = resolvedHostName,

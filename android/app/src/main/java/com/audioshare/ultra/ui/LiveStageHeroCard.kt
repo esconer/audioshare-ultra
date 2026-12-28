@@ -272,7 +272,7 @@ private fun TelemetrySnapshot.toHeroCardSlice(): HeroCardTelemetrySlice {
 
 @Composable
 private fun HeroHaloVisualizerLayer(
-    telemetryFlow: StateFlow<TelemetrySnapshot>,
+    vuStateFlow: StateFlow<TelemetryVuState>,
     haloColor: Color,
     accent2: Color,
     isConnected: Boolean,
@@ -281,15 +281,15 @@ private fun HeroHaloVisualizerLayer(
     codecMode: Long
 ) {
     val vuPair = if (isConnected && !isLocallyMuted && !isDtxSilent) {
-        val pair by remember(telemetryFlow) {
-            telemetryFlow
+        val pair by remember(vuStateFlow) {
+            vuStateFlow
                 .map {
                     it.stereoVuLeft.toInt().coerceIn(0, 100) to
                         it.stereoVuRight.toInt().coerceIn(0, 100)
                 }
                 .distinctUntilChanged()
         }.collectAsState(
-            initial = telemetryFlow.value.let {
+            initial = vuStateFlow.value.let {
                 it.stereoVuLeft.toInt().coerceIn(0, 100) to
                     it.stereoVuRight.toInt().coerceIn(0, 100)
             }
@@ -347,21 +347,21 @@ private fun HeroHaloVisualizerLayer(
 
 @Composable
 private fun HeroStereoVuStrip(
-    telemetryFlow: StateFlow<TelemetrySnapshot>,
+    vuStateFlow: StateFlow<TelemetryVuState>,
     isConnected: Boolean,
     isLocallyMuted: Boolean,
     isDtxSilent: Boolean
 ) {
     val vuPair = if (isConnected && !isLocallyMuted && !isDtxSilent) {
-        val pair by remember(telemetryFlow) {
-            telemetryFlow
+        val pair by remember(vuStateFlow) {
+            vuStateFlow
                 .map {
                     it.stereoVuLeft.toInt().coerceIn(0, 100) to
                         it.stereoVuRight.toInt().coerceIn(0, 100)
                 }
                 .distinctUntilChanged()
         }.collectAsState(
-            initial = telemetryFlow.value.let {
+            initial = vuStateFlow.value.let {
                 it.stereoVuLeft.toInt().coerceIn(0, 100) to
                     it.stereoVuRight.toInt().coerceIn(0, 100)
             }
@@ -391,6 +391,7 @@ private fun HeroStereoVuStrip(
 @Composable
 internal fun HeroAudioHaloCard(
     telemetryFlow: StateFlow<TelemetrySnapshot>,
+    vuStateFlow: StateFlow<TelemetryVuState>,
     isConnected: Boolean,
     isLocallyMuted: Boolean,
     gamingLock: Boolean,
@@ -560,7 +561,7 @@ internal fun HeroAudioHaloCard(
             contentAlignment = Alignment.Center
         ) {
             HeroHaloVisualizerLayer(
-                telemetryFlow = telemetryFlow,
+                vuStateFlow = vuStateFlow,
                 haloColor = haloColor,
                 accent2 = if (useSecondaryHaloColor) tokens.accent2 else haloColor,
                 isConnected = isConnected,
@@ -692,7 +693,7 @@ internal fun HeroAudioHaloCard(
 
         // Dual Stereo Precision VU Strip (isolated 16.6 Hz leaf collector)
         HeroStereoVuStrip(
-            telemetryFlow = telemetryFlow,
+            vuStateFlow = vuStateFlow,
             isConnected = isConnected,
             isLocallyMuted = isLocallyMuted,
             isDtxSilent = slice.isDtxSilent

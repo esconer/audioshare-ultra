@@ -159,6 +159,7 @@ internal fun vuPctToDbLabel(pct: Int): String = VU_PCT_DB_LABELS[pct.coerceIn(0,
 @Composable
 fun LiveStageScreen(
     telemetryFlow: StateFlow<TelemetrySnapshot>,
+    vuStateFlow: StateFlow<TelemetryVuState>,
     partyPeersFlow: StateFlow<List<PartyPeerUiState>>,
     discoveredHosts: List<DiscoveredHostItem>,
     hostLabel: String,
@@ -391,6 +392,7 @@ fun LiveStageScreen(
                                 ) {
                                     HeroAudioHaloCard(
                                         telemetryFlow = telemetryFlow,
+                                        vuStateFlow = vuStateFlow,
                                         isConnected = isConnected,
                                         isLocallyMuted = isLocallyMuted,
                                         gamingLock = gamingLock,
@@ -443,6 +445,7 @@ fun LiveStageScreen(
                         } else {
                             HeroAudioHaloCard(
                                 telemetryFlow = telemetryFlow,
+                                vuStateFlow = vuStateFlow,
                                 isConnected = isConnected,
                                 isLocallyMuted = isLocallyMuted,
                                 gamingLock = gamingLock,
@@ -501,7 +504,7 @@ fun LiveStageScreen(
                                 verticalAlignment = Alignment.Top
                             ) {
                                 WirelessMicCard(
-                                    telemetryFlow = telemetryFlow,
+                                    vuStateFlow = vuStateFlow,
                                     hostLabel = hostLabel,
                                     hostAddress = hostAddress,
                                     isConnected = isConnected,
@@ -530,6 +533,7 @@ fun LiveStageScreen(
                                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                                     PartyBroadcastCard(
                                         telemetryFlow = telemetryFlow,
+                                        vuStateFlow = vuStateFlow,
                                         partyPeersFlow = partyPeersFlow,
                                         hostLabel = hostLabel,
                                         castPhoneInternalAudio = castPhoneInternalAudio,
@@ -554,7 +558,7 @@ fun LiveStageScreen(
                             }
                         } else {
                             WirelessMicCard(
-                                telemetryFlow = telemetryFlow,
+                                vuStateFlow = vuStateFlow,
                                 hostLabel = hostLabel,
                                 hostAddress = hostAddress,
                                 isConnected = isConnected,
@@ -582,6 +586,7 @@ fun LiveStageScreen(
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                                 PartyBroadcastCard(
                                     telemetryFlow = telemetryFlow,
+                                    vuStateFlow = vuStateFlow,
                                     partyPeersFlow = partyPeersFlow,
                                     hostLabel = hostLabel,
                                     castPhoneInternalAudio = castPhoneInternalAudio,

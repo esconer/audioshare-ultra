@@ -209,25 +209,25 @@ internal fun TargetPcSelectorBar(
 
 @Composable
 private fun WirelessMicVuBar(
-    telemetryFlow: StateFlow<TelemetrySnapshot>,
+    vuStateFlow: StateFlow<TelemetryVuState>,
     sharePhoneMic: Boolean,
     isMicMuted: Boolean,
     modifier: Modifier = Modifier
 ) {
     val tokens = LocalStudioTokens.current
     val micVu = if (sharePhoneMic && !isMicMuted) {
-        val vu by remember(telemetryFlow) {
-            telemetryFlow
-                .map { ((it.partyPacked ushr 40) and 0xFFL).toInt().coerceIn(0, 100) }
+        val vu by remember(vuStateFlow) {
+            vuStateFlow
+                .map { it.partyVu }
                 .distinctUntilChanged()
         }.collectAsState(
-            initial = ((telemetryFlow.value.partyPacked ushr 40) and 0xFFL).toInt().coerceIn(0, 100)
+            initial = vuStateFlow.value.partyVu
         )
         vu
     } else {
         0
     }
-    // Deferred State<Float> read inside Canvas so only this tiny leaf collects 16 Hz telemetry
+    // Deferred State<Float> read inside Canvas so only this tiny leaf collects 16 Hz VU state
     val smoothMicState: State<Float> = animateFloatAsState(
         targetValue = if (sharePhoneMic && !isMicMuted) micVu / 100f else 0f,
         animationSpec = spring(stiffness = Spring.StiffnessMedium),
@@ -250,7 +250,7 @@ private fun WirelessMicVuBar(
 
 @Composable
 internal fun WirelessMicCard(
-    telemetryFlow: StateFlow<TelemetrySnapshot>,
+    vuStateFlow: StateFlow<TelemetryVuState>,
     hostLabel: String,
     hostAddress: String,
     isConnected: Boolean,
@@ -374,7 +374,7 @@ internal fun WirelessMicCard(
         ) {
             // Scoped 16 Hz leaf composable so card chrome & buttons skip 16 Hz recomposition
             WirelessMicVuBar(
-                telemetryFlow = telemetryFlow,
+                vuStateFlow = vuStateFlow,
                 sharePhoneMic = sharePhoneMic,
                 isMicMuted = isMicMuted
             )

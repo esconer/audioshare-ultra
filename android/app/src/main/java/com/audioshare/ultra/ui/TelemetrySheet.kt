@@ -89,7 +89,7 @@ fun TelemetrySheet(
                 .navigationBarsPadding()
                 .verticalScroll(rememberScrollState())
         ) {
-            // Static Header (never recomposes on 16 Hz telemetry ticks)
+            // Static Header (never recomposes on 3 Hz telemetry ticks)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -153,7 +153,7 @@ fun TelemetrySheet(
                     latencyHistoryFlow = latencyHistoryFlow
                 )
 
-                // Static chrome + small leaf BT readout so StudioSlider never recomposes at 16 Hz
+                // Static chrome + small leaf BT readout so StudioSlider never recomposes on telemetry ticks
                 BtCalibrationCard(
                     telemetryFlow = telemetryFlow,
                     btDelayOverrideMs = btDelayOverrideMs,

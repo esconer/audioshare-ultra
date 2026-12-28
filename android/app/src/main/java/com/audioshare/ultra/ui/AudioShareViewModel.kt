@@ -346,12 +346,16 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
     private val _telemetry = MutableStateFlow(TelemetrySnapshot())
     val telemetry: StateFlow<TelemetrySnapshot> = _telemetry.asStateFlow()
 
+    private val _vuState = MutableStateFlow(TelemetryVuState())
+    val vuState: StateFlow<TelemetryVuState> = _vuState.asStateFlow()
+
     private val _latencyHistory = MutableStateFlow<List<Float>>(emptyList())
     val latencyHistory: StateFlow<List<Float>> = _latencyHistory.asStateFlow()
 
     private val _partyPeers = MutableStateFlow<List<PartyPeerUiState>>(emptyList())
     val partyPeers: StateFlow<List<PartyPeerUiState>> = _partyPeers.asStateFlow()
-    private var tickCounter = 0
+
+    private val telemetryThrottleGate = TelemetryThrottleGate(TELEMETRY_READOUT_INTERVAL_MS)
 
     private val usbHandoffMonitor = UsbHandoffMonitor(
         context = app,
@@ -994,32 +998,37 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
 
     fun resetTelemetry() {
         _telemetry.value = TelemetrySnapshot()
+        _vuState.value = TelemetryVuState()
         _latencyHistory.value = emptyList()
-        tickCounter = 0
+        telemetryThrottleGate.reset()
         if (_uiState.value.wireProtocolMismatch) {
             _uiState.update { it.copy(wireProtocolMismatch = false) }
         }
     }
 
     /**
-     * Publishes a 16 Hz telemetry tick on [telemetry] without touching
-     * [uiState] unless [AudioShareUiState.btEarbudsDetected] or
-     * [AudioShareUiState.wireProtocolMismatch] actually changes.
+     * Ingests a 16 Hz (~60 ms) native telemetry tick:
+     * - Updates [vuState] immediately on every tick so VU meters stay smooth at 16 Hz.
+     * - Propagates discrete state changes immediately into [uiState] and [telemetry].
+     * - Throttles pure numeric telemetry readouts and [latencyHistory] sparkline
+     *   samples to ~3 Hz ([TELEMETRY_READOUT_INTERVAL_MS] = 330 ms).
      */
     private var lastAppliedHostStateRev: Long = 0L
     private var wasConnectedForHostSync: Boolean = false
 
-    fun updateTelemetry(raw: LongArray) {
+    fun updateTelemetry(
+        raw: LongArray,
+        nowMs: Long = android.os.SystemClock.elapsedRealtime()
+    ) {
         val snap = TelemetrySnapshot.fromRaw(raw)
-        _telemetry.value = snap
-        tickCounter += 1
-        if (tickCounter % 4 == 0 && snap.estimatedLatencyTenthsMs > 0L) {
-            val ms = snap.estimatedLatencyTenthsMs / 10f
-            _latencyHistory.update { hist ->
-                val next = if (hist.size >= 48) hist.drop(hist.size - 47) + ms else hist + ms
-                next
-            }
-        }
+        val partyVu = ((snap.partyPacked ushr 40) and 0xFFL).toInt().coerceIn(0, 100)
+        _vuState.value = TelemetryVuState(
+            vuPeak = snap.vuPeak,
+            stereoVuLeft = snap.stereoVuLeft,
+            stereoVuRight = snap.stereoVuRight,
+            partyVu = partyVu
+        )
+
         val btDetected = snap.btMs > 0L
         val mismatch = snap.wireProtocolMismatch
         val isConnectedNow = _uiState.value.isConnected
@@ -1036,6 +1045,37 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
         if (applyHostState) {
             lastAppliedHostStateRev = hostRev
         }
+
+        val discreteState = TelemetryDiscreteState(
+            isConnected = isConnectedNow,
+            hasRxPackets = snap.rxPackets > 0L,
+            dtxSilent = snap.dtxSilent != 0L,
+            codecMode = snap.codecMode,
+            prebufferReady = snap.prebufferReady != 0L,
+            btActive = btDetected,
+            wireProtocolMismatch = mismatch,
+            authRejected = snap.authErrors > 5L,
+            hostSilentAlert = snap.hostSilenceSec >= 3L,
+            partyPeers = (snap.partyPacked and 0xFFL).toInt(),
+            partyCodec = (snap.partyPacked ushr 8) and 0xFFL,
+            partyPort = ((snap.partyPacked ushr 16) and 0xFFFFL).toInt(),
+            hostSyncedStatePacked = hostPacked
+        )
+        val decision = telemetryThrottleGate.evaluate(
+            nowMs = nowMs,
+            discreteState = discreteState,
+            latencyTenthsMs = snap.estimatedLatencyTenthsMs
+        )
+        if (decision.emitNumeric) {
+            _telemetry.value = snap
+        }
+        if (decision.pushSparkline) {
+            val ms = snap.estimatedLatencyTenthsMs / 10f
+            _latencyHistory.update { hist ->
+                appendSparklineSample(hist, ms, maxSamples = SPARKLINE_MAX_SAMPLES)
+            }
+        }
+
         // On a fresh connect before ASULHST3 arrives (or on legacy hosts that
         // never send ASULHST3), align live session UI to the native engine's
         // neutral startup state (Balanced, Auto, gamingLock=false) without

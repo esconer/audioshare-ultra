@@ -185,17 +185,17 @@ private fun PartyBroadcastStatusSubtitle(
 
 @Composable
 private fun PartyLiveTelemetrySection(
-    telemetryFlow: StateFlow<TelemetrySnapshot>,
+    vuStateFlow: StateFlow<TelemetryVuState>,
     partySilenceWarning: Boolean,
     onPartySilenceWarning: (Boolean) -> Unit
 ) {
     val tokens = LocalStudioTokens.current
-    val partyVu by remember(telemetryFlow) {
-        telemetryFlow
-            .map { ((it.partyPacked ushr 40) and 0xFFL).toInt().coerceIn(0, 100) }
+    val partyVu by remember(vuStateFlow) {
+        vuStateFlow
+            .map { it.partyVu }
             .distinctUntilChanged()
     }.collectAsState(
-        initial = ((telemetryFlow.value.partyPacked ushr 40) and 0xFFL).toInt().coerceIn(0, 100)
+        initial = vuStateFlow.value.partyVu
     )
     val latestOnPartySilenceWarning by rememberUpdatedState(onPartySilenceWarning)
 
@@ -231,6 +231,7 @@ private fun PartyLiveTelemetrySection(
 @Composable
 internal fun PartyBroadcastCard(
     telemetryFlow: StateFlow<TelemetrySnapshot>,
+    vuStateFlow: StateFlow<TelemetryVuState>,
     partyPeersFlow: StateFlow<List<PartyPeerUiState>>,
     hostLabel: String,
     castPhoneInternalAudio: Boolean,
@@ -404,7 +405,7 @@ internal fun PartyBroadcastCard(
         // Active Party Telemetry (scoped 16 Hz leaf composable)
         AnimatedVisibility(visible = castPhoneInternalAudio) {
             PartyLiveTelemetrySection(
-                telemetryFlow = telemetryFlow,
+                vuStateFlow = vuStateFlow,
                 partySilenceWarning = partySilenceWarning,
                 onPartySilenceWarning = onPartySilenceWarning
             )
