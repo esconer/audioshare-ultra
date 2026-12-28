@@ -18,6 +18,7 @@ use audioshare_host_engine::sim_internals::{
     update_smart_auto_governor, CodecMode, LossGovernor, QualityProfile, SmartAutoProbeGate,
     SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE,
 };
+use audioshare_protocol::wire::StreamPreset;
 use audioshare_sim_tests::engine_sim::{run_sim, CodecChoice, SimConfig, TransportMode};
 use audioshare_sim_tests::signals::SignalKind;
 
@@ -61,6 +62,7 @@ fn gaming_lock_wifi_jitter_clump_stays_bounded_without_oscillation() {
         signal: SignalKind::MusicLike,
         transport: TransportMode::WifiApClumpResync184,
         codec: CodecChoice::OpusRld(128),
+        stream_preset: StreamPreset::Gaming,
         duration_sec: 8.0,
         ..Default::default()
     });

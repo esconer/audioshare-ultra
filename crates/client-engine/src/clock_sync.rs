@@ -1009,6 +1009,7 @@ impl LossWindow {
         self.primary = 0;
         self.fec = 0;
         self.plc = 0;
+        self.live_edge_plc = 0;
         self.late_drops = 0;
         self.last_permille = 0;
         self.last_true_loss_permille = 0;
@@ -2331,37 +2332,55 @@ mod kani_proofs {
     fn kani_loss_window_live_edge_zero_loss() {
         let primary_ticks: u32 = kani::any();
         let late_drops: u32 = kani::any();
-        let was_live_edge: bool = kani::any();
+        let live_edge_ticks: u32 = kani::any();
+        let has_wire_loss: bool = kani::any();
+        kani::assume(primary_ticks <= 10_000);
+        kani::assume(live_edge_ticks > 0 && live_edge_ticks <= 100);
 
         let mut win = LossWindow::default();
         win.primary = primary_ticks;
         win.late_drops = late_drops;
-        win.record_plc_event(was_live_edge);
+        win.live_edge_plc = live_edge_ticks;
+        if has_wire_loss {
+            win.record_plc_event(false);
+        }
         let fec = win.close();
 
-        if was_live_edge {
+        if !has_wire_loss {
             assert!(fec == 0);
             assert!(win.last_permille() == 0);
             assert!(win.last_true_loss_permille() == 0);
             assert!(win.elevated_loss_windows() == 0);
         } else {
-            let expected = (1000u64 / (u64::from(primary_ticks) + 1)) as u16;
+            let expected_fec = 1u64 + u64::from(live_edge_ticks);
+            let denom = (u64::from(primary_ticks) + expected_fec).max(1);
+            let expected = ((expected_fec * 1000) / denom).min(1000) as u16;
             assert!(fec == expected);
             assert!(win.last_permille() == expected);
             assert!(win.last_true_loss_permille() == expected);
         }
 
+        // Verify reset() clears live_edge_plc so a subsequent window with wire loss
+        // cannot inherit stale pre-reset live-edge counts.
+        win.live_edge_plc = live_edge_ticks;
+        win.reset();
+        win.primary = 10;
+        win.record_plc_event(false);
+        let after_reset_fec = win.close();
+        assert!(after_reset_fec == (1000u64 / 11u64) as u16);
+        assert!(win.last_true_loss_permille() == (1000u64 / 11u64) as u16);
+
         kani::cover!(
-            was_live_edge && primary_ticks > 0,
+            !has_wire_loss && primary_ticks > 0,
             "live-edge-only window with primary frames reports 0 permille"
         );
         kani::cover!(
-            was_live_edge && primary_ticks == 0 && late_drops > 0,
+            !has_wire_loss && primary_ticks == 0 && late_drops > 0,
             "live-edge-only window with late drops reports 0 permille"
         );
         kani::cover!(
-            !was_live_edge && fec > 0,
-            "gap PLC window reports non-zero loss"
+            has_wire_loss && live_edge_ticks > 0 && fec > 0,
+            "gap PLC window with live_edge_plc counts both"
         );
     }
 }
@@ -2395,6 +2414,25 @@ mod w8_4_tests {
         assert_eq!(pure.close(), 0);
         assert_eq!(pure.last_permille(), 0);
         assert_eq!(pure.last_true_loss_permille(), 0);
+    }
+
+    #[test]
+    fn loss_window_reset_clears_live_edge_plc() {
+        let mut win = LossWindow::default();
+        win.record_plc_event(true);
+        win.record_plc_event(true);
+        win.record_plc_event(true);
+        win.reset();
+
+        // Subsequent window with real wire loss (plc = 1, primary = 9) must
+        // NOT inherit the 3 pre-reset live_edge_plc events.
+        for _ in 0..9 {
+            win.record_primary();
+        }
+        win.record_plc_event(false);
+        assert_eq!(win.close(), 100);
+        assert_eq!(win.last_permille(), 100);
+        assert_eq!(win.last_true_loss_permille(), 100);
     }
 
     #[test]

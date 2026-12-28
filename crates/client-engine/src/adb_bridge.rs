@@ -420,14 +420,13 @@ impl AdbTcpClientBridge {
                             continue;
                         }
                     };
-                    // Reset backoff once the TCP connection and session clones succeed.
-                    reconnect_backoff.reset();
-
                     // One TCP session: two short-lived I/O threads. Either
                     // side ending the session (EOF/error) drops `session_alive`
                     // so the supervisor can join them and reconnect.
                     let session_alive = Arc::new(AtomicBool::new(true));
+                    let exchanged_frame = Arc::new(AtomicBool::new(false));
                     let alive_in = Arc::clone(&session_alive);
+                    let exchanged_in = Arc::clone(&exchanged_frame);
                     let run_in = Arc::clone(&run_supervisor);
                     let wake_in = Arc::clone(&wake_sup);
                     let in_handle = std::thread::Builder::new()
@@ -459,6 +458,7 @@ impl AdbTcpClientBridge {
                                         {
                                             break;
                                         }
+                                        exchanged_in.store(true, Ordering::Release);
                                         enable_tcp_quickack(buffered_tcp.get_ref());
                                         let _ = udp_tx.send_to(&pkt[..len], client_addr);
                                     }
@@ -539,6 +539,10 @@ impl AdbTcpClientBridge {
                     if let Some(h) = out_handle {
                         let _ = udp_base.send_to(&[], local_udp_addr);
                         let _ = h.join();
+                    }
+                    // Reset backoff only when the peer delivered at least one valid frame.
+                    if exchanged_frame.load(Ordering::Acquire) {
+                        reconnect_backoff.reset();
                     }
                     next_connect = Instant::now() + reconnect_backoff.next_delay();
                 }
@@ -627,5 +631,59 @@ mod tests {
         backoff.reset();
         assert_eq!(backoff.consecutive_attempts(), 0);
         assert_eq!(backoff.next_delay(), ADB_TCP_RECONNECT_INTERVAL);
+    }
+
+    #[test]
+    fn test_adb_bridge_immediate_eof_backs_off_instead_of_resetting() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback tcp");
+        let port = listener.local_addr().unwrap().port();
+        let stop_server = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop_server);
+        let (tx, rx) = std::sync::mpsc::channel::<Instant>();
+        let accept_thread = std::thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            while !stop_srv.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = tx.send(Instant::now());
+                        // Immediately close (EOF) without sending any frame.
+                        drop(stream);
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let client_udp = UdpSocket::bind("127.0.0.1:0").expect("bind loopback udp");
+        let client_port = client_udp.local_addr().unwrap().port();
+        let bridge = AdbTcpClientBridge::try_connect(
+            SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+            client_port,
+        )
+        .expect("bridge should connect to loopback listener");
+
+        // Expect 3 accepts: gap 1 ~= 400 ms, gap 2 ~= 800 ms (proving no reset to 400 ms).
+        let t1 = rx.recv_timeout(Duration::from_secs(2)).expect("first accept");
+        let t2 = rx.recv_timeout(Duration::from_secs(2)).expect("second accept");
+        let t3 = rx.recv_timeout(Duration::from_secs(3)).expect("third accept");
+
+        stop_server.store(true, Ordering::Release);
+        bridge.stop_handle().stop();
+        drop(bridge);
+        let _ = accept_thread.join();
+
+        let gap1 = t2.saturating_duration_since(t1);
+        let gap2 = t3.saturating_duration_since(t2);
+        assert!(
+            gap2 > Duration::from_millis(600),
+            "expected exponential backoff on immediate EOF (gap1={gap1:?}, gap2={gap2:?})"
+        );
+        assert!(
+            gap2 > gap1 + Duration::from_millis(150),
+            "second reconnect gap must exceed first (gap1={gap1:?}, gap2={gap2:?})"
+        );
     }
 }

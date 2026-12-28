@@ -306,6 +306,7 @@ pub struct RxCore {
     pub next_play_seq: u16,
     pub latest_rx_seq: u16,
     pub consecutive_empty_ticks: u16,
+    live_edge_hold_applied_this_stall: bool,
     pub consecutive_fec_heals: u32,
     pub last_audio_rx_instant: Option<Instant>,
     pub last_usb_packet_instant: Option<Instant>,
@@ -388,6 +389,7 @@ impl RxCore {
             next_play_seq: 0,
             latest_rx_seq: 0,
             consecutive_empty_ticks: 0,
+            live_edge_hold_applied_this_stall: false,
             consecutive_fec_heals: 0,
             last_audio_rx_instant: None,
             last_usb_packet_instant: None,
@@ -432,6 +434,7 @@ impl RxCore {
         self.last_usb_packet_instant = None;
         self.loss_window.reset();
         self.owd_tracker.reset();
+        self.live_edge_hold_applied_this_stall = false;
         let was_initialized = self.stream_initialized;
         if self.stream_initialized {
             self.stream_initialized = false;
@@ -463,6 +466,7 @@ impl RxCore {
                 self.stream_initialized = false;
                 self.reset_stream_pipeline();
                 self.consecutive_empty_ticks = 0;
+                self.live_edge_hold_applied_this_stall = false;
                 self.scan_shield_until = None;
                 self.scan_shield_subframes = 0.0;
                 self.scan_shield_clean_windows = 0;
@@ -501,6 +505,7 @@ impl RxCore {
         self.opus_tail.clear();
         self.last_plc_emit = None;
         self.consecutive_empty_ticks = 0;
+        self.live_edge_hold_applied_this_stall = false;
         self.backwards_resync_candidate = None;
         self.consecutive_fec_heals = 0;
         self.late_drop_tracker.reset();
@@ -697,6 +702,7 @@ impl RxCore {
         self.prebuffer_ready = false;
         self.last_plc_emit = None;
         self.consecutive_empty_ticks = 0;
+        self.live_edge_hold_applied_this_stall = false;
         self.clean_recovery_trim_until = None;
         self.clear_pll_freeze();
         self.medium_blackout_relock_until = None;
@@ -1678,6 +1684,7 @@ impl RxCore {
                 }
                 self.next_play_seq = self.next_play_seq.wrapping_add(1);
                 self.consecutive_empty_ticks = 0;
+                self.live_edge_hold_applied_this_stall = false;
                 self.pre_blackout_scan_shield_active = false;
                 self.last_plc_emit = if self.config.reset_fifo_on_dtx {
                     None
@@ -1716,13 +1723,17 @@ impl RxCore {
                     self.next_play_seq = self.next_play_seq.wrapping_add(1);
                 } else {
                     was_live_edge = true;
-                    if self.scan_shield_until.is_none_or(|u| now >= u)
-                        && self.consecutive_empty_ticks == 0
-                        && self.adaptive_wifi_subframes <= 8.0
-                    {
-                        self.clock_anchor.on_live_edge_plc_hold(1.0);
-                        self.resampler.reset_clock_window();
+                    if self.consecutive_empty_ticks == 0 {
+                        self.live_edge_hold_applied_this_stall = false;
+                        if self.scan_shield_until.is_none_or(|u| now >= u)
+                            && self.effective_cushion_subframes(self.gaming_lock, now) <= 8.0
+                        {
+                            self.clock_anchor.on_live_edge_plc_hold(1.0);
+                            self.live_edge_hold_applied_this_stall = true;
+                            self.resampler.reset_clock_window();
+                        }
                     } else if self.consecutive_empty_ticks == 1
+                        && std::mem::take(&mut self.live_edge_hold_applied_this_stall)
                         && self.clock_anchor.on_backlog_trim(1.0)
                     {
                         self.resampler.reset_clock_window();
@@ -1813,6 +1824,7 @@ impl RxCore {
             _ => {
                 self.next_play_seq = self.next_play_seq.wrapping_add(1);
                 self.consecutive_empty_ticks = 0;
+                self.live_edge_hold_applied_this_stall = false;
             }
         }
 
@@ -1833,6 +1845,7 @@ impl RxCore {
         self.stream_initialized = false;
         self.prebuffer_ready = false;
         self.consecutive_empty_ticks = 0;
+        self.live_edge_hold_applied_this_stall = false;
         self.usb_clean_boot = false;
         self.clean_recovery_windows = 0;
         self.clean_recovery_trim_until = None;
@@ -2012,7 +2025,7 @@ impl RxCore {
         let eff_hal_margin_sf = self.effective_hal_margin_sf(hal_burst_sf, hal_margin_sf, now);
         let eff_base_target =
             if self.usb_link && !group_sync_active && eff_hal_margin_sf < hal_margin_sf {
-                self.adaptive_wifi_subframes
+                self.effective_cushion_subframes(gaming_lock, now)
                     .max(hal_burst_sf + eff_hal_margin_sf)
             } else {
                 base_target
@@ -2691,6 +2704,122 @@ mod store_opus_primary_guard_tests {
         assert_eq!(
             rx.effective_cushion_subframes(false, t0 + Duration::from_millis(300)),
             40.0
+        );
+    }
+
+    #[test]
+    fn gaming_lock_uses_effective_cushion_for_live_edge_plc_hold() {
+        let t0 = Instant::now();
+        let mut rx = RxCore::new(RxCoreConfig::production(4.0, false), 48_000, t0);
+        rx.stream_initialized = true;
+        rx.prebuffer_ready = true;
+        rx.next_play_seq = 10;
+        rx.latest_rx_seq = 9; // Live edge.
+        rx.gaming_lock = true;
+        rx.adaptive_wifi_subframes = 40.0; // Raw > 8.0, but Gaming Lock effective cushion <= 8.0.
+        rx.last_pkt_subframe_count = 1;
+        rx.jitter_estimate_us = 0.0;
+        assert!(rx.effective_cushion_subframes(true, t0) <= 8.0);
+
+        // Seed clock anchor so on_live_edge_plc_hold shifts it by +1.0 sf.
+        let sample = ClockAnchorSample {
+            obs: 4.0,
+            raw_setpoint: 4.0,
+            base_setpoint: 4.0,
+            wm_sf: 4.0,
+            hal_burst_sf: 1.0,
+            pkt_subframes: 1,
+            group_sync_active: false,
+        };
+        let mut seeded = None;
+        for _ in 0..230 {
+            seeded = rx.clock_anchor.update(sample, &mut rx.resampler);
+        }
+        let seeded = seeded.expect("anchor should be seeded");
+        assert!((seeded - 4.0).abs() < 0.01);
+
+        let plan = RxTargetPlan {
+            hal_burst_sf: 1.0,
+            hal_margin_sf: 2.0,
+            base_target: 4.0,
+            base_fifo_subframes: 4,
+            target_buf: 4.0,
+            target_fifo_subframes: 4,
+            fifo_watermark: 960,
+            plc_emergency_watermark: 960,
+            one_subframe_samples: SUBFRAME_STEREO_SAMPLES,
+        };
+        let mut raw = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+
+        // Tick 0 must apply live-edge PLC hold even though raw adaptive_wifi_subframes = 40.0.
+        rx.pop_and_decode_subframe(&plan, false, true, t0, &mut raw);
+        assert!(rx.live_edge_hold_applied_this_stall);
+        let after_hold = rx
+            .clock_anchor
+            .update(sample, &mut rx.resampler)
+            .expect("anchor should remain set");
+        assert!(
+            after_hold > seeded + 0.5,
+            "expected tick 0 live-edge hold to shift anchor (before={seeded:.2}, after={after_hold:.2})"
+        );
+    }
+
+    #[test]
+    fn tick_1_does_not_trim_when_tick_0_skipped_hold() {
+        let t0 = Instant::now();
+        let mut rx = RxCore::new(RxCoreConfig::production(4.0, false), 48_000, t0);
+        rx.stream_initialized = true;
+        rx.prebuffer_ready = true;
+        rx.next_play_seq = 10;
+        rx.latest_rx_seq = 9; // Live edge.
+        rx.gaming_lock = false;
+        rx.adaptive_wifi_subframes = 40.0; // Effective cushion > 8.0 -> tick 0 MUST skip hold.
+
+        // Seed clock anchor and pre-load a 1.0 sf hold offset from an earlier stall.
+        let sample = ClockAnchorSample {
+            obs: 10.0,
+            raw_setpoint: 10.0,
+            base_setpoint: 10.0,
+            wm_sf: 10.0,
+            hal_burst_sf: 1.0,
+            pkt_subframes: 1,
+            group_sync_active: false,
+        };
+        for _ in 0..230 {
+            let _ = rx.clock_anchor.update(sample, &mut rx.resampler);
+        }
+        rx.clock_anchor.on_live_edge_plc_hold(1.0);
+        let before = rx
+            .clock_anchor
+            .update(sample, &mut rx.resampler)
+            .expect("anchor should be seeded");
+
+        let plan = RxTargetPlan {
+            hal_burst_sf: 1.0,
+            hal_margin_sf: 2.0,
+            base_target: 40.0,
+            base_fifo_subframes: 40,
+            target_buf: 40.0,
+            target_fifo_subframes: 40,
+            fifo_watermark: 960,
+            plc_emergency_watermark: 960,
+            one_subframe_samples: SUBFRAME_STEREO_SAMPLES,
+        };
+        let mut raw = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+
+        // Tick 0 skips hold (effective cushion > 8.0).
+        rx.pop_and_decode_subframe(&plan, false, true, t0, &mut raw);
+        assert!(!rx.live_edge_hold_applied_this_stall);
+
+        // Tick 1 MUST NOT steal 1.0 sf from the earlier stall's hold offset.
+        rx.pop_and_decode_subframe(&plan, false, true, t0 + Duration::from_millis(3), &mut raw);
+        let after = rx
+            .clock_anchor
+            .update(sample, &mut rx.resampler)
+            .expect("anchor should remain set");
+        assert!(
+            (after - before).abs() < 0.1,
+            "tick 1 must not trim earlier stall hold offset when tick 0 skipped (before={before:.2}, after={after:.2})"
         );
     }
 }
