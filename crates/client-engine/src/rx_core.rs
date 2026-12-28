@@ -272,6 +272,7 @@ pub struct RxCore {
     pub resampled_out: Vec<f32>,
 
     pub usb_link: bool,
+    pub gaming_lock: bool,
     pub configured_floor: f32,
     pub initial_wifi_floor: f32,
     pub adaptive_wifi_subframes: f32,
@@ -353,6 +354,7 @@ impl RxCore {
             resampled_out: vec![0.0f32; RX_RESAMPLED_OUT_SAMPLES],
 
             usb_link: config.usb_link,
+            gaming_lock: false,
             configured_floor,
             initial_wifi_floor,
             adaptive_wifi_subframes: initial_wifi_floor,
@@ -559,6 +561,38 @@ impl RxCore {
         (((self.resampler.ratio / self.resampler.base_ratio) - 1.0) * 1.0e6).round() as i32
     }
 
+    /// Effective adaptive cushion respecting `gaming_lock` and any active
+    /// `medium_blackout_relock_until` cap so playhead hold, expansion, resync,
+    /// jump, and jitter checks stay consistent with `compute_base_target`.
+    #[inline]
+    pub fn effective_cushion_subframes(&self, gaming_lock: bool, now: Instant) -> f32 {
+        let mut eff = self.adaptive_wifi_subframes;
+        if self.medium_blackout_relock_until.is_some_and(|u| now < u) {
+            let hal_burst_sf = if self.last_hal_burst_sf.is_finite() {
+                self.last_hal_burst_sf.max(0.0)
+            } else {
+                0.0
+            };
+            let hal_margin_sf = self.effective_hal_margin_sf(
+                hal_burst_sf,
+                hal_burst_margin_for_link(hal_burst_sf, self.usb_link),
+                now,
+            );
+            eff = eff.min(medium_blackout_relock_cushion(
+                self.initial_wifi_floor,
+                hal_burst_sf,
+                hal_margin_sf,
+            ));
+        }
+        if gaming_lock {
+            eff = eff.min(gaming_base_target_subframes(
+                self.last_pkt_subframe_count,
+                self.jitter_estimate_us,
+            ));
+        }
+        eff
+    }
+
     /// Evaluate stream initialization, DTX wake-up, backwards out-of-window
     /// protection, and forward stream resync for an arriving audio packet.
     #[allow(clippy::too_many_arguments)]
@@ -594,8 +628,8 @@ impl RxCore {
         let seq_delta = base_seq.wrapping_sub(self.next_play_seq) as i16;
         let fifo_now_sf = self.fifo_subframes() as i16;
         let resync_ahead = resync_ahead_subframes(fifo_now_sf);
-        let resync_behind =
-            resync_behind_subframes(self.adaptive_wifi_subframes, self.consecutive_empty_ticks);
+        let eff_cushion = self.effective_cushion_subframes(self.gaming_lock, now);
+        let resync_behind = resync_behind_subframes(eff_cushion, self.consecutive_empty_ticks);
         let backwards_out_of_window = !was_dtx && seq_delta < resync_behind;
         let mut trigger_backwards_resync = false;
         if backwards_out_of_window {
@@ -741,9 +775,9 @@ impl RxCore {
             let clean_w = if self.usb_clean_boot {
                 USB_CLEAN_STEPDOWN_WINDOWS
             } else {
-                0
+                self.clean_recovery_windows
             };
-            usb_clean_floor_subframes(hal_burst_sf, clean_w, false)
+            usb_clean_floor_subframes(hal_burst_sf, clean_w, self.gaming_lock)
         } else {
             self.configured_floor
         };
@@ -853,9 +887,9 @@ impl RxCore {
             let clean_w = if self.usb_clean_boot {
                 USB_CLEAN_STEPDOWN_WINDOWS
             } else {
-                0
+                self.clean_recovery_windows
             };
-            usb_clean_floor_subframes(hal_burst_sf, clean_w, false)
+            usb_clean_floor_subframes(hal_burst_sf, clean_w, self.gaming_lock)
         } else {
             self.configured_floor
         };
@@ -939,7 +973,7 @@ impl RxCore {
         }
         let scan_shield_active = self.scan_shield_until.is_some_and(|u| now < u);
         let cur_target_fifo_sf = fifo_target_subframes(
-            self.adaptive_wifi_subframes
+            self.effective_cushion_subframes(self.gaming_lock, now)
                 .max(hal_burst_sf + hal_margin_sf),
         ) as i16;
         let relock_cushion = medium_blackout_relock_cushion(
@@ -1025,7 +1059,7 @@ impl RxCore {
             }
         }
         let eff_target = fifo_target_subframes(
-            self.adaptive_wifi_subframes
+            self.effective_cushion_subframes(self.gaming_lock, now)
                 .max(hal_burst_sf + hal_margin_sf),
         ) as u16;
         let win_start = batch_max_end_seq.wrapping_sub(eff_target);
@@ -1232,7 +1266,7 @@ impl RxCore {
             .max(hal_burst_samples + one_subframe_samples * (eff_hal_margin_sf as usize))
             .min(fifo_capacity);
         let link_jittering = is_link_jittering(
-            self.adaptive_wifi_subframes,
+            self.effective_cushion_subframes(self.gaming_lock, now),
             self.initial_wifi_floor,
             hal_burst_sf,
             eff_hal_margin_sf,
@@ -1422,8 +1456,8 @@ impl RxCore {
         raw_subframe: &mut [f32; SUBFRAME_STEREO_SAMPLES],
     ) -> PopDecodeOutcome {
         let missing_delta = self.latest_rx_seq.wrapping_sub(self.next_play_seq) as i16;
-        let in_flight_wait =
-            in_flight_wait_for_cushion(self.last_pkt_subframe_count, self.adaptive_wifi_subframes);
+        let eff_cushion = self.effective_cushion_subframes(self.gaming_lock, now);
+        let in_flight_wait = in_flight_wait_for_cushion(self.last_pkt_subframe_count, eff_cushion);
         let opus_slot_idx = (self.next_play_seq as usize) & (RING_SLOTS - 1);
         let has_opus_tail = self.config.enable_native_opus_span
             && self.opus_tail.has_seq(self.next_play_seq);
@@ -1585,7 +1619,7 @@ impl RxCore {
                 && self.sequencer.is_slot_missing(plc_probe_seq)
                 && self
                     .late_drop_tracker
-                    .take_expand_step(fifo_sf_now, self.adaptive_wifi_subframes);
+                    .take_expand_step(fifo_sf_now, eff_cushion);
             if expand_hold {
                 self.sequencer.pop_next(plc_probe_seq, raw_subframe);
                 self.opus_decoder = None;
@@ -1660,7 +1694,7 @@ impl RxCore {
                 }
                 self.consecutive_empty_ticks = self.consecutive_empty_ticks.saturating_add(1);
                 self.last_plc_emit = if was_live_edge { Some(now) } else { None };
-                self.loss_window.record_plc();
+                self.loss_window.record_plc_event(was_live_edge);
                 self.usb_clean_boot = false;
                 self.clean_recovery_windows = 0;
                 self.cushion_hold_until = now + adaptive_hold_duration(self.usb_link, 4_000);
@@ -1843,9 +1877,9 @@ impl RxCore {
                     let clean_w = if self.usb_clean_boot {
                         USB_CLEAN_STEPDOWN_WINDOWS
                     } else {
-                        0
+                        self.clean_recovery_windows
                     };
-                    usb_clean_floor_subframes(self.last_hal_burst_sf, clean_w, false)
+                    usb_clean_floor_subframes(self.last_hal_burst_sf, clean_w, self.gaming_lock)
                 } else {
                     self.configured_floor
                 };
@@ -2446,6 +2480,158 @@ mod store_opus_primary_guard_tests {
         );
         assert!(rx_usb.scan_shield_until.is_none());
         assert!(rx_usb.pll_freeze_until.is_none());
+    }
+
+    #[test]
+    fn t04_usb_floor_recovers_after_clean_windows() {
+        let t0 = Instant::now();
+        let mut rx = RxCore::new(RxCoreConfig::simulation(4.0, false), 48_000, t0);
+        rx.usb_link = true;
+        rx.usb_clean_boot = false; // Simulate transient stall clearing clean boot.
+        rx.prebuffer_ready = true;
+        rx.adaptive_wifi_subframes = 8.0;
+        rx.initial_wifi_floor = 6.0;
+        rx.last_hal_burst_sf = 1.0;
+        rx.cushion_hold_until = t0;
+        rx.consecutive_empty_ticks = 0;
+        rx.clean_recovery_windows = USB_CLEAN_STEPDOWN_WINDOWS;
+
+        let t1 = t0 + Duration::from_secs(1);
+        let _ = rx.observe_packet_timing(0, 0, true, false, 1.0, t1, true);
+        assert_eq!(
+            rx.initial_wifi_floor, USB_CLEAN_FLOOR_SUBFRAMES,
+            "USB floor must step down to 4.0 sf once clean_recovery_windows >= USB_CLEAN_STEPDOWN_WINDOWS"
+        );
+
+        let _ = rx.apply_batch_arrival_spike(0.0, false, 1.0, 3.0, t1 + Duration::from_millis(5));
+        assert_eq!(
+            rx.initial_wifi_floor, USB_CLEAN_FLOOR_SUBFRAMES,
+            "apply_batch_arrival_spike must preserve stepped-down 4.0 sf USB floor"
+        );
+
+        // close_feedback_window must also decay down toward 4.0 sf using clean_recovery_windows.
+        rx.adaptive_wifi_subframes = 5.0;
+        rx.clean_recovery_windows = USB_CLEAN_STEPDOWN_WINDOWS;
+        rx.close_feedback_window(t1 + Duration::from_millis(500), false);
+        assert!(
+            rx.adaptive_wifi_subframes < 5.0,
+            "close_feedback_window must decay USB cushion below 5.0 sf toward 4.0 sf, got {}",
+            rx.adaptive_wifi_subframes
+        );
+    }
+
+    #[test]
+    fn t04_live_edge_plc_does_not_pollute_loss_window() {
+        let t0 = Instant::now();
+        let mut rx = RxCore::new(RxCoreConfig::production(4.0, false), 48_000, t0);
+        rx.stream_initialized = true;
+        rx.prebuffer_ready = true;
+        rx.next_play_seq = 10;
+        rx.latest_rx_seq = 9; // Live edge: latest_rx_seq < next_play_seq.
+
+        let plan = RxTargetPlan {
+            hal_burst_sf: 1.0,
+            hal_margin_sf: 2.0,
+            base_target: 4.0,
+            base_fifo_subframes: 4,
+            target_buf: 4.0,
+            target_fifo_subframes: 4,
+            fifo_watermark: 960,
+            plc_emergency_watermark: 960,
+            one_subframe_samples: SUBFRAME_STEREO_SAMPLES,
+        };
+        let mut raw = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+
+        // Emit 5 live-edge PLC ticks (0% wire loss / clump stall).
+        for i in 0..5u64 {
+            let out = rx.pop_and_decode_subframe(
+                &plan,
+                false,
+                true,
+                t0 + Duration::from_millis(i * 3),
+                &mut raw,
+            );
+            match out {
+                PopDecodeOutcome::Popped {
+                    status,
+                    was_live_edge,
+                    ..
+                } => {
+                    assert_eq!(status, STATUS_EMPTY);
+                    assert!(was_live_edge);
+                }
+                PopDecodeOutcome::Hold => panic!("expected live-edge PLC pop"),
+            }
+        }
+        // Record 10 normal primary frames so denominator is non-zero.
+        for _ in 0..10 {
+            rx.loss_window.record_primary();
+        }
+        let outcome = rx.close_feedback_window(t0 + Duration::from_millis(500), false);
+        assert_eq!(
+            outcome.fec_permille, 0,
+            "live-edge PLC stalls must not inflate fec_rate_permille"
+        );
+        assert_eq!(
+            outcome.true_loss_permille, 0,
+            "live-edge PLC stalls must not inflate true_loss_permille"
+        );
+
+        // True gap loss (latest_rx_seq >= next_play_seq) MUST still be counted.
+        rx.next_play_seq = 20;
+        rx.latest_rx_seq = 25;
+        let out_gap = rx.pop_and_decode_subframe(
+            &plan,
+            false,
+            true,
+            t0 + Duration::from_millis(600),
+            &mut raw,
+        );
+        match out_gap {
+            PopDecodeOutcome::Popped {
+                status,
+                was_live_edge,
+                ..
+            } => {
+                assert_eq!(status, STATUS_EMPTY);
+                assert!(!was_live_edge);
+            }
+            PopDecodeOutcome::Hold => panic!("expected gap PLC pop"),
+        }
+        rx.loss_window.record_primary();
+        let outcome_gap = rx.close_feedback_window(t0 + Duration::from_millis(1000), false);
+        assert!(outcome_gap.fec_permille > 0);
+        assert!(outcome_gap.true_loss_permille > 0);
+    }
+
+    #[test]
+    fn t04_effective_cushion_subframes_clamps_gaming_and_relock() {
+        let t0 = Instant::now();
+        let mut rx = RxCore::new(RxCoreConfig::production(4.0, false), 48_000, t0);
+        assert!(!rx.gaming_lock);
+        rx.adaptive_wifi_subframes = 40.0;
+        rx.initial_wifi_floor = 6.0;
+        rx.last_hal_burst_sf = 1.0;
+        rx.last_pkt_subframe_count = 1;
+        rx.jitter_estimate_us = 0.0;
+
+        // No lock, no relock -> raw adaptive cushion.
+        assert_eq!(rx.effective_cushion_subframes(false, t0), 40.0);
+
+        // Gaming Lock caps effective cushion to gaming_base_target_subframes (4.0 sf for 1-sf, 0 jitter).
+        rx.gaming_lock = true;
+        assert_eq!(rx.effective_cushion_subframes(true, t0), 4.0);
+
+        // Active medium_blackout_relock_until caps effective cushion to initial_wifi_floor + 4.0 = 10.0 sf.
+        rx.gaming_lock = false;
+        rx.medium_blackout_relock_until = Some(t0 + Duration::from_millis(250));
+        assert_eq!(rx.effective_cushion_subframes(false, t0), 10.0);
+
+        // After relock window expires, raw cushion is visible again.
+        assert_eq!(
+            rx.effective_cushion_subframes(false, t0 + Duration::from_millis(300)),
+            40.0
+        );
     }
 }
 

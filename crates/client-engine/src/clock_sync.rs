@@ -255,7 +255,10 @@ pub fn in_flight_wait_subframes(pkt_subframes: u8) -> i16 {
 /// as the minimum floor.
 #[inline]
 pub fn in_flight_wait_for_cushion(pkt_subframes: u8, adaptive_wifi_subframes: f32) -> i16 {
-    (adaptive_wifi_subframes.floor() as i16 - 4).clamp(in_flight_wait_subframes(pkt_subframes), 76)
+    let floor = in_flight_wait_subframes(pkt_subframes).min(76);
+    (adaptive_wifi_subframes.floor() as i16)
+        .saturating_sub(4)
+        .clamp(floor, 76)
 }
 
 /// Decide whether the refill loop must wait instead of consuming a missing or
@@ -794,6 +797,7 @@ pub struct LossWindow {
     primary: u32,
     fec: u32,
     plc: u32,
+    live_edge_plc: u32,
     late_drops: u32,
     last_permille: u16,
     last_true_loss_permille: u16,
@@ -820,6 +824,24 @@ impl LossWindow {
         self.plc += 1;
     }
 
+    /// Record a PLC tick, distinguishing true in-flight gap loss
+    /// (`was_live_edge == false`) from live-edge clump stalls
+    /// (`was_live_edge == true`).
+    ///
+    /// Pure 0%-wire-loss AP clump stalls (windows with zero gap loss / FEC
+    /// recovery) do not pollute `fec_rate_permille` or `true_loss_permille`.
+    /// When real gap loss or FEC recovery also occurs in the same window,
+    /// live-edge stalls count toward the loss rate so host `SmartAuto`
+    /// downshifts promptly under sustained ramp starvation.
+    #[inline]
+    pub fn record_plc_event(&mut self, was_live_edge: bool) {
+        if was_live_edge {
+            self.live_edge_plc = self.live_edge_plc.saturating_add(1);
+        } else {
+            self.record_plc();
+        }
+    }
+
     /// Record late-arrival subframe drops for v3 `late_drop_permille`.
     #[inline]
     pub fn record_late_drop(&mut self, count: u32) {
@@ -829,9 +851,15 @@ impl LossWindow {
     /// Close the window and return the FEC recovery rate in permille.
     #[inline]
     pub fn close(&mut self) -> u16 {
+        let has_wire_loss = self.fec > 0;
+        let live_edge = if has_wire_loss {
+            self.live_edge_plc
+        } else {
+            0
+        };
         let primary = u64::from(self.primary);
-        let fec = u64::from(self.fec);
-        let plc = u64::from(self.plc);
+        let fec = u64::from(self.fec.saturating_add(live_edge));
+        let plc = u64::from(self.plc.saturating_add(live_edge));
         let late_drops = u64::from(self.late_drops);
         let total = (primary + fec).max(1);
         self.last_permille = ((fec * 1000) / total).min(1000).min(u64::from(u16::MAX)) as u16;
@@ -848,6 +876,7 @@ impl LossWindow {
         self.primary = 0;
         self.fec = 0;
         self.plc = 0;
+        self.live_edge_plc = 0;
         self.late_drops = 0;
         self.last_permille
     }
@@ -1928,6 +1957,17 @@ mod r2_t01_tests {
         // BT keeps existing stall_span unchanged.
         assert_eq!(live_jump_scan_shield_span(true, 20, 40, 100, 0, 2), 40);
     }
+
+    #[test]
+    fn t04_in_flight_wait_for_cushion_never_panics() {
+        // pkt_subframes >= 39 previously made floor = 78 > 76 and panicked in .clamp().
+        assert_eq!(in_flight_wait_for_cushion(39, 10.0), 76);
+        assert_eq!(in_flight_wait_for_cushion(255, 10.0), 76);
+        assert_eq!(in_flight_wait_for_cushion(1, f32::NAN), 3);
+        assert_eq!(in_flight_wait_for_cushion(1, f32::NEG_INFINITY), 3);
+        assert_eq!(in_flight_wait_for_cushion(1, f32::INFINITY), 76);
+        assert_eq!(in_flight_wait_for_cushion(2, 20.0), 16);
+    }
 }
 
 #[allow(unexpected_cfgs)]
@@ -2101,6 +2141,130 @@ mod kani_proofs {
         kani::cover!(
             hal_burst_sf.is_finite() && hal_burst_sf > 2.0,
             "large HAL burst holds 6.0 sf"
+        );
+    }
+
+    #[cfg(kani)]
+    #[kani::proof]
+    fn kani_in_flight_wait_for_cushion_panic_free_and_bounded() {
+        let pkt_subframes: u8 = kani::any();
+        let adaptive_wifi_subframes: f32 = kani::any();
+
+        let res = in_flight_wait_for_cushion(pkt_subframes, adaptive_wifi_subframes);
+        let floor = in_flight_wait_subframes(pkt_subframes).min(76);
+
+        assert!(res >= floor);
+        assert!(res >= 3);
+        assert!(res <= 76);
+
+        kani::cover!(pkt_subframes >= 39, "large pkt_subframes >= 39 never panics");
+        kani::cover!(adaptive_wifi_subframes.is_nan(), "NaN cushion recovers to floor");
+        kani::cover!(
+            adaptive_wifi_subframes.is_infinite() && adaptive_wifi_subframes.is_sign_negative(),
+            "negative infinity cushion recovers to floor"
+        );
+        kani::cover!(
+            adaptive_wifi_subframes.is_infinite() && adaptive_wifi_subframes.is_sign_positive(),
+            "positive infinity cushion clamps to 76"
+        );
+        kani::cover!(
+            adaptive_wifi_subframes.is_finite()
+                && adaptive_wifi_subframes >= 10.0
+                && adaptive_wifi_subframes <= 40.0
+                && pkt_subframes <= 2,
+            "typical Wi-Fi cushion scales linearly"
+        );
+    }
+
+    #[cfg(kani)]
+    #[kani::proof]
+    fn kani_take_expand_step_bounds_and_decrement() {
+        let initial_budget: u8 = kani::any();
+        let fifo_sf: f32 = kani::any();
+        let adaptive_wifi_subframes: f32 = kani::any();
+
+        let mut tracker = LateDropCushionTracker::new();
+        tracker.pending_expand_sf = initial_budget;
+        let took = tracker.take_expand_step(fifo_sf, adaptive_wifi_subframes);
+
+        let expected = initial_budget > 0 && fifo_sf + 1.0 < adaptive_wifi_subframes;
+        assert!(took == expected);
+        if took {
+            assert!(tracker.pending_expand_sf == initial_budget - 1);
+        } else {
+            assert!(tracker.pending_expand_sf == initial_budget);
+        }
+
+        kani::cover!(took, "expand step consumed");
+        kani::cover!(!took && initial_budget > 0, "expand step blocked by cushion");
+        kani::cover!(!took && initial_budget == 0, "expand step blocked by empty budget");
+    }
+
+    #[cfg(kani)]
+    #[kani::proof]
+    fn kani_hal_burst_margin_for_mode_bounds() {
+        let hal_burst_sf: f32 = kani::any();
+        let usb_link: bool = kani::any();
+        let gaming_lock: bool = kani::any();
+
+        let margin = hal_burst_margin_for_mode(hal_burst_sf, usb_link, gaming_lock);
+
+        assert!(margin.is_finite());
+        assert!(margin == 2.0 || margin == 3.0 || margin == 4.0 || margin == 7.0);
+        if gaming_lock && usb_link && hal_burst_sf <= 2.0 {
+            assert!(margin == 2.0);
+        } else if hal_burst_sf >= 6.0 {
+            assert!(margin == 7.0);
+        } else if usb_link {
+            assert!(margin == 3.0);
+        } else {
+            assert!(margin == 4.0);
+        }
+
+        kani::cover!(
+            gaming_lock && usb_link && hal_burst_sf.is_finite() && hal_burst_sf <= 2.0,
+            "gaming lock USB tightens to 2.0"
+        );
+        kani::cover!(hal_burst_sf >= 6.0, "large HAL burst gets 7.0");
+        kani::cover!(hal_burst_sf.is_nan(), "NaN HAL burst stays safe");
+    }
+
+    #[cfg(kani)]
+    #[kani::proof]
+    fn kani_loss_window_live_edge_zero_loss() {
+        let primary_ticks: u32 = kani::any();
+        let late_drops: u32 = kani::any();
+        let was_live_edge: bool = kani::any();
+
+        let mut win = LossWindow::default();
+        win.primary = primary_ticks;
+        win.late_drops = late_drops;
+        win.record_plc_event(was_live_edge);
+        let fec = win.close();
+
+        if was_live_edge {
+            assert!(fec == 0);
+            assert!(win.last_permille() == 0);
+            assert!(win.last_true_loss_permille() == 0);
+            assert!(win.elevated_loss_windows() == 0);
+        } else {
+            let expected = (1000u64 / (u64::from(primary_ticks) + 1)) as u16;
+            assert!(fec == expected);
+            assert!(win.last_permille() == expected);
+            assert!(win.last_true_loss_permille() == expected);
+        }
+
+        kani::cover!(
+            was_live_edge && primary_ticks > 0,
+            "live-edge-only window with primary frames reports 0 permille"
+        );
+        kani::cover!(
+            was_live_edge && primary_ticks == 0 && late_drops > 0,
+            "live-edge-only window with late drops reports 0 permille"
+        );
+        kani::cover!(
+            !was_live_edge && fec > 0,
+            "gap PLC window reports non-zero loss"
         );
     }
 }
