@@ -851,7 +851,7 @@ impl LossWindow {
     /// Close the window and return the FEC recovery rate in permille.
     #[inline]
     pub fn close(&mut self) -> u16 {
-        let has_wire_loss = self.fec > 0;
+        let has_wire_loss = self.fec > 0 || self.plc > 0;
         let live_edge = if has_wire_loss {
             self.live_edge_plc
         } else {
@@ -2272,6 +2272,33 @@ mod kani_proofs {
 #[cfg(test)]
 mod w8_4_tests {
     use super::*;
+
+    #[test]
+    fn loss_window_counts_live_edge_plc_when_gap_plc_occurs_without_fec() {
+        let mut win = LossWindow {
+            primary: 10,
+            plc: 1,
+            fec: 0,
+            live_edge_plc: 2,
+            ..Default::default()
+        };
+        let rate = win.close();
+        // has_wire_loss is true because plc > 0 even with fec == 0.
+        // fec = 0 + 2 = 2, plc = 1 + 2 = 3, total = 10 + 2 = 12.
+        assert_eq!(rate, 166);
+        assert_eq!(win.last_permille(), 166);
+        assert_eq!(win.last_true_loss_permille(), 250);
+
+        // Pure live-edge stall (plc == 0 && fec == 0) must still be excluded.
+        let mut pure = LossWindow {
+            primary: 10,
+            live_edge_plc: 2,
+            ..Default::default()
+        };
+        assert_eq!(pure.close(), 0);
+        assert_eq!(pure.last_permille(), 0);
+        assert_eq!(pure.last_true_loss_permille(), 0);
+    }
 
     #[test]
     fn post_stall_trim_slack_keeps_legacy_trigger_with_deep_keep_margin() {

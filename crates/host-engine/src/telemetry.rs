@@ -19,6 +19,14 @@ pub struct NetworkInterfaceInfo {
 
 fn matches_usb_interface_token(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
+    if lower.contains("wi-fi")
+        || lower.contains("wifi")
+        || lower.contains("wireless")
+        || lower.contains("802.11")
+        || lower.contains("wlan")
+    {
+        return false;
+    }
     lower.contains("rndis")
         || lower.contains("remote ndis")
         || lower.contains("usb")
@@ -32,7 +40,8 @@ fn matches_usb_interface_token(text: &str) -> bool {
 
 /// True when either the interface friendly name or its hardware description
 /// matches a USB tethering identifier (`rndis`, `remote ndis`, `usb`, `ncm`,
-/// `android`, `gadget`, `cdc`, `enx*`, or `enp*u*`).
+/// `android`, `gadget`, `cdc`, `enx*`, or `enp*u*`), excluding wireless/Wi-Fi
+/// adapters (`wi-fi`, `wifi`, `wireless`, `802.11`, `wlan`).
 pub(crate) fn is_usb_interface_name_or_desc(name: &str, description: Option<&str>) -> bool {
     matches_usb_interface_token(name) || description.is_some_and(matches_usb_interface_token)
 }
@@ -883,6 +892,31 @@ mod tests {
             assert!(
                 !is_usb_interface_name_or_desc(name, None),
                 "name '{name}' must not classify as USB"
+            );
+        }
+    }
+
+    #[test]
+    fn usb_wifi_dongles_are_rejected() {
+        let randomized_ip = Ipv4Addr::new(10, 198, 39, 215);
+        for desc in [
+            "Realtek 8812BU Wireless LAN 802.11ac USB NIC",
+            "TP-Link Wireless USB Adapter",
+            "Broadcom 802.11ac USB Wi-Fi Adapter",
+            "MediaTek WiFi 6 USB Dongle",
+            "D-Link DWA-171 WLAN USB Adapter",
+        ] {
+            assert!(
+                !is_usb_interface_name_or_desc("Wi-Fi 2", Some(desc)),
+                "USB Wi-Fi description '{desc}' must not classify as USB tethering"
+            );
+            assert!(
+                !is_usb_interface_name_or_desc("Ethernet 3", Some(desc)),
+                "Ethernet 3 with USB Wi-Fi description '{desc}' must not classify as USB tethering"
+            );
+            assert!(
+                !is_usb_interface_candidate("Ethernet 3", Some(desc), randomized_ip),
+                "Ethernet 3 ({randomized_ip}) with USB Wi-Fi description '{desc}' must not classify as USB tethering"
             );
         }
     }
