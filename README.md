@@ -249,18 +249,18 @@ Browse the [Documentation Hub](docs/README.md) or jump straight to a guide:
 | Guide | What It Covers |
 | --- | --- |
 | [Quick Start Guide](docs/quick-start.md) | Windows, Linux, and Android 8.0–17 setup, presets, QR/PIN pairing, WebAudio Listener, Virtual Mic, Per-App Isolation & USB modes |
-| [Architecture & Audio Engine](docs/architecture.md) | `wire v3` (`0xA5` / `ASULCTR3` / `ASULCAP1`), `AES-128-GCM` / ChaCha20, bundling (`0xB3`), unified `RxCore`, Dual-Tier TX, NEON/AVX SIMD & `62` Kani proofs |
+| [Architecture & Audio Engine](docs/architecture.md) | `wire v3` (`0xA5` / `ASULCTR3` / `ASULCAP1`), `AES-128-GCM` / ChaCha20, bundling (`0xB3`), unified `RxCore`, Dual-Tier TX, NEON/AVX SIMD & `77` Kani proofs |
 | [CLI & Diagnostics Reference](docs/cli-and-diagnostics.md) | `clap` 4 `as-ultra` commands (`--preset`, `--web-listener`, `benchmark --opus`, `soak`, `discover`, `sonar`, `--json`) & diagnostic counters |
 | [Troubleshooting & Tuning](docs/troubleshooting.md) | `wire v2`/`v3` mismatch, 2.4 GHz + Bluetooth coexistence, Windows Firewall rules, WebAudio `403` tokens, VB-Cable, PipeWire & Android 17 |
 | [Roadmap (`v1.0.0` → `v2.0`)](docs/ROADMAP.md) | Shipped `v1.0.x`–`v1.3` milestones, verification rollups, post-audit backlog & planned `v2.0` camera architecture |
-| [Network Simulation Suite](crates/sim-tests/README.md) | Deterministic network emulator (`18` integration suites, `127` crate tests), 23-test CI quality gate & `sim_probe` 29-scenario matrix |
+| [Network Simulation Suite](crates/sim-tests/README.md) | Deterministic network emulator (`20` integration suites, `133` crate tests), 23-test CI quality gate & `sim_probe` 29-scenario matrix |
 
 ## Under the Hood (For Engineers)
 
 > **Protocol Compatibility (`wire v3`):** All `v1.1+`, `v1.2+`, and `v1.3+` releases share **`wire v3`** (`0xA5` / `ASULCTR3`) with forward-compatible `ASULCAP1` capability negotiation (`v1.2+`). Mixing with legacy `v1.0.x` (`wire v2`, `0xA4` / `ASULCTR2`) peers triggers an automatic protocol-mismatch banner.
 
 - **Audio & Transport Engine:** Zero-lookahead reversible Mid-Side + adaptive `0/1/2`-order causal LPC (16/24-bit lossless) with stateless **LPC-RED** recovery, pure-Rust **Opus RLD** (`opus-rs` `0.1.42`, native `2.5 / 5.0 / 10.0 ms` frames up to **510 kbps**, `LowPower(5)` / `Balanced(8)` / `HighQuality(10)` complexity tiers), adaptive 2–4 subframe bundling (`0xB3` / `CAP_SUBFRAME_BUNDLE`), **Dual-Tier Per-Transport TX**, Linux/Android `recvmmsg` + `SO_TIMESTAMPNS` / `sendmmsg`, and explicit `aarch64` NEON + `x86_64` AVX2/AVX-512 polyphase sinc / WSOLA / NSQ kernels.
-- **Security & Formal Verification:** Negotiated **`AES-128-GCM`** (`CAP_CIPHER_AES128_GCM`, ~7× faster on AES-NI / ARMv8-CE) with **ChaCha20-Poly1305** fallback, 65,536-round PBKDF2-SHA256, 30-minute session salt rotation, monotonic anti-replay guards (`ASULCTR3` / `ASULBYE1` / PhoneMic), constant-time WebSocket `?token=<hex>` verification (`subtle::ConstantTimeEq`), **1,287 default (`1,310` total) workspace tests**, and **`62` Kani formal verification proofs** (`41` `protocol`, `11` `host-engine`, `8` `client-engine`, `2` `android-jni`).
+- **Security & Formal Verification:** Negotiated **`AES-128-GCM`** (`CAP_CIPHER_AES128_GCM`, ~7× faster on AES-NI / ARMv8-CE) with **ChaCha20-Poly1305** fallback, 65,536-round PBKDF2-SHA256, 30-minute session salt rotation, monotonic anti-replay guards (`ASULCTR3` / `ASULBYE1` / PhoneMic), constant-time WebSocket `?token=<hex>` verification (`subtle::ConstantTimeEq`), **1,316 default (`1,339` total) workspace tests**, and **`77` Kani formal verification proofs** (`41` `protocol`, `15` `host-engine`, `19` `client-engine`, `2` `android-jni`).
 - **Desktop & Android Architecture:** Pure-Rust `egui` (`Studio Console v4` with Carbon-Obsidian Dark & Braun Warm Aluminum Light themes, system tray, Cinema Mode `127.0.0.1:19847/v1/lipsync`, opt-in updater) and Jetpack Compose Android (`minSdk = 26`, `targetSdk = 37`, AAudio Exclusive MMAP + ADPF, Home Widget, Quick Settings Tile, `MediaStyle` lock-screen controls).
 
 <details>
@@ -281,12 +281,12 @@ Browse the [Documentation Hub](docs/README.md) or jump straight to a guide:
 ```text
 crates/
   protocol/       Wire v3 (0xA5 / ASULCTR3 / ASULCAP1 / 0xB3 bundle), AES-128-GCM & ChaCha20, LPC + LPC-RED, Opus RLD, NEON/AVX SIMD, Studio DSP, LatencySonar, 41 Kani proofs
-  host-engine/    Audio capture, Dual-Tier TX, sendmmsg batch TX, SmartAuto governor, HAL traits, Cinema Mode lipsync API, SMTC/MPRIS2, virtual mic (Input Boost/RNNoise/Bleed Ducking/PTT), WebListenerHub, 11 Kani proofs
-  client-engine/  Unified RxCore, recvmmsg + SO_TIMESTAMPNS, adaptive jitter buffer, WSOLA/CELT PLC, polyphase sinc resampler, Warm-Standby USB/Wi-Fi failover, AAudio/CPAL, 8 Kani proofs
+  host-engine/    Audio capture, Dual-Tier TX, sendmmsg batch TX, SmartAuto governor, HAL traits, Cinema Mode lipsync API, SMTC/MPRIS2, virtual mic (Input Boost/RNNoise/Bleed Ducking/PTT), WebListenerHub, 15 Kani proofs
+  client-engine/  Unified RxCore, recvmmsg + SO_TIMESTAMPNS, adaptive jitter buffer, WSOLA/CELT PLC, polyphase sinc resampler, Warm-Standby USB/Wi-Fi failover, AAudio/CPAL, 19 Kani proofs
   desktop-gui/    Studio Console v4 native egui app (Obsidian Dark & Braun Light, DSP, Cinema Sync, tray, opt-in updater, VB-Cable & BT VLC sync helpers)
   cli/            `as-ultra` clap 4 CLI (`host`, `client`, `benchmark`, `soak`, `discover`, `sonar`, `--web-listener`, `--json`)
   android-jni/    Android JNI bridge, AAudio Exclusive MMAP + ADPF, `<10 ms` mic sidetone, VOICE_RECOGNITION mic & Party Mode TX, 2 Kani proofs
-  sim-tests/      Deterministic network emulator (18 integration suites, 127 crate tests), 23-test CI quality gate, and 29-preset `sim_probe`
+  sim-tests/      Deterministic network emulator (20 integration suites, 133 crate tests), 23-test CI quality gate, and 29-preset `sim_probe`
 android/          Self-contained Gradle project (Kotlin + Jetpack Compose, minSdk 26 / targetSdk 37, Home Widget & opt-in UpdateChecker)
 scripts/          Cinema Mode player lip-sync helpers (`mpv` Lua script, `VLC` sync bridge) and developer utilities
 site/             Static project landing page and documentation showcase assets
@@ -337,10 +337,10 @@ cargo build --release -p audioshare-cli
 # Full test suite (1,287 default workspace tests + 23 #[ignore] = 1,310 total, including 23 CI quality gates)
 cargo test --release --workspace
 
-# Optional: Kani formal verification harnesses (62 proofs across 4 crates; requires cargo-kani)
+# Optional: Kani formal verification harnesses (77 proofs across 4 crates; requires cargo-kani)
 cargo kani -Z stubbing -p audioshare-protocol      # 41 proofs
-cargo kani -p audioshare-host-engine              # 11 proofs
-cargo kani -Z stubbing -p audioshare-client-engine #  8 proofs
+cargo kani -p audioshare-host-engine              # 15 proofs
+cargo kani -Z stubbing -p audioshare-client-engine # 19 proofs
 cargo kani -p audioshare-android-jni              #  2 proofs
 ```
 

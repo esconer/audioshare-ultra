@@ -2,9 +2,9 @@
 
 `audioshare-sim-tests` runs deterministic, wall-clock-independent simulations of the full AudioShare Ultra audio pipeline (`HostEngine` → Wire v3 / FEC / Opus RED / AEAD → impairment channel → `ZeroJitterSequencer` → `ClockDriftResampler` → `BauerCrossfeed` / `StudioEq` / `TruePeakLimiter`) without needing real audio hardware, Wi-Fi cards, or Android devices.
 
-## Inventory (`18` Integration Suites — `124` Default + `2` `#[ignore]` = `126` Crate Tests)
+## Inventory (`20` Integration Suites — `131` Default + `2` `#[ignore]` = `133` Crate Tests)
 
-The crate contains `12` library unit tests (`engine_sim`, `lib`, `metrics`, `trace_replay`), `5` `sim_probe` CLI validation unit tests (`src/bin/sim_probe.rs`), and `18` integration test suites (`107` default + `2` `#[ignore]` long stress sims = `109` integration tests):
+The crate contains `13` library unit tests (`engine_sim`, `lib`, `metrics`, `trace_replay`), `5` `sim_probe` CLI validation unit tests (`src/bin/sim_probe.rs`), and `20` integration test suites (`113` default + `2` `#[ignore]` long stress sims = `115` integration tests):
 
 | Suite | Tests | What It Verifies |
 | --- | --- | --- |
@@ -14,6 +14,7 @@ The crate contains `12` library unit tests (`engine_sim`, `lib`, `metrics`, `tra
 | `exp_lipsync_drift_sims` | 1 | Cinema Mode lip-sync delay reporting and clock-drift stability |
 | `exp_phone_mic_uplink_sims` | 4 | Phone Mic uplink Input Boost, soft-knee limiting, RNNoise, Speaker-Bleed Ducking, and `stream_epoch` restarts |
 | `host_lifecycle` | 3 | Host start/stop, virtual speaker/mic lifecycle, and clean teardown invariants |
+| `muxamed241_trace_regression` | 3 | Issue #5 (`Muxamed241`) real-world trace replay verifying bounded live-edge PLC anchor offset and Opus trim continuity |
 | `network_sim` | 5 | Loss, jitter, reordering, and MTU fragmentation recovery |
 | `platform_glue` | 2 | Cross-platform control-plane and OS integration glue invariants |
 | `property_engine_invariants` | 8 | Deterministic property tests for RFC 1982 wraparound, clump resync, loss window bounds, BT coex 10 ms gate, group-sync FIFO padding, preset roundtrip, and randomized Wi-Fi impairment |
@@ -24,16 +25,17 @@ The crate contains `12` library unit tests (`engine_sim`, `lib`, `metrics`, `tra
 | `v1_1_wire_v3_sims` | 7 | `wire v3` (`0xA5` / `ASULCTR3`) header, telemetry, `StreamPreset`, and legacy `v2` mismatch handling |
 | `v1_2_preset_and_sync_sims` | 2 | `v1.2` `StreamPreset` switching and `GroupSyncEstimator` multi-room latency alignment |
 | `v1_2_wave3_group_and_trace` | 10 | `v1.2` Wave-3 group-sync convergence, asymmetric peer delays, and trace-driven multi-peer sims |
+| `v1_3_regression_bugfixes` | 3 | `v1.3` end-to-end regressions for Gaming Lock cushion clamp, USB floor recovery, and clump-stall SmartAuto gating |
 | `v1_3_sonar_and_transport` | 7 | `v1.3` `LatencySonar` chirp lag estimation, `SonarCalibrationSession`, `ASULCAP1` negotiation, and `PacketTransport` abstraction |
 | `wifi_and_audio_quality` | 5 + 1 `#[ignore]` | Clean 5 GHz, 2.4 GHz + BT coex, burst-loss audio quality, SNR/THD checks, and long soak sim |
 
 ## Running the Harness
 
 ```bash
-# Run all default simulation & unit tests in this crate (124 tests)
+# Run all default simulation & unit tests in this crate (131 tests)
 cargo test -p audioshare-sim-tests
 
-# Include the 2 long-running #[ignore] stress simulations (126 tests)
+# Include the 2 long-running #[ignore] stress simulations (133 tests)
 cargo test -p audioshare-sim-tests -- --include-ignored
 
 # Run only the 23 release-blocking CI quality gates
