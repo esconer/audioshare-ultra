@@ -3039,11 +3039,11 @@ fn test_smart_auto_probe_gate_fast_collapse_suppresses_pair_fec_and_bt_guard() {
 }
 
 #[test]
-fn test_smart_auto_probe_gate_catches_4s_collapse_and_preserves_count_under_15s() {
+fn test_smart_auto_probe_gate_catches_fast_collapse_and_preserves_count_under_60s() {
     let base = Instant::now();
     let mut gate = SmartAutoProbeGate::new();
 
-    // Collapse #1 at 4.0 s (< 5 s fast window) increments fast_collapses to 1.
+    // Collapse #1 at 4.0 s (< 25 s fast window) increments fast_collapses to 1.
     assert!(!gate.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, base));
     assert!(!gate.observe_tx_mode(
         CodecMode::OpusRld,

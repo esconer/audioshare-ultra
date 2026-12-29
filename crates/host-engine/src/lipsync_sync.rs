@@ -30,7 +30,8 @@ pub const CINEMA_HEARTBEAT_TTL_MS: u64 = 5000;
 /// Minimum jitter/buffer floor (ms) while an external player is actively compensating.
 pub const CINEMA_BUFFER_FLOOR_MS: u16 = 65;
 
-/// Hard upper cap (ms) on the jitter-adaptive cinema buffer floor.
+/// Hard upper cap (ms) on the jitter-adaptive cinema buffer floor when `base_floor_ms <= 250`.
+/// Higher caller-provided `base_floor_ms` values are preserved unchanged.
 pub const MAX_CINEMA_ADAPTIVE_FLOOR_MS: u16 = 250;
 
 const LATENCY_MASK_12: u64 = 0x0FFF;
@@ -335,9 +336,12 @@ impl LipsyncSyncController {
 
     /// Advance the controller with rate-limited monotonic slewing toward the hysteretic target.
     ///
-    /// Preserves [`Self::update`] semantics for hysteresis, mode transitions, and stop/start
-    /// snapping, while stepping `published_latency_ms` by at most `max_step_ms` per call during
-    /// active streaming so media players never experience jarring multi-hundred-millisecond jumps.
+    /// Preserves [`Self::update`] semantics for stop/start snapping and hysteresis evaluation,
+    /// while stepping `published_latency_ms` by at most `max_step_ms` per call toward the
+    /// snapped/updated target during active streaming so media players never experience jarring
+    /// multi-hundred-millisecond jumps. When `scan_shield_active` clears (`true -> false`)
+    /// during active streaming and the candidate latency is below the current target, the target
+    /// immediately drops to the candidate so the slew reverses instead of continuing upward.
     #[inline]
     pub fn update_smooth(
         &mut self,
@@ -346,16 +350,29 @@ impl LipsyncSyncController {
         max_step_ms: u16,
     ) -> u16 {
         let was_streaming = self.initialized && self.last_streaming;
+        let shield_cleared = !snapshot.scan_shield_active && self.last_scan_shield_active;
         let prev_published = self.published_latency_ms;
+        let candidate = if snapshot.total_latency_ms > MAX_LIPSYNC_LATENCY_MS {
+            MAX_LIPSYNC_LATENCY_MS
+        } else {
+            snapshot.total_latency_ms
+        };
 
         // Evaluate hysteresis against the un-slewed target so multi-step slews
         // converge steadily without re-triggering deadband/hold on every tick.
         self.published_latency_ms = self.target_latency_ms;
-        let target = self.update(snapshot, now_ms);
+        let mut target = self.update(snapshot, now_ms);
 
         if !snapshot.streaming || !was_streaming {
             self.published_latency_ms = target;
             return target;
+        }
+
+        if shield_cleared && candidate < target {
+            target = candidate;
+            self.target_latency_ms = candidate;
+            self.pending_since_ms = None;
+            self.pending_direction_up = false;
         }
 
         let slewed = slew_lipsync_target_ms(prev_published, target, max_step_ms);
@@ -408,7 +425,8 @@ pub const fn recommended_buffer_floor_ms(base_floor_ms: u16, cinema_active: bool
 ///   for interactive/gaming traffic).
 /// - When `cinema_active` is `true`, widens the floor to
 ///   `max(base_floor_ms, CINEMA_BUFFER_FLOOR_MS, base_floor_ms + jitter_p95_ms)`
-///   safely capped at [`MAX_CINEMA_ADAPTIVE_FLOOR_MS`] (`250 ms`).
+///   capped at `max(base_floor_ms, MAX_CINEMA_ADAPTIVE_FLOOR_MS)` so values above `250 ms`
+///   are never shrunk.
 #[inline]
 pub const fn recommended_buffer_floor_ms_adaptive(
     base_floor_ms: u16,
@@ -1081,6 +1099,22 @@ mod tests {
             // Stop snaps immediately to 0.
             assert_eq!(ctrl.update_smooth(snap(90, false, false, false), 600, 10), 0);
             assert_eq!(ctrl.published_latency_ms(), 0);
+        }
+
+        #[test]
+        fn update_smooth_scan_shield_clear_reverses_immediately() {
+            let mut ctrl = LipsyncSyncController::default(); // deadband=12, hold=1500
+            // Start streaming at 80 ms with scan shield off.
+            assert_eq!(ctrl.update_smooth(snap(80, false, false, true), 0, 25), 80);
+            // Shield arms with 240 ms latency: target=240, first slew step is 80 + 25 = 105.
+            assert_eq!(ctrl.update_smooth(snap(240, false, true, true), 100, 25), 105);
+            // One more tick while armed moves to 130 (still far below 240).
+            assert_eq!(ctrl.update_smooth(snap(240, false, true, true), 200, 25), 130);
+            // Shield clears with latency back at 80 ms: must immediately reverse DOWN
+            // toward 80 ms instead of continuing to slew UP toward 240 ms.
+            assert_eq!(ctrl.update_smooth(snap(80, false, false, true), 250, 25), 105);
+            assert_eq!(ctrl.update_smooth(snap(80, false, false, true), 300, 25), 80);
+            assert_eq!(ctrl.published_latency_ms(), 80);
         }
     }
 

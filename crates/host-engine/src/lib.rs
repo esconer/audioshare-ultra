@@ -3538,21 +3538,24 @@ impl HostEngine {
             telemetry
                 .active_codec_mode
                 .store(dynamic_codec_mode as u8, Ordering::Relaxed);
-            if profile == QualityProfile::SmartAuto
-                && has_targets
-                && !is_dtx_active
-                && !cached_all_usb
-                && probe_gate.observe_tx_mode(dynamic_codec_mode, worst_loss_permille, tick_now)
-            {
-                audioshare_protocol::diagnostics::info(
-                    "host-tx",
-                    format!(
-                        "lossless_lockout=engaged duration_s={} fast_collapses={} worst_loss_permille={}",
-                        SMART_AUTO_LOSSLESS_LOCKOUT.as_secs(),
-                        probe_gate.fast_collapses,
-                        worst_loss_permille,
-                    ),
-                );
+            if profile == QualityProfile::SmartAuto && has_targets && !cached_all_usb {
+                if is_dtx_active {
+                    probe_gate.observe_dtx_silence(tick_now);
+                } else if probe_gate.observe_tx_mode(
+                    dynamic_codec_mode,
+                    worst_loss_permille,
+                    tick_now,
+                ) {
+                    audioshare_protocol::diagnostics::info(
+                        "host-tx",
+                        format!(
+                            "lossless_lockout=engaged duration_s={} fast_collapses={} worst_loss_permille={}",
+                            SMART_AUTO_LOSSLESS_LOCKOUT.as_secs(),
+                            probe_gate.fast_collapses,
+                            worst_loss_permille,
+                        ),
+                    );
+                }
             }
 
             // Opus RED [P-1]/[P-2] is attached only while the *effective wire*
@@ -4385,7 +4388,7 @@ pub mod sim_internals {
     /// Fast collapse threshold (seconds) out of Lossless into Opus.
     pub const SMART_AUTO_FAST_COLLAPSE_WINDOW_SECS: u64 =
         super::SMART_AUTO_FAST_COLLAPSE_WINDOW.as_secs();
-    /// Consecutive `< 5 s` collapses required to engage Lossless lockout.
+    /// Consecutive `< 25 s` collapses required to engage Lossless lockout.
     pub const SMART_AUTO_LOCKOUT_COLLAPSE_COUNT: u8 = super::SMART_AUTO_LOCKOUT_COLLAPSE_COUNT;
     /// Duration (seconds) of the Lossless lockout after repeated fast collapses.
     pub const SMART_AUTO_LOSSLESS_LOCKOUT_SECS: u64 = super::SMART_AUTO_LOSSLESS_LOCKOUT.as_secs();

@@ -343,6 +343,7 @@ impl<T: GovernorClock> LossGovernorGeneric<T> {
 pub(crate) struct SmartAutoProbeGateGeneric<T> {
     pub(crate) dwell_since: Option<T>,
     pub(crate) last_entered_lossless: Option<T>,
+    pub(crate) last_tick: Option<T>,
     pub(crate) was_lossless: bool,
     pub(crate) fast_collapses: u8,
     pub(crate) lockout_until: Option<T>,
@@ -356,6 +357,7 @@ impl<T: GovernorClock> SmartAutoProbeGateGeneric<T> {
         Self {
             dwell_since: None,
             last_entered_lossless: None,
+            last_tick: None,
             was_lossless: false,
             fast_collapses: 0,
             lockout_until: None,
@@ -369,6 +371,7 @@ impl<T: GovernorClock> SmartAutoProbeGateGeneric<T> {
         let cleared_lockout = self.lockout_until.take().is_some();
         self.dwell_since = None;
         self.last_entered_lossless = None;
+        self.last_tick = None;
         self.was_lossless = false;
         self.fast_collapses = 0;
         self.suppress_pair_fec = false;
@@ -432,6 +435,22 @@ impl<T: GovernorClock> SmartAutoProbeGateGeneric<T> {
         }
     }
 
+    /// Pause the active Lossless timers across a DTX silence gap so silent
+    /// intervals do not count toward the 25 s fast-collapse window or the 60 s
+    /// collapse-reset threshold.
+    pub(crate) fn observe_dtx_silence(&mut self, now: T) {
+        let delta = self
+            .last_tick
+            .map(|prev| now.saturating_duration_since(prev))
+            .unwrap_or(Duration::ZERO);
+        self.last_tick = Some(now);
+        if self.was_lossless {
+            if let Some(entered_at) = self.last_entered_lossless {
+                self.last_entered_lossless = Some(entered_at + delta);
+            }
+        }
+    }
+
     /// Observe the final transmitted codec mode for `SmartAuto` Wi-Fi packets.
     /// Returns `true` when 2 consecutive `< 25 s` collapses engage the 300 s
     /// Lossless lockout.
@@ -441,6 +460,7 @@ impl<T: GovernorClock> SmartAutoProbeGateGeneric<T> {
         worst_loss_permille: u16,
         now: T,
     ) -> bool {
+        self.last_tick = Some(now);
         if codec_mode == CodecMode::StudioLosslessLpc {
             if !self.was_lossless {
                 self.was_lossless = true;
@@ -2325,6 +2345,39 @@ mod smart_auto_boundary_tests {
     }
 
     #[test]
+    fn dtx_silence_pauses_fast_collapse_and_reset_windows() {
+        let base = Instant::now();
+        let mut gate = SmartAutoProbeGate::new();
+
+        // Enter Lossless, stay in DTX silence for 20 s, then stream 6 s active Lossless
+        // and collapse under real Wi-Fi loss (> 45‰). Active Lossless is 6 s (< 25 s),
+        // so it must still count as a fast collapse even though wall-clock elapsed is 26 s.
+        assert!(!gate.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, base));
+        gate.observe_dtx_silence(base + Duration::from_secs(20));
+        assert!(!gate.observe_tx_mode(
+            CodecMode::OpusRld,
+            SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE + 1,
+            base + Duration::from_secs(26),
+        ));
+        assert_eq!(gate.fast_collapses, 1);
+        assert!(gate.should_suppress_pair_fec());
+
+        // Re-enter Lossless, stay in DTX silence for 58 s, then stream 3 s active Lossless.
+        // Active Lossless is 3 s (< 60 s), so `fast_collapses` and `suppress_pair_fec`
+        // must NOT reset even though wall-clock elapsed is 61 s.
+        let t1 = base + Duration::from_secs(40);
+        assert!(!gate.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, t1));
+        gate.observe_dtx_silence(t1 + Duration::from_secs(58));
+        assert!(!gate.observe_tx_mode(
+            CodecMode::StudioLosslessLpc,
+            0,
+            t1 + Duration::from_secs(61),
+        ));
+        assert_eq!(gate.fast_collapses, 1);
+        assert!(gate.should_suppress_pair_fec());
+    }
+
+    #[test]
     fn real_device_collapses_engage_lockout_and_60s_reset_clears_state() {
         // 7.7 s then 15.1 s collapses both fall inside 25 s and engage 300 s lockout.
         let base = Instant::now();
@@ -2798,6 +2851,38 @@ mod kani_smart_auto_governors {
                 assert!(!locked_out);
                 kani::cover!(true, "non_fast_collapse_preserves_count");
             }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_smart_auto_probe_gate_dtx_silence_pauses_timers() {
+        let base = kani_epoch();
+        let dtx_s: u64 = kani::any();
+        let active_s: u64 = kani::any();
+        kani::assume(dtx_s <= 120);
+        kani::assume(active_s <= 90);
+
+        let mut gate = SmartAutoProbeGateGeneric::new();
+        assert!(!gate.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, base));
+        let t_dtx_end = base + Duration::from_secs(dtx_s);
+        gate.observe_dtx_silence(t_dtx_end);
+        // Active Lossless duration is measured strictly from `last_entered_lossless`,
+        // which must have shifted forward by the exact DTX duration.
+        assert_eq!(gate.last_entered_lossless, Some(base + Duration::from_secs(dtx_s)));
+
+        let t_collapse = t_dtx_end + Duration::from_secs(active_s);
+        let _ = gate.observe_tx_mode(
+            CodecMode::OpusRld,
+            SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE + 1,
+            t_collapse,
+        );
+        if active_s < SMART_AUTO_FAST_COLLAPSE_WINDOW.as_secs() {
+            assert_eq!(gate.fast_collapses, 1);
+            kani::cover!(true, "dtx_gap_preserves_fast_collapse");
+        } else {
+            assert_eq!(gate.fast_collapses, 0);
+            kani::cover!(true, "active_lossless_past_25s_not_fast");
         }
     }
 }

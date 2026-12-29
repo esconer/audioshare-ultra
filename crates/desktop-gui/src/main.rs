@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 use audioshare_client_engine::{ClientConfig, ClientEngine, ClientStartupOptions};
 use audioshare_host_engine::app_routing::{list_active_audio_apps, AudioAppEntry};
 use audioshare_host_engine::lipsync_sync::{
-    AtomicLipsyncState, LipsyncSyncServer, LipsyncSnapshot, LipsyncSyncController,
-    DEFAULT_LIPSYNC_SYNC_PORT,
+    recommended_buffer_floor_ms_adaptive, AtomicLipsyncState, LipsyncSnapshot,
+    LipsyncSyncController, LipsyncSyncServer, CINEMA_BUFFER_FLOOR_MS, DEFAULT_LIPSYNC_SYNC_PORT,
 };
 use audioshare_host_engine::bt_optimization::{
     apply_automatic_video_lipsync_offset_ms, LipsyncSessionTracker,
@@ -1865,7 +1865,7 @@ impl eframe::App for AudioShareApp {
                     true,
                 );
                 let now_ms = self.lipsync_state.elapsed_ms();
-                let smoothed_ms = self.lipsync_controller.update(raw_snap, now_ms);
+                let smoothed_ms = self.lipsync_controller.update_smooth(raw_snap, now_ms, 25);
                 let published = LipsyncSnapshot {
                     total_latency_ms: smoothed_ms,
                     ..raw_snap
@@ -1881,6 +1881,18 @@ impl eframe::App for AudioShareApp {
                     .is_some_and(cinema_sync::VlcHttpBridge::is_connected);
                 let cinema_live = mpv_active || vlc_active;
                 if host.cinema_sync_active() != cinema_live {
+                    let adaptive_floor_ms = recommended_buffer_floor_ms_adaptive(
+                        CINEMA_BUFFER_FLOOR_MS,
+                        published.jitter_ms,
+                        cinema_live,
+                    );
+                    audioshare_protocol::diagnostics::info(
+                        "cinema-sync",
+                        format!(
+                            "active={} adaptive_floor_ms={} jitter_ms={} smoothed_ms={}",
+                            cinema_live, adaptive_floor_ms, published.jitter_ms, smoothed_ms
+                        ),
+                    );
                     host.set_cinema_sync_active(cinema_live);
                 }
             } else if host.cinema_sync_active() {
