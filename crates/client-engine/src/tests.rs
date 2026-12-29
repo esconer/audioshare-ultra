@@ -6753,7 +6753,7 @@ fn rx_core_config_presets_preserve_calibrated_i04_thresholds() {
     assert_eq!(prod.non_bt_short_pkt_spike_shield_us, 140_000.0);
     assert_eq!(sim.non_bt_short_pkt_spike_shield_us, 50_000.0);
 
-    assert_eq!(prod.backwards_resync_min_silence, Duration::ZERO);
+    assert_eq!(prod.backwards_resync_min_silence, Duration::from_millis(500));
     assert_eq!(sim.backwards_resync_min_silence, Duration::from_millis(20));
 
     assert_eq!(prod.prebuffer_base_floor_cap_subframes, None);
@@ -6825,8 +6825,8 @@ fn rx_core_dtx_enter_stale_filter_and_wake_resync() {
 #[test]
 fn rx_core_backwards_resync_silence_gate() {
     let t0 = Instant::now();
-    // Both presets require 2 consecutive forward-advancing packets from the new epoch.
-    // Simulation additionally requires >= 20ms since last_audio_rx_instant.
+    // Both presets require consecutive forward-advancing packets from the new epoch
+    // plus a minimum silence gap since last_audio_rx_instant (500ms prod, 20ms sim).
     let mut prod_rx = RxCore::new(RxCoreConfig::production(4.0, false), SAMPLE_RATE, t0);
     prod_rx.evaluate_packet_resync(1000, 1, 0, 0, t0);
     prod_rx.last_audio_rx_instant = Some(t0);
@@ -6834,8 +6834,12 @@ fn rx_core_backwards_resync_silence_gate() {
         prod_rx.evaluate_packet_resync(10, 1, 0, 0, t0 + Duration::from_millis(5)),
         ResyncDecision::DropLate
     );
-    assert!(matches!(
+    assert_eq!(
         prod_rx.evaluate_packet_resync(11, 1, 0, 0, t0 + Duration::from_millis(5)),
+        ResyncDecision::DropLate
+    );
+    assert!(matches!(
+        prod_rx.evaluate_packet_resync(12, 1, 0, 0, t0 + Duration::from_millis(505)),
         ResyncDecision::Resynced { was_dtx: false, .. }
     ));
 
