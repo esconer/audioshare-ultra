@@ -103,19 +103,23 @@ pub(crate) const LEGACY_GAMING_LOCK_SUPPRESS_WINDOW: Duration = Duration::from_m
 /// Lossless (zero-click, identical CodecMode::StudioLosslessLpc & 0 ms lookahead).
 pub(crate) const SMART_AUTO_MASTER_DEMOTE_LOSS_PERMILLE: u16 = 5;
 /// Clean dwell required in Opus `<= 120‰` (`224k/320k sf=2`) before Smart Auto
-/// may probe back into 16-bit `StudioLosslessLpc`.
+/// may probe back into 16-bit `StudioLosslessLpc` when `fast_collapses == 0`.
 pub(crate) const SMART_AUTO_PROBE_DWELL: Duration = Duration::from_secs(15);
+/// Doubled clean dwell required before re-probing Lossless once at least one
+/// fast collapse has been observed (`fast_collapses >= 1`), slowing down
+/// re-probes before the 2nd collapse engages the 300 s lockout.
+pub(crate) const SMART_AUTO_PROBE_DWELL_BACKOFF: Duration = Duration::from_secs(30);
 /// Collapse out of Lossless back into Opus faster than this indicates the
-/// Wi-Fi link cannot sustain lossless airtime.
-pub(crate) const SMART_AUTO_FAST_COLLAPSE_WINDOW: Duration = Duration::from_secs(5);
-/// Consecutive fast (`< 5 s`) collapses before engaging the Lossless lockout.
+/// Wi-Fi link cannot sustain lossless airtime (covers real-device 7.7s/11.7s/15.1s collapses).
+pub(crate) const SMART_AUTO_FAST_COLLAPSE_WINDOW: Duration = Duration::from_secs(25);
+/// Consecutive fast (`< 25 s`) collapses before engaging the Lossless lockout.
 pub(crate) const SMART_AUTO_LOCKOUT_COLLAPSE_COUNT: u8 = 2;
 /// Duration Smart Auto stays pinned to Opus (`release_floor = 46‰`) after
 /// repeated fast collapses out of Lossless.
 pub(crate) const SMART_AUTO_LOSSLESS_LOCKOUT: Duration = Duration::from_secs(300);
 /// Clean Lossless hold required to clear the fast-collapse counter and re-enable
 /// opportunistic `pair_fec`.
-pub(crate) const SMART_AUTO_COLLAPSE_RESET_AFTER: Duration = Duration::from_secs(15);
+pub(crate) const SMART_AUTO_COLLAPSE_RESET_AFTER: Duration = Duration::from_secs(60);
 /// Floor passed to [`LossGovernor::update_with_floor`] while the probe dwell or
 /// Lossless lockout is active so the governor holds at `Opus 256k/320k sf=2`
 /// without stamping `last_release_at`.
@@ -331,9 +335,10 @@ impl<T: GovernorClock> LossGovernorGeneric<T> {
 /// Probes back from Opus into 16-bit `StudioLosslessLpc` in `SmartAuto` on Wi-Fi.
 ///
 /// Requires 15 s of clean dwell in `<= 120‰` (`Opus 224k/320k sf=2`) before
-/// permitting `LossGovernor` to release below `46‰`, suppresses 2-sf
-/// opportunistic `pair_fec` after a `< 5 s` collapse out of Lossless, and
-/// engages a 300 s Lossless lockout after 2 consecutive `< 5 s` collapses.
+/// permitting `LossGovernor` to release below `46‰` (doubled to 30 s once
+/// `fast_collapses >= 1`), suppresses 2-sf opportunistic `pair_fec` after a
+/// `< 25 s` collapse out of Lossless, and engages a 300 s Lossless lockout
+/// after 2 consecutive `< 25 s` collapses.
 #[derive(Debug)]
 pub(crate) struct SmartAutoProbeGateGeneric<T> {
     pub(crate) dwell_since: Option<T>,
@@ -392,9 +397,14 @@ impl<T: GovernorClock> SmartAutoProbeGateGeneric<T> {
         if governor.value <= SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE {
             return (0, lockout_expired);
         }
+        let required_dwell = if self.fast_collapses >= 1 {
+            SMART_AUTO_PROBE_DWELL_BACKOFF
+        } else {
+            SMART_AUTO_PROBE_DWELL
+        };
         let dwell_met = self
             .dwell_since
-            .map(|since| now.saturating_duration_since(since) >= SMART_AUTO_PROBE_DWELL)
+            .map(|since| now.saturating_duration_since(since) >= required_dwell)
             .unwrap_or(false);
         let floor = if dwell_met {
             0
@@ -423,7 +433,7 @@ impl<T: GovernorClock> SmartAutoProbeGateGeneric<T> {
     }
 
     /// Observe the final transmitted codec mode for `SmartAuto` Wi-Fi packets.
-    /// Returns `true` when 2 consecutive `< 5 s` collapses engage the 300 s
+    /// Returns `true` when 2 consecutive `< 25 s` collapses engage the 300 s
     /// Lossless lockout.
     pub(crate) fn observe_tx_mode(
         &mut self,
@@ -461,10 +471,10 @@ impl<T: GovernorClock> SmartAutoProbeGateGeneric<T> {
                         return true;
                     }
                 }
-                // Note: do NOT reset `fast_collapses` on a 5..15 s collapse;
-                // only surviving >= SMART_AUTO_COLLAPSE_RESET_AFTER (15 s) in
+                // Note: do NOT reset `fast_collapses` on a 25..60 s collapse;
+                // only surviving >= SMART_AUTO_COLLAPSE_RESET_AFTER (60 s) in
                 // Lossless clears `fast_collapses` (handled above). This stops
-                // links with periodic 2.5-10 s Wi-Fi clumps from ping-ponging
+                // links with periodic Wi-Fi clumps from ping-ponging
                 // Opus <-> Lossless indefinitely.
             }
         }
@@ -2265,53 +2275,161 @@ mod smart_auto_boundary_tests {
     use super::*;
 
     #[test]
-    fn fast_collapse_window_exact_ms_bounds_and_5_to_15s_preservation() {
+    fn fast_collapse_window_exact_ms_bounds_and_25_to_60s_preservation() {
         let base = Instant::now();
         let mut gate = SmartAutoProbeGate::new();
 
-        // 4,999 ms (< 5 s) is a fast collapse -> increments count and suppresses pair_fec.
+        // 24,999 ms (< 25 s) is a fast collapse -> increments count and suppresses pair_fec.
         assert!(!gate.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, base));
         assert!(!gate.observe_tx_mode(
             CodecMode::OpusRld,
             SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE + 1,
-            base + Duration::from_millis(4_999),
+            base + Duration::from_millis(24_999),
         ));
         assert_eq!(gate.fast_collapses, 1);
         assert!(gate.should_suppress_pair_fec());
         assert!(gate.lockout_until.is_none());
 
-        // 5,000 ms (== SMART_AUTO_FAST_COLLAPSE_WINDOW) is NOT fast and < 15 s:
+        // 25,000 ms (== SMART_AUTO_FAST_COLLAPSE_WINDOW) is NOT fast and < 60 s:
         // preserves fast_collapses without incrementing or resetting.
-        let t1 = base + Duration::from_secs(20);
+        let t1 = base + Duration::from_secs(40);
         assert!(!gate.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, t1));
         assert!(!gate.observe_tx_mode(
             CodecMode::OpusRld,
             80,
-            t1 + Duration::from_millis(5_000),
+            t1 + Duration::from_millis(25_000),
         ));
         assert_eq!(gate.fast_collapses, 1);
         assert!(gate.should_suppress_pair_fec());
         assert!(gate.lockout_until.is_none());
 
-        // 14,999 ms (< 15 s) in Lossless does NOT reset fast_collapses or pair_fec suppression.
-        let t2 = base + Duration::from_secs(40);
+        // 59,999 ms (< 60 s) in Lossless does NOT reset fast_collapses or pair_fec suppression.
+        let t2 = base + Duration::from_secs(80);
         assert!(!gate.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, t2));
         assert!(!gate.observe_tx_mode(
             CodecMode::StudioLosslessLpc,
             0,
-            t2 + Duration::from_millis(14_999),
+            t2 + Duration::from_millis(59_999),
         ));
         assert_eq!(gate.fast_collapses, 1);
         assert!(gate.should_suppress_pair_fec());
 
-        // 15,000 ms (== SMART_AUTO_COLLAPSE_RESET_AFTER) resets both.
+        // 60,000 ms (== SMART_AUTO_COLLAPSE_RESET_AFTER) resets both.
         assert!(!gate.observe_tx_mode(
             CodecMode::StudioLosslessLpc,
             0,
-            t2 + Duration::from_millis(15_000),
+            t2 + Duration::from_millis(60_000),
         ));
         assert_eq!(gate.fast_collapses, 0);
         assert!(!gate.should_suppress_pair_fec());
+    }
+
+    #[test]
+    fn real_device_collapses_engage_lockout_and_60s_reset_clears_state() {
+        // 7.7 s then 15.1 s collapses both fall inside 25 s and engage 300 s lockout.
+        let base = Instant::now();
+        let mut gate = SmartAutoProbeGate::new();
+        assert!(!gate.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, base));
+        assert!(!gate.observe_tx_mode(
+            CodecMode::OpusRld,
+            90,
+            base + Duration::from_millis(7_700),
+        ));
+        assert_eq!(gate.fast_collapses, 1);
+        assert!(gate.should_suppress_pair_fec());
+        assert!(gate.lockout_until.is_none());
+
+        let t1 = base + Duration::from_secs(40);
+        assert!(!gate.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, t1));
+        assert!(gate.observe_tx_mode(
+            CodecMode::OpusRld,
+            110,
+            t1 + Duration::from_millis(15_100),
+        ));
+        assert_eq!(gate.fast_collapses, 2);
+        assert_eq!(
+            gate.lockout_until,
+            Some(t1 + Duration::from_millis(15_100) + SMART_AUTO_LOSSLESS_LOCKOUT)
+        );
+
+        // 24.0 s collapse also counts as fast on a fresh gate.
+        let mut gate2 = SmartAutoProbeGate::new();
+        assert!(!gate2.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, base));
+        assert!(!gate2.observe_tx_mode(
+            CodecMode::OpusRld,
+            75,
+            base + Duration::from_secs(24),
+        ));
+        assert_eq!(gate2.fast_collapses, 1);
+        assert!(gate2.should_suppress_pair_fec());
+
+        // Holding Lossless cleanly for 60 s resets fast_collapses and pair_fec suppression.
+        let t_clean = base + Duration::from_secs(60);
+        assert!(!gate2.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, t_clean));
+        assert!(!gate2.observe_tx_mode(
+            CodecMode::StudioLosslessLpc,
+            0,
+            t_clean + Duration::from_secs(60),
+        ));
+        assert_eq!(gate2.fast_collapses, 0);
+        assert!(!gate2.should_suppress_pair_fec());
+    }
+
+    #[test]
+    fn progressive_probe_dwell_doubles_to_30s_after_first_collapse() {
+        let base = Instant::now();
+        let mut governor = LossGovernor::new(base);
+        let mut gate = SmartAutoProbeGate::new();
+
+        // Trigger a single fast collapse (7.7 s < 25 s) -> fast_collapses == 1.
+        assert!(!gate.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, base));
+        assert!(!gate.observe_tx_mode(
+            CodecMode::OpusRld,
+            80,
+            base + Duration::from_millis(7_700),
+        ));
+        assert_eq!(gate.fast_collapses, 1);
+
+        governor.update_with_floor(80, 0, base + Duration::from_millis(7_700));
+        let after_hold = base + Duration::from_millis(7_700) + SMART_AUTO_LOSS_HOLD;
+
+        // First call arms dwell_since and holds at 46‰.
+        let (floor, expired) = gate.release_floor(0, &governor, after_hold);
+        assert_eq!(floor, SMART_AUTO_PROBE_HOLD_FLOOR_PERMILLE);
+        assert!(!expired);
+
+        // At 15,000 ms (old dwell) and 29,999 ms, progressive backoff still blocks Lossless.
+        let (floor, expired) = gate.release_floor(0, &governor, after_hold + Duration::from_millis(15_000));
+        assert_eq!(floor, SMART_AUTO_PROBE_HOLD_FLOOR_PERMILLE);
+        assert!(!expired);
+        let (floor, expired) = gate.release_floor(0, &governor, after_hold + Duration::from_millis(29_999));
+        assert_eq!(floor, SMART_AUTO_PROBE_HOLD_FLOOR_PERMILLE);
+        assert!(!expired);
+
+        // At exactly 30,000 ms, backed-off dwell is met and release_floor unlocks to 0.
+        let (floor, expired) = gate.release_floor(0, &governor, after_hold + Duration::from_millis(30_000));
+        assert_eq!(floor, 0);
+        assert!(!expired);
+    }
+
+    #[test]
+    fn bt_earbud_low_loss_switches_never_lock_out_lossless() {
+        let base = Instant::now();
+        let mut gate = SmartAutoProbeGate::new();
+
+        for i in 0..4u64 {
+            let enter = base + Duration::from_secs(i * 30);
+            let exit = enter + Duration::from_millis(7_700);
+            assert!(!gate.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, enter));
+            assert!(!gate.observe_tx_mode(
+                CodecMode::OpusRld,
+                SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE,
+                exit,
+            ));
+            assert_eq!(gate.fast_collapses, 0);
+            assert!(!gate.should_suppress_pair_fec());
+            assert!(gate.lockout_until.is_none());
+        }
     }
 
     #[test]
@@ -2541,13 +2659,14 @@ mod kani_smart_auto_governors {
         let raw_loss: u16 = kani::any();
         let hold_secs: u64 = kani::any();
         let dwell_elapsed_s: u64 = kani::any();
+        let fast_collapses: u8 = kani::any();
         let lockout_active: bool = kani::any();
         let lockout_remaining_s: u64 = kani::any();
 
         kani::assume(gov_value > SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE && gov_value <= 1000);
         kani::assume(raw_loss <= 1000);
         kani::assume(hold_secs <= SMART_AUTO_LOSS_HOLD.as_secs());
-        kani::assume(dwell_elapsed_s <= 30);
+        kani::assume(dwell_elapsed_s <= 45);
         kani::assume(lockout_remaining_s <= 300);
 
         let mut gov = LossGovernorGeneric::new(base);
@@ -2556,6 +2675,7 @@ mod kani_smart_auto_governors {
 
         let mut gate = SmartAutoProbeGateGeneric::new();
         gate.dwell_since = Some(base);
+        gate.fast_collapses = fast_collapses;
         let now = base + Duration::from_secs(dwell_elapsed_s);
         if lockout_active {
             gate.lockout_until = Some(now + Duration::from_secs(lockout_remaining_s));
@@ -2572,6 +2692,12 @@ mod kani_smart_auto_governors {
             assert!(!expired);
         }
 
+        let required_dwell_s = if fast_collapses >= 1 {
+            SMART_AUTO_PROBE_DWELL_BACKOFF.as_secs()
+        } else {
+            SMART_AUTO_PROBE_DWELL.as_secs()
+        };
+
         // Open lockout, active hold window, or high loss must never unlock Lossless.
         if lockout_active && lockout_remaining_s > 0 {
             assert_eq!(floor, SMART_AUTO_PROBE_HOLD_FLOOR_PERMILLE);
@@ -2586,12 +2712,20 @@ mod kani_smart_auto_governors {
             assert!(gate.dwell_since.is_none());
             assert_eq!(floor, SMART_AUTO_PROBE_HOLD_FLOOR_PERMILLE);
             kani::cover!(true, "high_loss_clears_dwell");
-        } else if dwell_elapsed_s < SMART_AUTO_PROBE_DWELL.as_secs() {
+        } else if dwell_elapsed_s < required_dwell_s {
             assert_eq!(floor, SMART_AUTO_PROBE_HOLD_FLOOR_PERMILLE);
-            kani::cover!(true, "dwell_not_yet_met");
+            if fast_collapses >= 1 && dwell_elapsed_s >= SMART_AUTO_PROBE_DWELL.as_secs() {
+                kani::cover!(true, "backoff_dwell_blocks_after_15s");
+            } else {
+                kani::cover!(true, "dwell_not_yet_met");
+            }
         } else {
             assert_eq!(floor, 0);
-            kani::cover!(true, "dwell_met_unlocks");
+            if fast_collapses >= 1 {
+                kani::cover!(true, "backoff_dwell_met_unlocks");
+            } else {
+                kani::cover!(true, "base_dwell_met_unlocks");
+            }
         }
     }
 
@@ -2605,8 +2739,7 @@ mod kani_smart_auto_governors {
         let worst_loss: u16 = kani::any();
         let collapse_to_opus: bool = kani::any();
 
-        kani::assume(prior_collapses <= 3);
-        kani::assume(elapsed_s <= 30);
+        kani::assume(elapsed_s <= 90);
         kani::assume(worst_loss <= 1000);
 
         let mut gate = SmartAutoProbeGateGeneric::new();
@@ -2630,10 +2763,11 @@ mod kani_smart_auto_governors {
             if elapsed_s >= SMART_AUTO_COLLAPSE_RESET_AFTER.as_secs() {
                 assert_eq!(gate.fast_collapses, 0);
                 assert!(!gate.suppress_pair_fec);
-                kani::cover!(true, "lossless_resets_collapses");
+                kani::cover!(true, "lossless_resets_collapses_at_60s");
             } else {
                 assert_eq!(gate.fast_collapses, prior_collapses);
                 assert_eq!(gate.suppress_pair_fec, prior_suppress);
+                kani::cover!(true, "lossless_preserves_before_60s");
             }
         } else {
             assert!(!gate.was_lossless);
@@ -2655,9 +2789,10 @@ mod kani_smart_auto_governors {
                 } else {
                     assert!(!locked_out);
                     assert!(gate.lockout_until.is_none());
+                    kani::cover!(true, "first_fast_collapse_no_lockout");
                 }
             } else {
-                // 5..15 s (and >= 15 s) collapses intentionally preserve fast_collapses.
+                // 25..60 s (and >= 60 s) collapses intentionally preserve fast_collapses.
                 assert_eq!(gate.fast_collapses, prior_collapses);
                 assert_eq!(gate.suppress_pair_fec, prior_suppress);
                 assert!(!locked_out);
