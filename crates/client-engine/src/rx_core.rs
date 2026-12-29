@@ -32,8 +32,8 @@ use audioshare_protocol::wire::CodecMode;
 use audioshare_protocol::{SAMPLE_RATE, SUBFRAME_STEREO_SAMPLES};
 
 use super::clock_sync::{
-    arm_clean_recovery_trim_on_target_drop, clock_anchor_floor_subframes, clock_loop_observation,
-    decay_adaptive_cushion_synced, decay_expired_scan_shield,
+    arm_clean_recovery_trim_on_target_drop, base_wifi_ceiling, clock_anchor_floor_subframes,
+    clock_loop_observation, decay_adaptive_cushion_synced, decay_expired_scan_shield,
     disarm_non_bt_scan_shield_on_clean_windows, effective_link_ceiling, fifo_target_subframes,
     gaming_base_target_subframes, hal_burst_margin_for_link,
     in_flight_wait_for_cushion, is_contiguous_clump_continuation, is_link_jittering,
@@ -51,6 +51,63 @@ use super::clock_sync::{
     PLC_EMERGENCY_WATERMARK_SUBFRAMES, SCAN_SHIELD_DECAY_STEP_SUBFRAMES,
     USB_CLEAN_FLOOR_SUBFRAMES, USB_CLEAN_STEPDOWN_WINDOWS,
 };
+
+/// Whether an arrival spike should extend `cushion_hold_until` (and reset
+/// `clean_recovery_windows` on non-USB links).
+///
+/// Inside the normal link ceiling (`<= ceiling + 2.0`), preserves baseline hold
+/// behavior so harsh/clumpy Wi-Fi links stay 100% protected. Above the link
+/// ceiling (latched in the 120-275 ms scan-shield zone), only extends the hold
+/// when the spike actually threatens the elevated cushion.
+#[inline]
+pub(crate) fn should_extend_cushion_hold(
+    adaptive_sf: f32,
+    spike_floor: f32,
+    ceiling: f32,
+    raw_spike_us: f32,
+) -> bool {
+    if !(raw_spike_us.is_finite()
+        && adaptive_sf.is_finite()
+        && spike_floor.is_finite()
+        && ceiling.is_finite())
+        || raw_spike_us < 18_000.0
+    {
+        return false;
+    }
+    adaptive_sf <= ceiling + 2.0 || spike_floor + 4.0 >= adaptive_sf
+}
+
+/// Whether a backwards out-of-window sequence streak should trigger a full
+/// RX resync (FIFO wipe) rather than dropping the packet as late.
+#[inline]
+pub(crate) fn should_trigger_backwards_resync(
+    consecutive_empty_ticks: u16,
+    next_streak: u8,
+    fifo_now_sf: i16,
+    silence_ok: bool,
+) -> bool {
+    consecutive_empty_ticks >= 40
+        || (silence_ok
+            && ((fifo_now_sf <= 0 && next_streak >= 2)
+                || (fifo_now_sf > 0 && next_streak >= 3)))
+}
+
+/// Mean queued-packet bundle offset (in subframes) for the clock-drift setpoint.
+/// On `usb_link` with `sf=1` packets arriving in `< 1.5 ms` host bursts, tracks
+/// the burst length (`1..=4`) to eliminate sawtooth setpoint bias.
+#[inline]
+pub(crate) fn effective_bundle_mean_sf(
+    usb_link: bool,
+    pkt_sf: u8,
+    usb_sf1_burst_pkts: u8,
+) -> f32 {
+    if usb_link && pkt_sf == 1 {
+        let burst = usb_sf1_burst_pkts.clamp(1, 4);
+        (burst.saturating_sub(1) as f32) * 0.5
+    } else {
+        (pkt_sf.saturating_sub(1) as f32) * 0.5
+    }
+}
 use super::codec_dsp::{
     clear_opus_ring_and_modes, clear_skipped_playhead_slots, decode_opus_ring_slot,
     detect_playhead_codec_switch, opus_post_plc_rail_blowup, should_hold_opus_red_slot,
@@ -84,9 +141,9 @@ pub struct RxCoreConfig {
     /// Production uses `140_000.0` (anti-false-positive on real APs);
     /// simulation uses `50_000.0`.
     pub non_bt_short_pkt_spike_shield_us: f32,
-    /// Minimum silence since last live audio RX required before a 2-packet
-    /// backwards resync triggers (when `consecutive_empty_ticks < 40`).
-    /// Production uses `Duration::ZERO`; simulation uses `20 ms`.
+    /// Minimum silence since last live audio RX required before a backwards
+    /// resync triggers (when `consecutive_empty_ticks < 40`).
+    /// Production uses `500 ms`; simulation uses `20 ms`.
     pub backwards_resync_min_silence: Duration,
     /// Optional cap on the base floor used for the initial prebuffer gate.
     /// Production uses `None`; simulation uses `Some(12)`.
@@ -127,7 +184,7 @@ impl RxCoreConfig {
             bt_active: !usb_link && bt_active,
             initial_jitter_estimate_us: 2500.0,
             non_bt_short_pkt_spike_shield_us: 140_000.0,
-            backwards_resync_min_silence: Duration::ZERO,
+            backwards_resync_min_silence: Duration::from_millis(500),
             prebuffer_base_floor_cap_subframes: None,
             snap_trim_to_packet_boundary: true,
             clock_anchor_uses_floor_helper: true,
@@ -280,6 +337,7 @@ pub struct RxCore {
     pub usb_clean_boot: bool,
     pub last_pkt_subframe_count: u8,
     pub smaller_pkt_run: u8,
+    pub usb_sf1_burst_pkts: u8,
     pub jitter_estimate_us: f32,
 
     pub scan_shield_until: Option<Instant>,
@@ -363,6 +421,7 @@ impl RxCore {
             usb_clean_boot: config.usb_link,
             last_pkt_subframe_count: 1,
             smaller_pkt_run: 0,
+            usb_sf1_burst_pkts: 1,
             jitter_estimate_us: config.initial_jitter_estimate_us,
 
             scan_shield_until: None,
@@ -488,6 +547,7 @@ impl RxCore {
         self.server_dtx_silent = true;
         self.last_audio_rx_instant = None;
         self.last_usb_packet_instant = None;
+        self.usb_sf1_burst_pkts = 1;
         self.scan_shield_until = None;
         self.scan_shield_subframes = 0.0;
         self.scan_shield_clean_windows = 0;
@@ -525,6 +585,9 @@ impl RxCore {
             &mut self.smaller_pkt_run,
             subframe_count,
         );
+        if !self.usb_link || self.last_pkt_subframe_count != 1 {
+            self.usb_sf1_burst_pkts = 1;
+        }
     }
 
     /// Return the route-aware adaptive cushion ceiling in subframes.
@@ -640,7 +703,7 @@ impl RxCore {
         let backwards_out_of_window = !was_dtx && seq_delta < resync_behind;
         let mut trigger_backwards_resync = false;
         if backwards_out_of_window {
-            if self.consecutive_empty_ticks >= 40 {
+            if should_trigger_backwards_resync(self.consecutive_empty_ticks, 0, fifo_now_sf, false) {
                 trigger_backwards_resync = true;
             } else {
                 let next_streak = match self.backwards_resync_candidate {
@@ -660,7 +723,12 @@ impl RxCore {
                         .map_or(Duration::MAX, |last| now.saturating_duration_since(last))
                         >= self.config.backwards_resync_min_silence
                 };
-                if next_streak >= 2 && silence_ok {
+                if should_trigger_backwards_resync(
+                    self.consecutive_empty_ticks,
+                    next_streak.min(u8::MAX as u16) as u8,
+                    fifo_now_sf,
+                    silence_ok,
+                ) {
                     trigger_backwards_resync = true;
                 } else {
                     self.loss_window.record_late_drop(subframe_count as u32);
@@ -758,13 +826,24 @@ impl RxCore {
             let usb_gap_threshold = Duration::from_micros(
                 ((self.last_pkt_subframe_count.max(1) as u64) * 2_500 + 9_500).max(12_000),
             );
-            let stall = self
+            let gap = self
                 .last_usb_packet_instant
-                .is_some_and(|prev| now.saturating_duration_since(prev) > usb_gap_threshold);
+                .map(|prev| now.saturating_duration_since(prev));
+            let stall = gap.is_some_and(|d| d > usb_gap_threshold);
+            if self.last_pkt_subframe_count == 1 {
+                if gap.is_some_and(|d| d < Duration::from_micros(1_500)) {
+                    self.usb_sf1_burst_pkts = self.usb_sf1_burst_pkts.saturating_add(1).min(4);
+                } else {
+                    self.usb_sf1_burst_pkts = 1;
+                }
+            } else {
+                self.usb_sf1_burst_pkts = 1;
+            }
             self.last_usb_packet_instant = Some(now);
             stall
         } else {
             self.last_usb_packet_instant = None;
+            self.usb_sf1_burst_pkts = 1;
             false
         };
         if !apply_per_packet_cushion {
@@ -777,7 +856,9 @@ impl RxCore {
         self.observe_hal_burst_sf(hal_burst_sf);
         if raw_spike_us >= 18_000.0 || usb_gap_stall {
             self.usb_clean_boot = false;
-            self.clean_recovery_windows = 0;
+            if self.usb_link || usb_gap_stall {
+                self.clean_recovery_windows = 0;
+            }
         }
         let bt_now = !self.usb_link && bt_active;
         let link_base_floor = if self.usb_link {
@@ -840,7 +921,21 @@ impl RxCore {
                 }
             }
         }
-        if raw_spike_us >= 18_000.0 {
+        let normal_ceiling = if self.usb_link {
+            wifi_ceiling
+        } else {
+            base_wifi_ceiling(bt_now, self.last_pkt_subframe_count).max(self.initial_wifi_floor)
+        };
+        let extend_hold = should_extend_cushion_hold(
+            self.adaptive_wifi_subframes,
+            spike_floor,
+            normal_ceiling,
+            raw_spike_us,
+        ) || (!self.usb_link && self.loss_window.last_permille() > 0 && raw_spike_us >= 18_000.0);
+        if extend_hold {
+            if !self.usb_link {
+                self.clean_recovery_windows = 0;
+            }
             let hold_dur = spike_hold_duration(self.usb_link, now, &mut self.last_spike_instant);
             self.cushion_hold_until = self.cushion_hold_until.max(now + hold_dur);
         }
@@ -890,7 +985,9 @@ impl RxCore {
         self.observe_hal_burst_sf(hal_burst_sf);
         if raw_arrival_spike_us >= 18_000.0 {
             self.usb_clean_boot = false;
-            self.clean_recovery_windows = 0;
+            if self.usb_link {
+                self.clean_recovery_windows = 0;
+            }
         }
         let link_base_floor = if self.usb_link {
             let clean_w = if self.usb_clean_boot {
@@ -950,7 +1047,23 @@ impl RxCore {
                 }
             }
         }
-        if raw_arrival_spike_us >= 18_000.0 {
+        let normal_ceiling = if self.usb_link {
+            ceiling
+        } else {
+            base_wifi_ceiling(bt_now, self.last_pkt_subframe_count).max(self.initial_wifi_floor)
+        };
+        let extend_hold = should_extend_cushion_hold(
+            self.adaptive_wifi_subframes,
+            spike_floor,
+            normal_ceiling,
+            raw_arrival_spike_us,
+        ) || (!self.usb_link
+            && self.loss_window.last_permille() > 0
+            && raw_arrival_spike_us >= 18_000.0);
+        if extend_hold {
+            if !self.usb_link {
+                self.clean_recovery_windows = 0;
+            }
             let hold_dur = spike_hold_duration(self.usb_link, now, &mut self.last_spike_instant);
             self.cushion_hold_until = self.cushion_hold_until.max(now + hold_dur);
         }
@@ -2084,7 +2197,11 @@ impl RxCore {
             self.resampler.reset_clock_window();
             return ClockSampleOutcome::Paused;
         }
-        let bundle_mean_sf = (self.last_pkt_subframe_count.saturating_sub(1) as f32) * 0.5;
+        let bundle_mean_sf = effective_bundle_mean_sf(
+            self.usb_link,
+            self.last_pkt_subframe_count,
+            self.usb_sf1_burst_pkts,
+        );
         let raw_setpoint = (eff_clock_target_sf - 0.5 * hal_burst_sf + bundle_mean_sf).max(1.0);
         let anchor_floor = if self.config.clock_anchor_uses_floor_helper {
             clock_anchor_floor_subframes(
@@ -2829,11 +2946,123 @@ mod store_opus_primary_guard_tests {
             "tick 1 must not trim earlier stall hold offset when tick 0 skipped (before={before:.2}, after={after:.2})"
         );
     }
+
+    #[test]
+    fn b4_should_extend_cushion_hold_respects_ceiling_and_non_finite() {
+        // Below 18 ms or non-finite -> false.
+        assert!(!should_extend_cushion_hold(20.0, 10.0, 36.0, 17_999.0));
+        assert!(!should_extend_cushion_hold(f32::NAN, 10.0, 36.0, 30_000.0));
+        assert!(!should_extend_cushion_hold(20.0, f32::INFINITY, 36.0, 30_000.0));
+        assert!(!should_extend_cushion_hold(20.0, 10.0, f32::NEG_INFINITY, 30_000.0));
+
+        // Inside normal ceiling (<= ceiling + 2.0) -> true (preserves baseline protection).
+        assert!(should_extend_cushion_hold(36.0, 10.0, 36.0, 20_000.0));
+        assert!(should_extend_cushion_hold(38.0, 10.0, 36.0, 20_000.0));
+
+        // Above normal ceiling (latched scan-shield zone): only true when spike threatens cushion.
+        assert!(!should_extend_cushion_hold(64.0, 20.0, 36.0, 25_000.0));
+        assert!(should_extend_cushion_hold(64.0, 60.0, 36.0, 150_000.0));
+    }
+
+    #[test]
+    fn b4_should_trigger_backwards_resync_and_prod_silence() {
+        let cfg = RxCoreConfig::production(4.0, false);
+        assert_eq!(cfg.backwards_resync_min_silence, Duration::from_millis(500));
+
+        // >= 40 empty ticks always resyncs.
+        assert!(should_trigger_backwards_resync(40, 0, 10, false));
+        // Without silence_ok (< 40 empty ticks) never resyncs.
+        assert!(!should_trigger_backwards_resync(10, 5, 0, false));
+        // With silence_ok: empty FIFO needs streak >= 2; non-empty FIFO needs streak >= 3.
+        assert!(!should_trigger_backwards_resync(0, 1, 0, true));
+        assert!(should_trigger_backwards_resync(0, 2, 0, true));
+        assert!(!should_trigger_backwards_resync(0, 2, 1, true));
+        assert!(should_trigger_backwards_resync(0, 3, 1, true));
+    }
+
+    #[test]
+    fn b4_usb_sf1_burst_tracking_and_effective_bundle_mean_sf() {
+        assert_eq!(effective_bundle_mean_sf(false, 4, 4), 1.5);
+        assert_eq!(effective_bundle_mean_sf(false, 1, 4), 0.0);
+        assert_eq!(effective_bundle_mean_sf(true, 1, 1), 0.0);
+        assert_eq!(effective_bundle_mean_sf(true, 1, 3), 1.0);
+        assert_eq!(effective_bundle_mean_sf(true, 1, 9), 1.5);
+
+        let t0 = Instant::now();
+        let mut rx = RxCore::new(RxCoreConfig::production(2.0, false), 48_000, t0);
+        assert!(rx.usb_link);
+        rx.last_pkt_subframe_count = 1;
+        for i in 0..5u64 {
+            let t = t0 + Duration::from_micros(i * 500);
+            let _ = rx.observe_packet_timing((i * 500) as u32, (i * 2500) as u32, true, false, 1.0, t, false);
+        }
+        assert_eq!(rx.usb_sf1_burst_pkts, 4);
+        // Gap >= 1.5 ms resets burst counter to 1.
+        let t_gap = t0 + Duration::from_micros(4 * 500 + 2_000);
+        let _ = rx.observe_packet_timing(4_000, 12_500, true, false, 1.0, t_gap, false);
+        assert_eq!(rx.usb_sf1_burst_pkts, 1);
+    }
 }
 
 
 #[cfg(kani)]
 mod kani_pll_freeze_proofs {
+    use super::{
+        effective_bundle_mean_sf, should_extend_cushion_hold, should_trigger_backwards_resync,
+    };
+
+    #[kani::proof]
+    fn kani_should_extend_cushion_hold_bounds() {
+        let adaptive: f32 = kani::any();
+        let spike_floor: f32 = kani::any();
+        let ceiling: f32 = kani::any();
+        let raw_spike_us: f32 = kani::any();
+        kani::assume(adaptive.is_finite() && spike_floor.is_finite() && ceiling.is_finite());
+        kani::assume(raw_spike_us.is_finite());
+
+        let extend = should_extend_cushion_hold(adaptive, spike_floor, ceiling, raw_spike_us);
+        if raw_spike_us < 18_000.0 {
+            assert!(!extend);
+        } else if adaptive <= ceiling + 2.0 {
+            assert!(extend);
+        } else {
+            assert!(extend == (spike_floor + 4.0 >= adaptive));
+        }
+    }
+
+    #[kani::proof]
+    fn kani_should_trigger_backwards_resync_contract() {
+        let empty: u16 = kani::any();
+        let streak: u8 = kani::any();
+        let fifo: i16 = kani::any();
+        let silence_ok: bool = kani::any();
+
+        let trig = should_trigger_backwards_resync(empty, streak, fifo, silence_ok);
+        if empty >= 40 {
+            assert!(trig);
+        } else if !silence_ok {
+            assert!(!trig);
+        } else if fifo <= 0 {
+            assert!(trig == (streak >= 2));
+        } else {
+            assert!(trig == (streak >= 3));
+        }
+    }
+
+    #[kani::proof]
+    fn kani_effective_bundle_mean_sf_bounds() {
+        let usb_link: bool = kani::any();
+        let pkt_sf: u8 = kani::any();
+        let burst: u8 = kani::any();
+
+        let mean = effective_bundle_mean_sf(usb_link, pkt_sf, burst);
+        assert!(mean.is_finite());
+        assert!(mean >= 0.0);
+        if usb_link && pkt_sf == 1 {
+            assert!(mean <= 1.5);
+        }
+    }
+
     /// Pure `u64`-ms model mirroring `RxCore::arm_pll_freeze` / `clear_pll_freeze` /
     /// `on_udp_rebind` (since `std::time::Instant` has no symbolic constructor in CBMC).
     #[derive(Clone, Copy)]
