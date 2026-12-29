@@ -1001,6 +1001,7 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
             _vuState.value != TelemetryVuState() ||
             _latencyHistory.value.isNotEmpty() ||
             _uiState.value.wireProtocolMismatch ||
+            _uiState.value.btEarbudsDetected ||
             telemetryThrottleGate.hasState() ||
             hostSyncTracker.hasState()
 
@@ -1059,7 +1060,19 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
         raw: LongArray,
         nowMs: Long = android.os.SystemClock.elapsedRealtime()
     ) {
-        val snap = TelemetrySnapshot.fromRaw(raw)
+        val isConnectedNow = _uiState.value.isConnected
+        val rawSnap = TelemetrySnapshot.fromRaw(raw)
+        // When PC client is disconnected (e.g. Party Cast or Phone Mic stays active while
+        // nativeStopClient() tears down asynchronously), strip PC-client fields so stale
+        // native telemetry cannot repopulate PC VU, counters, BT/mismatch flags, or sparkline.
+        val snap = if (isConnectedNow) {
+            rawSnap
+        } else {
+            TelemetrySnapshot(
+                partyPacked = rawSnap.partyPacked,
+                partySyncMs = rawSnap.partySyncMs
+            )
+        }
         val partyVu = ((snap.partyPacked ushr 40) and 0xFFL).toInt().coerceIn(0, 100)
         _vuState.value = TelemetryVuState(
             vuPeak = snap.vuPeak,
@@ -1070,7 +1083,6 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
 
         val btDetected = snap.btMs > 0L
         val mismatch = snap.wireProtocolMismatch
-        val isConnectedNow = _uiState.value.isConnected
         val hostPacked = snap.hostSyncedStatePacked
         val hostSync = hostSyncTracker.evaluate(
             isConnectedNow = isConnectedNow,

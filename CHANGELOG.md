@@ -13,7 +13,7 @@ All notable changes to **AudioShare Ultra** are documented in this file.
 - **Android Telemetry Throttling:** Throttled numeric telemetry readouts and sparkline recompositions to `3 Hz` while keeping the `16 Hz` VU meter responsive (`TelemetryThrottle.kt`).
 
 ### Verification & Formal Proofs
-- **77 Kani Proofs & New Regression Suites:** Expanded formal verification from `62` to **`77` `#[kani::proof]` harnesses** (`41` in `protocol`, `15` in `host-engine`, `19` in `client-engine`, `2` in `android-jni`), covering `LossGovernor`, `SmartAutoProbeGate`, rebind exponential backoff, Gaming Lock cushion clamping, USB floor recovery, and live-edge PLC anchor bounds. Added `v1_3_regression_bugfixes` and `muxamed241_trace_regression` to `audioshare-sim-tests` (`20` integration suites; **`1,316` default + `23` `#[ignore]` = `1,339` total workspace tests**).
+- **77 Kani Proofs & New Regression Suites:** Expanded formal verification from `62` to **`77` `#[kani::proof]` harnesses** (`41` in `protocol`, `15` in `host-engine`, `19` in `client-engine`, `2` in `android-jni`), covering `LossGovernor`, `SmartAutoProbeGate`, rebind exponential backoff, Gaming Lock cushion clamping, USB floor recovery, and live-edge PLC anchor bounds. Added `v1_3_regression_bugfixes` and `muxamed241_trace_regression` to `audioshare-sim-tests` (`20` integration suites; **`1,322` default + `23` `#[ignore]` = `1,345` total workspace tests**).
 
 ## [1.3.0-beta.1] — `2026-12-27` (Android `versionCode 32`, Pre-release)
 

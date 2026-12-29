@@ -2356,41 +2356,50 @@ mod kani_proofs {
         let primary_ticks: u32 = kani::any();
         let late_drops: u32 = kani::any();
         let live_edge_ticks: u32 = kani::any();
-        let has_wire_loss: bool = kani::any();
+        let fec_heals: u32 = kani::any();
+        let has_gap_plc: bool = kani::any();
         kani::assume(primary_ticks <= 10_000);
         kani::assume(live_edge_ticks > 0 && live_edge_ticks <= 100);
+        kani::assume(fec_heals <= 4);
 
         let mut win = LossWindow::default();
         win.primary = primary_ticks;
+        win.fec = fec_heals;
         win.late_drops = late_drops;
         win.live_edge_plc = live_edge_ticks;
-        if has_wire_loss {
+        if has_gap_plc {
             win.record_plc_event(false);
         }
+        let raw_fec = u64::from(fec_heals) + u64::from(u32::from(has_gap_plc));
+        let raw_plc = u64::from(u32::from(has_gap_plc));
+        let has_wire_loss = has_gap_plc || raw_fec >= 2;
         let fec = win.close();
 
-        if !has_wire_loss {
-            assert!(fec == 0);
-            assert!(win.last_permille() == 0);
-            assert!(win.last_true_loss_permille() == 0);
-            assert!(win.elevated_loss_windows() == 0);
+        let folded_live = if has_wire_loss { u64::from(live_edge_ticks) } else { 0 };
+        let expected_fec = raw_fec + folded_live;
+        let denom = (u64::from(primary_ticks) + expected_fec).max(1);
+        let wire_expected = ((expected_fec * 1000) / denom).min(1000) as u16;
+        let plc_denom = (u64::from(primary_ticks) + raw_fec.max(raw_plc)).max(1);
+        let expected_true_loss = ((raw_plc * 1000) / plc_denom).min(1000) as u16;
+        let late_denom = (u64::from(primary_ticks) + expected_fec + u64::from(late_drops)).max(1);
+        let expected_late = ((u64::from(late_drops) * 1000) / late_denom).min(1000) as u16;
+        let expected_permille = if has_wire_loss && folded_live > 0 && late_drops > 0 {
+            let legacy_plc_plus_live = (((raw_plc + folded_live) * 1000) / denom).min(1000) as u16;
+            wire_expected
+                .max(legacy_plc_plus_live.saturating_add(expected_late))
+                .min(1000)
         } else {
-            let expected_fec = 1u64 + u64::from(live_edge_ticks);
-            let denom = (u64::from(primary_ticks) + expected_fec).max(1);
-            let wire_expected = ((expected_fec * 1000) / denom).min(1000) as u16;
-            let expected_true_loss = (1000u64 / (u64::from(primary_ticks) + 1)).min(1000) as u16;
-            let late_denom = (u64::from(primary_ticks) + expected_fec + u64::from(late_drops)).max(1);
-            let expected_late = ((u64::from(late_drops) * 1000) / late_denom).min(1000) as u16;
-            let expected_permille = if live_edge_ticks > 0 && late_drops > 0 {
-                wire_expected
-                    .max(wire_expected.saturating_add(expected_late))
-                    .min(1000)
-            } else {
-                wire_expected
-            };
-            assert!(fec == expected_permille);
-            assert!(win.last_permille() == expected_permille);
-            assert!(win.last_true_loss_permille() == expected_true_loss);
+            wire_expected
+        };
+        assert!(fec == expected_permille);
+        assert!(win.last_permille() == expected_permille);
+        assert!(win.last_true_loss_permille() == expected_true_loss);
+        assert!(
+            win.elevated_loss_windows()
+                == u8::from(wire_expected >= LIVE_JUMP_SCAN_SHIELD_MIN_LOSS_PERMILLE)
+        );
+        if !has_gap_plc {
+            assert!(win.last_true_loss_permille() == 0);
         }
 
         // Verify reset() clears live_edge_plc so a subsequent window with wire loss

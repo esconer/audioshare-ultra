@@ -495,4 +495,36 @@ describe("loadReleasesHybrid cache security & freshness (#4, #13)", () => {
       env.restore();
     }
   });
+
+  it("does not resurrect yanked tags from baked snapshot on 304 Not Modified (#7 304 path)", async () => {
+    const expiredCache = JSON.stringify({
+      fetchedAt: Date.now() - 60 * 60 * 1000,
+      etag: '"etag-expired"',
+      releases: [mkRelease({ tagName: "v1.2.0", publishedAt: "2026-12-22T00:00:00Z", body: "" })],
+    });
+    const updates: ReleasesSnapshot[] = [];
+    const env = withMockEnv(expiredCache, (url) => {
+      if (url === "./releases.json") {
+        return new Response(
+          JSON.stringify({
+            generatedAt: "2026-12-20T00:00:00Z",
+            releases: [
+              mkRelease({ tagName: "v1.2.0", publishedAt: "2026-12-22T00:00:00Z", body: "Baked body" }),
+              mkRelease({ tagName: "v1.2.1-yanked", publishedAt: "2026-12-21T00:00:00Z" }),
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      return new Response(null, { status: 304 });
+    });
+    try {
+      await loadReleasesHybrid([], (s) => updates.push(s));
+      expect(updates.map((u) => u.source)).toEqual(["baked", "cache", "live"]);
+      expect(updates[2].releases.map((r) => r.tagName)).toEqual(["v1.2.0"]);
+      expect(updates[2].releases[0].body).toBe("Baked body");
+    } finally {
+      env.restore();
+    }
+  });
 });

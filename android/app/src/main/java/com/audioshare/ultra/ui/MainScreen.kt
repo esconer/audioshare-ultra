@@ -843,7 +843,9 @@ private fun MainScreenContent(
                         }
                         if (!active) {
                             AudioEngineService.resetProtocolMismatchState()
-                            if (!AudioEngineService.isPartyCasting &&
+                            if (!vm.uiState.value.castPhoneInternalAudio &&
+                                !vm.uiState.value.sharePhoneMic &&
+                                !AudioEngineService.isPartyCasting &&
                                 !AudioEngineService.isPartyCastStarting &&
                                 !AudioEngineService.isPhoneMicActive
                             ) {
@@ -910,7 +912,12 @@ private fun MainScreenContent(
     LaunchedEffect(state.isConnected) {
         if (!state.isConnected) {
             AudioEngineService.resetProtocolMismatchState()
-            if (!vm.uiState.value.castPhoneInternalAudio && !vm.uiState.value.sharePhoneMic) {
+            val partyOrMicActive = vm.uiState.value.castPhoneInternalAudio ||
+                vm.uiState.value.sharePhoneMic ||
+                AudioEngineService.isPartyCasting ||
+                AudioEngineService.isPartyCastStarting ||
+                AudioEngineService.isPhoneMicActive
+            if (!partyOrMicActive) {
                 vm.resetTelemetry()
             } else {
                 vm.resetClientTelemetry()
@@ -1048,7 +1055,12 @@ private fun MainScreenContent(
                 vm.uiState.value.sharePhoneMic
             ) {
                 if (vm.uiState.value.isConnected && !AudioEngineService.isStreaming) {
-                    vm.update { it.copy(isConnected = false) }
+                    vm.update {
+                        it.copy(
+                            isConnected = false,
+                            connectAttemptId = it.connectAttemptId + 1
+                        )
+                    }
                 }
                 val pollAttempt = vm.uiState.value.connectAttemptId
                 val filled = withContext(Dispatchers.IO) {
@@ -1298,7 +1310,12 @@ private fun MainScreenContent(
                                 )
                             }
                             AudioEngineService.resetProtocolMismatchState()
-                            if (!vm.uiState.value.castPhoneInternalAudio && !vm.uiState.value.sharePhoneMic) {
+                            val partyOrMicActive = vm.uiState.value.castPhoneInternalAudio ||
+                                vm.uiState.value.sharePhoneMic ||
+                                AudioEngineService.isPartyCasting ||
+                                AudioEngineService.isPartyCastStarting ||
+                                AudioEngineService.isPhoneMicActive
+                            if (!partyOrMicActive) {
                                 vm.resetTelemetry()
                             } else {
                                 vm.resetClientTelemetry()
@@ -2049,7 +2066,12 @@ private fun MainScreenContent(
                 // Stop failing auth stream on dismiss so watchdog/poller does not re-open in a loop
                 if (stopFailingStream) {
                     AudioEngineService.resetProtocolMismatchState()
-                    if (!vm.uiState.value.castPhoneInternalAudio && !vm.uiState.value.sharePhoneMic) {
+                    val partyOrMicActive = vm.uiState.value.castPhoneInternalAudio ||
+                        vm.uiState.value.sharePhoneMic ||
+                        AudioEngineService.isPartyCasting ||
+                        AudioEngineService.isPartyCastStarting ||
+                        AudioEngineService.isPhoneMicActive
+                    if (!partyOrMicActive) {
                         vm.resetTelemetry()
                     } else {
                         vm.resetClientTelemetry()

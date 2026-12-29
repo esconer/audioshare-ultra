@@ -182,10 +182,10 @@ Common flags: `--list`, `--preset <ID>` / `--scenario <ID>`, `--codec <MODE>`, `
 
 ## 7. Workspace Test & Formal Verification Commands
 
-The workspace contains **`1,339` tests** (`1,316` default + `23` `#[ignore]`: `20` microbenches in `audioshare-protocol`, `1` microbench in `audioshare-client-engine`, and `2` long stress simulations in `audioshare-sim-tests`) plus **`77` `#[cfg(kani)]` formal verification harnesses** (`41` in `protocol`, `15` in `host-engine`, `19` in `client-engine`, `2` in `android-jni`):
+The workspace contains **`1,345` tests** (`1,322` default + `23` `#[ignore]`: `20` microbenches in `audioshare-protocol`, `1` microbench in `audioshare-client-engine`, and `2` long stress simulations in `audioshare-sim-tests`) plus **`77` `#[cfg(kani)]` formal verification harnesses** (`41` in `protocol`, `15` in `host-engine`, `19` in `client-engine`, `2` in `android-jni`):
 
 ```bash
-# Run all 1,316 default workspace tests
+# Run all 1,322 default workspace tests
 cargo test --workspace
 
 # Run all 20 sim-test integration suites + unit tests + 2 long #[ignore] stress sims (133 crate tests)

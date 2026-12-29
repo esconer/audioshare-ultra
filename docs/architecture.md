@@ -65,7 +65,7 @@ Both the Desktop RX client and Android JNI engine share `RxCore`:
 
 ## 4. Verification, Formal Proofs & Simulation Architecture
 
-- **Workspace Test Suite (`1,339` total: `1,316` default + `23` `#[ignore]`):**
+- **Workspace Test Suite (`1,345` total: `1,322` default + `23` `#[ignore]`):**
   - `audioshare-protocol`: `358` default (`343` lib + `9` `property_bug_regressions` + `4` `swarm_w1_regression` + `2` `swarm_w2_regression`) + `20` `#[ignore]` microbenches (`378`)
   - `audioshare-host-engine`: `329` (`328` lib + `1` `zero_alloc_hotpath`)
   - `audioshare-client-engine`: `233` default (`232` lib + `1` `zero_alloc_rx_hotpath`) + `1` `#[ignore]` microbench (`234`)
