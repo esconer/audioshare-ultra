@@ -23,8 +23,74 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build:
+  check-release:
     if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    outputs:
+      should_deploy: ${{ steps.gate.outputs.should_deploy }}
+    steps:
+      - name: Skip Pages deploy on CI-only release dispatches
+        id: gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_EVENT: ${{ github.event.workflow_run.event }}
+          RUN_STARTED_AT: ${{ github.event.workflow_run.run_started_at }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          if [ "$EVENT_NAME" != "workflow_run" ] || [ "$RUN_EVENT" != "workflow_dispatch" ]; then
+            echo "should_deploy=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          python3 - <<'PY'
+          import datetime, json, os, urllib.request
+
+          def parse_iso(s):
+              return datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
+
+          repo = os.environ["REPO"]
+          token = os.environ["GITHUB_TOKEN"]
+          started = parse_iso(os.environ["RUN_STARTED_AT"])
+          url = f"https://api.github.com/repos/{repo}/releases?per_page=10"
+          req = urllib.request.Request(
+              url,
+              headers={
+                  "Accept": "application/vnd.github+json",
+                  "Authorization": f"Bearer {token}",
+                  "User-Agent": "audioshare-ultra-pages-gate",
+              },
+          )
+          published = False
+          try:
+              with urllib.request.urlopen(req, timeout=15) as resp:
+                  releases = json.loads(resp.read().decode("utf-8"))
+              for rel in releases:
+                  if rel.get("draft"):
+                      continue
+                  pub = rel.get("published_at")
+                  if pub and parse_iso(pub) >= started:
+                      published = True
+                      break
+                  for asset in rel.get("assets", []):
+                      upd = asset.get("updated_at")
+                      if upd and parse_iso(upd) >= started:
+                          published = True
+                          break
+                  if published:
+                      break
+          except Exception as exc:
+              print(f"Release gate API check failed ({exc}); proceeding with deploy.")
+              published = True
+
+          out = os.environ["GITHUB_OUTPUT"]
+          with open(out, "a", encoding="utf-8") as f:
+              f.write(f"should_deploy={'true' if published else 'false'}\n")
+          print(f"workflow_dispatch release published during run: {published}")
+          PY
+
+  build:
+    needs: check-release
+    if: needs.check-release.outputs.should_deploy == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository

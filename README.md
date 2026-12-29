@@ -37,7 +37,7 @@
 </table>
 
 <p align="center">
-  <sub>An open-source alternative to <strong>SoundWire</strong>, <strong>AudioRelay</strong>, and <strong>WO Mic</strong> — built in pure Rust for gaming, movies, Discord, OBS Studio, Zoom, and hi-fi listening.</sub>
+  <sub>An open-source alternative to <strong>SoundWire</strong>, <strong>AudioRelay</strong>, and <strong>WO Mic</strong> — built in pure Rust for gaming, movies, Discord, OBS Studio, Zoom, and lossless music.</sub>
 </p>
 
 ---

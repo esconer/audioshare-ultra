@@ -67,8 +67,8 @@ Both the Desktop RX client and Android JNI engine share `RxCore`:
 
 - **Workspace Test Suite (`1,345` total: `1,322` default + `23` `#[ignore]`):**
   - `audioshare-protocol`: `358` default (`343` lib + `9` `property_bug_regressions` + `4` `swarm_w1_regression` + `2` `swarm_w2_regression`) + `20` `#[ignore]` microbenches (`378`)
-  - `audioshare-host-engine`: `329` (`328` lib + `1` `zero_alloc_hotpath`)
-  - `audioshare-client-engine`: `233` default (`232` lib + `1` `zero_alloc_rx_hotpath`) + `1` `#[ignore]` microbench (`234`)
+  - `audioshare-host-engine`: `330` (`329` lib + `1` `zero_alloc_hotpath`)
+  - `audioshare-client-engine`: `238` default (`237` lib + `1` `zero_alloc_rx_hotpath`) + `1` `#[ignore]` microbench (`239`)
   - `audioshare-desktop-gui`: `129`
   - `audioshare-android-jni`: `100`
   - `audioshare-cli`: `36`
