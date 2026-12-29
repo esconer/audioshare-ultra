@@ -260,7 +260,7 @@ Browse the [Documentation Hub](docs/README.md) or jump straight to a guide:
 > **Protocol Compatibility (`wire v3`):** All `v1.1+`, `v1.2+`, and `v1.3+` releases share **`wire v3`** (`0xA5` / `ASULCTR3`) with forward-compatible `ASULCAP1` capability negotiation (`v1.2+`). Mixing with legacy `v1.0.x` (`wire v2`, `0xA4` / `ASULCTR2`) peers triggers an automatic protocol-mismatch banner.
 
 - **Audio & Transport Engine:** Zero-lookahead reversible Mid-Side + adaptive `0/1/2`-order causal LPC (16/24-bit lossless) with stateless **LPC-RED** recovery, pure-Rust **Opus RLD** (`opus-rs` `0.1.42`, native `2.5 / 5.0 / 10.0 ms` frames up to **510 kbps**, `LowPower(5)` / `Balanced(8)` / `HighQuality(10)` complexity tiers), adaptive 2–4 subframe bundling (`0xB3` / `CAP_SUBFRAME_BUNDLE`), **Dual-Tier Per-Transport TX**, Linux/Android `recvmmsg` + `SO_TIMESTAMPNS` / `sendmmsg`, and explicit `aarch64` NEON + `x86_64` AVX2/AVX-512 polyphase sinc / WSOLA / NSQ kernels.
-- **Security & Formal Verification:** Negotiated **`AES-128-GCM`** (`CAP_CIPHER_AES128_GCM`, ~7× faster on AES-NI / ARMv8-CE) with **ChaCha20-Poly1305** fallback, 65,536-round PBKDF2-SHA256, 30-minute session salt rotation, monotonic anti-replay guards (`ASULCTR3` / `ASULBYE1` / PhoneMic), constant-time WebSocket `?token=<hex>` verification (`subtle::ConstantTimeEq`), **1,316 default (`1,339` total) workspace tests**, and **`77` Kani formal verification proofs** (`41` `protocol`, `15` `host-engine`, `19` `client-engine`, `2` `android-jni`).
+- **Security & Formal Verification:** Negotiated **`AES-128-GCM`** (`CAP_CIPHER_AES128_GCM`, ~7× faster on AES-NI / ARMv8-CE) with **ChaCha20-Poly1305** fallback, 65,536-round PBKDF2-SHA256, 30-minute session salt rotation, monotonic anti-replay guards (`ASULCTR3` / `ASULBYE1` / PhoneMic), constant-time WebSocket `?token=<hex>` verification (`subtle::ConstantTimeEq`), **1,322 default (`1,345` total) workspace tests**, and **`77` Kani formal verification proofs** (`41` `protocol`, `15` `host-engine`, `19` `client-engine`, `2` `android-jni`).
 - **Desktop & Android Architecture:** Pure-Rust `egui` (`Studio Console v4` with Carbon-Obsidian Dark & Braun Warm Aluminum Light themes, system tray, Cinema Mode `127.0.0.1:19847/v1/lipsync`, opt-in updater) and Jetpack Compose Android (`minSdk = 26`, `targetSdk = 37`, AAudio Exclusive MMAP + ADPF, Home Widget, Quick Settings Tile, `MediaStyle` lock-screen controls).
 
 <details>
@@ -334,7 +334,7 @@ Requirements:
 cargo build --release -p audioshare-desktop-gui
 cargo build --release -p audioshare-cli
 
-# Full test suite (1,316 default workspace tests + 23 #[ignore] = 1,339 total, including 23 CI quality gates)
+# Full test suite (1,322 default workspace tests + 23 #[ignore] = 1,345 total, including 23 CI quality gates)
 cargo test --release --workspace
 
 # Optional: Kani formal verification harnesses (77 proofs across 4 crates; requires cargo-kani)

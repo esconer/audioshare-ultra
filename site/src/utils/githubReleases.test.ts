@@ -439,4 +439,60 @@ describe("loadReleasesHybrid cache security & freshness (#4, #13)", () => {
       "nightly",
     ]);
   });
+
+  it("does not resurrect yanked tags from baked snapshot during cache TTL or 304 (#7)", async () => {
+    const freshCache = JSON.stringify({
+      fetchedAt: Date.now() - 60_000,
+      etag: '"etag-fresh"',
+      releases: [mkRelease({ tagName: "v1.2.0", publishedAt: "2026-12-22T00:00:00Z", body: "" })],
+    });
+    const updates: ReleasesSnapshot[] = [];
+    const env = withMockEnv(freshCache, (url) => {
+      if (url === "./releases.json") {
+        return new Response(
+          JSON.stringify({
+            generatedAt: "2026-12-20T00:00:00Z",
+            releases: [
+              mkRelease({ tagName: "v1.2.0", publishedAt: "2026-12-22T00:00:00Z", body: "Baked body" }),
+              mkRelease({ tagName: "v1.2.1-yanked", publishedAt: "2026-12-21T00:00:00Z" }),
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      return new Response(null, { status: 304 });
+    });
+    try {
+      await loadReleasesHybrid([], (s) => updates.push(s));
+      expect(updates.map((u) => u.source)).toEqual(["baked", "cache"]);
+      expect(updates[1].releases.map((r) => r.tagName)).toEqual(["v1.2.0"]);
+      expect(updates[1].releases[0].body).toBe("Baked body");
+    } finally {
+      env.restore();
+    }
+  });
+
+  it("ignores unexpected 304 when If-None-Match was not sent (#8) and rejects future-dated cache (#9)", async () => {
+    const futureCache = JSON.stringify({
+      fetchedAt: Date.now() + 60 * 60 * 1000,
+      etag: '"etag-future"',
+      releases: [mkRelease({ tagName: "v9.9.9-future", publishedAt: "2026-12-22T00:00:00Z" })],
+    });
+    const updates: ReleasesSnapshot[] = [];
+    let liveCalled = false;
+    const env = withMockEnv(futureCache, (url) => {
+      if (url === "./releases.json") {
+        return new Response("not found", { status: 404 });
+      }
+      liveCalled = true;
+      return new Response(null, { status: 304 });
+    });
+    try {
+      await loadReleasesHybrid([], (s) => updates.push(s));
+      expect(liveCalled).toBe(true);
+      expect(updates).toEqual([]);
+    } finally {
+      env.restore();
+    }
+  });
 });

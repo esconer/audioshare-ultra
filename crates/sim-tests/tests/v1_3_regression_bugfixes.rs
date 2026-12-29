@@ -145,9 +145,31 @@ fn pure_live_edge_ap_clump_reports_zero_loss_and_does_not_trip_smart_auto() {
         lossy_fec_pm >= SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE,
         "expected combined wire loss + live-edge PLC to stay >= threshold, got {lossy_fec_pm}pm"
     );
+    assert_eq!(
+        lossy.last_true_loss_permille(),
+        0,
+        "pure FEC-healed frames + live-edge stalls with 0 unrecovered gap PLC must report 0 true_loss_permille"
+    );
+
+    // Real unrecovered gap PLC + live-edge stalls: fec_rate escalates SmartAuto while
+    // true_loss_permille truthfully reports only the unrecovered gap PLC fraction.
+    let mut gap_loss = LossWindow::default();
+    for _ in 0..100 {
+        gap_loss.record_primary();
+    }
+    gap_loss.record_plc_event(false);
+    for _ in 0..6 {
+        gap_loss.record_plc_event(true);
+    }
+    let gap_fec_pm = gap_loss.close();
     assert!(
-        lossy.last_true_loss_permille() > 0,
-        "expected non-zero true_loss_permille when real wire loss occurs"
+        gap_fec_pm >= SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE,
+        "expected gap PLC + live-edge stalls to stay >= threshold, got {gap_fec_pm}pm"
+    );
+    assert_eq!(
+        gap_loss.last_true_loss_permille(),
+        9,
+        "expected truthful 1/101 = 9pm true_loss_permille (uninflated by live-edge stalls)"
     );
 }
 

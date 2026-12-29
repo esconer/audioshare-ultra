@@ -37,7 +37,7 @@ async function fetchTextWithTimeout(url: string, headers: Record<string, string>
 }
 
 async function main() {
-  const strict = process.env.CI === "true" || process.argv.includes("--strict");
+  const strict = process.env.CI === "true" || process.env.CI === "1" || process.argv.includes("--strict");
   const token = process.env.GITHUB_TOKEN || process.env.GH_TOKEN || "";
   const headers: Record<string, string> = {
     Accept: "application/vnd.github+json",

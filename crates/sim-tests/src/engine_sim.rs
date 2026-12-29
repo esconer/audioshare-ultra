@@ -2448,6 +2448,7 @@ pub fn run_sim(config: &SimConfig) -> SimOutcome {
     let mut net = NetworkChannel::new(config.transport, bt_active);
     let mut rx = ClientRxState::new(config.out_rate_hz, target_buffer_subframes, bt_active, t0);
     rx.gaming_mode_hard_lock = config.stream_preset.enables_gaming_lock();
+    rx.core.gaming_lock = rx.gaming_mode_hard_lock;
     if config.tx_timestamp_offset_us != 0 {
         // Offset RX by -1.5 s relative to TX so TX and RX wrap u32::MAX at distinct times.
         rx.rx_ts_offset_us = config.tx_timestamp_offset_us.wrapping_sub(1_500_000);

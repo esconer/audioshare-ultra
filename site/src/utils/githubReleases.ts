@@ -8,6 +8,7 @@ export const RELEASES_API_URL = `https://api.github.com/repos/${REPO}/releases?p
 
 const CACHE_KEY = "audioshare_releases_cache_v1";
 const CACHE_TTL_MS = 15 * 60 * 1000;
+const MAX_FUTURE_SKEW_MS = 5 * 60 * 1000;
 
 export interface ReleaseAsset {
   name: string;
@@ -390,7 +391,7 @@ function readCache(): CachedPayload | null {
     const parsed = JSON.parse(raw) as unknown;
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
     const obj = parsed as Record<string, unknown>;
-    if (typeof obj.fetchedAt !== "number" || !Number.isFinite(obj.fetchedAt) || obj.fetchedAt <= 0) {
+    if (typeof obj.fetchedAt !== "number" || !Number.isFinite(obj.fetchedAt) || obj.fetchedAt <= 0 || obj.fetchedAt > Date.now() + MAX_FUTURE_SKEW_MS) {
       return null;
     }
     if (!Array.isArray(obj.releases)) return null;
@@ -442,7 +443,7 @@ export async function loadReleasesHybrid(
   let bakedGeneratedAt = 0;
 
   // 1. Try build-time baked ./releases.json (0 external API calls, works offline on Pages)
-  if (!isLocalDevHost() || location.protocol.startsWith("http")) {
+  if (!isLocalDevHost() || (typeof location !== "undefined" && location.protocol.startsWith("http"))) {
     try {
       const res = await fetch("./releases.json", { signal });
       if (res.ok) {
@@ -488,13 +489,14 @@ export async function loadReleasesHybrid(
     cached = readCache();
     const cacheIsFresher = cached !== null && (bakedGeneratedAt === 0 || cached.fetchedAt > bakedGeneratedAt);
     if (cached && cached.releases.length > 0 && cacheIsFresher) {
-      current = mergeReleases(cached.releases, current);
+      current = enrichAuthoritativeReleases(cached.releases, current);
       onUpdate({
         generatedAt: new Date(cached.fetchedAt).toISOString(),
         source: "cache",
         releases: current,
       });
-      if (Date.now() - cached.fetchedAt < CACHE_TTL_MS) {
+      const cacheAgeMs = Date.now() - cached.fetchedAt;
+      if (cacheAgeMs >= -MAX_FUTURE_SKEW_MS && cacheAgeMs < CACHE_TTL_MS) {
         return;
       }
     }
@@ -511,8 +513,10 @@ export async function loadReleasesHybrid(
     const headers: Record<string, string> = {
       Accept: "application/vnd.github+json",
     };
+    let sentIfNoneMatch = false;
     if (cached?.etag && (bakedGeneratedAt === 0 || cached.fetchedAt > bakedGeneratedAt)) {
       headers["If-None-Match"] = cached.etag;
+      sentIfNoneMatch = true;
     }
 
     const res = await fetch(RELEASES_API_URL, {
@@ -520,7 +524,7 @@ export async function loadReleasesHybrid(
       signal: controller.signal,
     });
 
-    if (res.status === 304 && cached) {
+    if (res.status === 304 && sentIfNoneMatch && cached) {
       const refreshedAt = Date.now();
       writeCache({ ...cached, fetchedAt: refreshedAt });
       onUpdate({

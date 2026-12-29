@@ -194,25 +194,6 @@ pub(crate) fn step_group_delay_hysteresis(
     }
 }
 
-/// Fast-attack / paced-release governor for Smart Auto.
-///
-/// A new loss report above the compression threshold immediately wins and
-/// re-arms the hold window. While the window is open the highest reported
-/// value is kept, so a brief good window cannot step back up to lossless.
-/// After the hold expires the estimate decays by
-/// [`SMART_AUTO_RELEASE_STEP_PERMILLE`] no more than once per
-/// [`SMART_AUTO_RELEASE_INTERVAL`]. The wall-clock gate matters because every
-/// connected client sends its own feedback packet: a per-call subtraction
-/// would make a multi-client session release several times faster than a
-/// single-client one.
-///
-/// On a congested 2.4 GHz link the estimate can flap between lossless and
-/// compressed every few seconds. Every time loss returns within
-/// `SMART_AUTO_RELEASE_REARM_WINDOW` of a release, the hold backs off
-/// (`hold_secs`) 12 -> 36 -> 90 s, so repeated oscillations progressively slow
-/// the codec churn instead of recreating Opus at a fixed 12 s cadence. A long,
-/// uninterrupted sub-threshold stretch (`SMART_AUTO_HOLD_RESET_AFTER`) clears
-/// the back-off back to the base 12 s hold.
 /// Zero-cost monotonic clock abstraction so production runs on `Instant` while
 /// Kani harnesses execute the exact same governor logic on `Duration` offsets
 /// with zero `unsafe` and zero `clock_gettime` FFI calls.
@@ -234,6 +215,25 @@ impl GovernorClock for Duration {
     }
 }
 
+/// Fast-attack / paced-release governor for Smart Auto.
+///
+/// A new loss report above the compression threshold immediately wins and
+/// re-arms the hold window. While the window is open the highest reported
+/// value is kept, so a brief good window cannot step back up to lossless.
+/// After the hold expires the estimate decays by
+/// [`SMART_AUTO_RELEASE_STEP_PERMILLE`] no more than once per
+/// [`SMART_AUTO_RELEASE_INTERVAL`]. The wall-clock gate matters because every
+/// connected client sends its own feedback packet: a per-call subtraction
+/// would make a multi-client session release several times faster than a
+/// single-client one.
+///
+/// On a congested 2.4 GHz link the estimate can flap between lossless and
+/// compressed every few seconds. Every time loss returns within
+/// `SMART_AUTO_RELEASE_REARM_WINDOW` of a release, the hold backs off
+/// (`hold_secs`) 12 -> 36 -> 90 s, so repeated oscillations progressively slow
+/// the codec churn instead of recreating Opus at a fixed 12 s cadence. A long,
+/// uninterrupted sub-threshold stretch (`SMART_AUTO_HOLD_RESET_AFTER`) clears
+/// the back-off back to the base 12 s hold.
 #[derive(Debug)]
 pub(crate) struct LossGovernorGeneric<T> {
     pub(crate) value: u16,

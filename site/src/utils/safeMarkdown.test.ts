@@ -155,6 +155,20 @@ describe("parseReleaseMarkdown", () => {
       text: "```\ninside fence\n```",
     });
   });
+
+  it("terminates without hanging on empty bullets and unicode line separators", () => {
+    const inputs = ["- ", "* ", "  - ", "- a\n- ", "- \u2028", "- \u2029", "- first\u2028- second"];
+    for (const md of inputs) {
+      const blocks = parseReleaseMarkdown(md);
+      expect(Array.isArray(blocks)).toBe(true);
+    }
+    const sepBlocks = parseReleaseMarkdown("- first\u2028- second");
+    expect(sepBlocks.length).toBe(1);
+    expect(sepBlocks[0].kind).toBe("list");
+    if (sepBlocks[0].kind === "list") {
+      expect(sepBlocks[0].items.length).toBe(2);
+    }
+  });
 });
 
 describe("classifyReleaseBadges", () => {

@@ -414,6 +414,7 @@ impl RxCore {
         self.clock_anchor.reset();
         self.clock_pause_tracker.reset();
         self.clear_pll_freeze();
+        self.live_edge_hold_applied_this_stall = false;
     }
 
     /// Prepare stream state immediately before reopening an audio output device.
@@ -626,6 +627,7 @@ impl RxCore {
             }
             self.consecutive_empty_ticks = 0;
             self.last_plc_emit = None;
+            self.live_edge_hold_applied_this_stall = false;
             self.backwards_resync_candidate = None;
             return ResyncDecision::Continue;
         }
@@ -1106,6 +1108,7 @@ impl RxCore {
             self.pre_blackout_scan_shield_active = false;
             self.late_drop_tracker.reset();
             self.last_plc_emit = None;
+            self.live_edge_hold_applied_this_stall = false;
             self.clock_anchor.on_backlog_trim(skipped as f32);
             self.resampler.reset_clock_window();
             self.arm_pll_freeze(now, 150);
@@ -1487,7 +1490,11 @@ impl RxCore {
         raw_subframe: &mut [f32; SUBFRAME_STEREO_SAMPLES],
     ) -> PopDecodeOutcome {
         let missing_delta = self.latest_rx_seq.wrapping_sub(self.next_play_seq) as i16;
-        let eff_cushion = self.effective_cushion_subframes(self.gaming_lock, now);
+        // Use the observed adaptive cushion (still respecting medium_blackout_relock_until)
+        // for the in-flight reordering hold: should_hold_missing_slot only holds when FIFO is
+        // already above plc_emergency_watermark, so clamping this window to the Gaming Lock
+        // target floor forces premature PLC/ADPCM FEC and PLL wind-up on moderate Wi-Fi.
+        let eff_cushion = self.effective_cushion_subframes(false, now);
         let in_flight_wait = in_flight_wait_for_cushion(self.last_pkt_subframe_count, eff_cushion);
         let opus_slot_idx = (self.next_play_seq as usize) & (RING_SLOTS - 1);
         let has_opus_tail = self.config.enable_native_opus_span
@@ -1727,8 +1734,8 @@ impl RxCore {
                         self.live_edge_hold_applied_this_stall = false;
                         if self.scan_shield_until.is_none_or(|u| now >= u)
                             && self.effective_cushion_subframes(self.gaming_lock, now) <= 8.0
+                            && self.clock_anchor.on_live_edge_plc_hold(1.0)
                         {
-                            self.clock_anchor.on_live_edge_plc_hold(1.0);
                             self.live_edge_hold_applied_this_stall = true;
                             self.resampler.reset_clock_window();
                         }

@@ -559,6 +559,7 @@ pub fn replay_trace(records: &[TracePacketRecord], config: &ReplayConfig) -> Rep
 
     let mut rx = ClientRxState::new(config.out_rate_hz, target_buffer_subframes, bt_active, t0);
     rx.gaming_mode_hard_lock = config.gaming;
+    rx.core.gaming_lock = rx.gaming_mode_hard_lock;
     let hal_frames = ((config.hal_period_ms * config.out_rate_hz as f64) / 1000.0)
         .round()
         .max(1.0) as usize;

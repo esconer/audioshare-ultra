@@ -686,7 +686,7 @@ impl ClockSetpointAnchor {
     pub const MAX_LIVE_EDGE_OFFSET_SF: f32 = 2.0;
 
     #[inline]
-    pub fn on_live_edge_plc_hold(&mut self, max_step_sf: f32) {
+    pub fn on_live_edge_plc_hold(&mut self, max_step_sf: f32) -> bool {
         let cur_offset = if self.live_edge_offset_sf.is_finite() {
             self.live_edge_offset_sf.clamp(0.0, Self::MAX_LIVE_EDGE_OFFSET_SF)
         } else {
@@ -694,13 +694,14 @@ impl ClockSetpointAnchor {
         };
         self.live_edge_offset_sf = cur_offset;
         if !max_step_sf.is_finite() || max_step_sf <= 0.0 {
-            return;
+            return false;
         }
         let remaining = (Self::MAX_LIVE_EDGE_OFFSET_SF - cur_offset).max(0.0);
         let step = max_step_sf.min(1.0).min(remaining);
         if step <= 0.0 {
-            return;
+            return false;
         }
+        let mut applied_shift = false;
         if let Some(anchor) = self.anchored {
             let base = if anchor.is_finite() {
                 anchor.clamp(1.0, 200.0)
@@ -713,10 +714,12 @@ impl ClockSetpointAnchor {
                 self.anchored = Some(next);
                 self.live_edge_offset_sf =
                     (cur_offset + applied).clamp(0.0, Self::MAX_LIVE_EDGE_OFFSET_SF);
+                applied_shift = applied > 0.0;
             }
         }
         self.win_obs_sum = 0.0;
         self.win_obs_count = 0;
+        applied_shift
     }
 
     /// Reduce the tracked live-edge PLC offset (and undo the corresponding
@@ -945,10 +948,18 @@ impl LossWindow {
         self.late_drops = self.late_drops.saturating_add(count);
     }
 
-    /// Close the window and return the FEC recovery rate in permille.
+    /// Close the window and return the FEC recovery / congestion rate in permille.
+    ///
+    /// `last_true_loss_permille` strictly reports real unrecovered gap PLC
+    /// (`self.plc`) and is never inflated by live-edge starvation stalls or
+    /// FEC-healed frames. `last_permille` folds `live_edge_plc` only when
+    /// genuine multi-frame wire loss (`self.plc > 0 || self.fec >= 2`) occurs
+    /// in the same window—eliminating the single-FEC-heal amplification cliff—
+    /// while preserving `SmartAuto`'s additive `late_drop` sensitivity during
+    /// real congestion.
     #[inline]
     pub fn close(&mut self) -> u16 {
-        let has_wire_loss = self.fec > 0 || self.plc > 0;
+        let has_wire_loss = self.plc > 0 || self.fec >= 2;
         let live_edge = if has_wire_loss {
             self.live_edge_plc
         } else {
@@ -956,16 +967,28 @@ impl LossWindow {
         };
         let primary = u64::from(self.primary);
         let fec = u64::from(self.fec.saturating_add(live_edge));
-        let plc = u64::from(self.plc.saturating_add(live_edge));
+        let plc = u64::from(self.plc);
         let late_drops = u64::from(self.late_drops);
         let total = (primary + fec).max(1);
-        self.last_permille = ((fec * 1000) / total).min(1000).min(u64::from(u16::MAX)) as u16;
+        let plc_denom = (primary + u64::from(self.fec).max(plc)).max(1);
+        let wire_permille = ((fec * 1000) / total).min(1000).min(u64::from(u16::MAX)) as u16;
         self.last_true_loss_permille =
-            ((plc * 1000) / total).min(1000).min(u64::from(u16::MAX)) as u16;
+            ((plc * 1000) / plc_denom).min(1000).min(u64::from(u16::MAX)) as u16;
         let late_denom = (primary + fec + late_drops).max(1);
         self.last_late_drop_permille =
             ((late_drops * 1000) / late_denom).min(1000).min(u64::from(u16::MAX)) as u16;
-        if self.last_permille >= LIVE_JUMP_SCAN_SHIELD_MIN_LOSS_PERMILLE {
+        let legacy_plc_plus_live_and_late =
+            if has_wire_loss && live_edge > 0 && self.late_drops > 0 {
+                let legacy_plc_plus_live = ((u64::from(self.plc.saturating_add(live_edge))
+                    * 1000)
+                    / total)
+                    .min(1000) as u16;
+                legacy_plc_plus_live.saturating_add(self.last_late_drop_permille)
+            } else {
+                0
+            };
+        self.last_permille = wire_permille.max(legacy_plc_plus_live_and_late).min(1000);
+        if wire_permille >= LIVE_JUMP_SCAN_SHIELD_MIN_LOSS_PERMILLE {
             self.elevated_loss_windows = self.elevated_loss_windows.saturating_add(1);
         } else {
             self.elevated_loss_windows = 0;
@@ -2354,10 +2377,20 @@ mod kani_proofs {
         } else {
             let expected_fec = 1u64 + u64::from(live_edge_ticks);
             let denom = (u64::from(primary_ticks) + expected_fec).max(1);
-            let expected = ((expected_fec * 1000) / denom).min(1000) as u16;
-            assert!(fec == expected);
-            assert!(win.last_permille() == expected);
-            assert!(win.last_true_loss_permille() == expected);
+            let wire_expected = ((expected_fec * 1000) / denom).min(1000) as u16;
+            let expected_true_loss = (1000u64 / (u64::from(primary_ticks) + 1)).min(1000) as u16;
+            let late_denom = (u64::from(primary_ticks) + expected_fec + u64::from(late_drops)).max(1);
+            let expected_late = ((u64::from(late_drops) * 1000) / late_denom).min(1000) as u16;
+            let expected_permille = if live_edge_ticks > 0 && late_drops > 0 {
+                wire_expected
+                    .max(wire_expected.saturating_add(expected_late))
+                    .min(1000)
+            } else {
+                wire_expected
+            };
+            assert!(fec == expected_permille);
+            assert!(win.last_permille() == expected_permille);
+            assert!(win.last_true_loss_permille() == expected_true_loss);
         }
 
         // Verify reset() clears live_edge_plc so a subsequent window with wire loss
@@ -2400,10 +2433,23 @@ mod w8_4_tests {
         };
         let rate = win.close();
         // has_wire_loss is true because plc > 0 even with fec == 0.
-        // fec = 0 + 2 = 2, plc = 1 + 2 = 3, total = 10 + 2 = 12.
+        // fec_rate folds live_edge: (0 + 2) / (10 + 2) = 166‰.
+        // true_loss_permille stays strictly pure gap PLC: 1 / (10 + 1) = 90‰.
         assert_eq!(rate, 166);
         assert_eq!(win.last_permille(), 166);
-        assert_eq!(win.last_true_loss_permille(), 250);
+        assert_eq!(win.last_true_loss_permille(), 90);
+
+        // Single FEC heal + live-edge clump stalls must NOT amplify into SmartAuto hold.
+        let mut single_fec = LossWindow {
+            primary: 200,
+            fec: 1,
+            plc: 0,
+            live_edge_plc: 16,
+            ..Default::default()
+        };
+        assert_eq!(single_fec.close(), 4);
+        assert_eq!(single_fec.last_permille(), 4);
+        assert_eq!(single_fec.last_true_loss_permille(), 0);
 
         // Pure live-edge stall (plc == 0 && fec == 0) must still be excluded.
         let mut pure = LossWindow {

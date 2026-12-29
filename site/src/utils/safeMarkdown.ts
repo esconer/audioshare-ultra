@@ -149,7 +149,7 @@ export function parseInlineMarkdown(input: string): MarkdownInline[] {
 }
 
 export function parseReleaseMarkdown(markdown: string): MarkdownBlock[] {
-  const normalized = markdown.replace(/\r\n?/g, "\n");
+  const normalized = markdown.replace(/\r\n?|[\u2028\u2029]/g, "\n");
   const lines = normalized.split("\n");
   const blocks: MarkdownBlock[] = [];
 
@@ -192,17 +192,19 @@ export function parseReleaseMarkdown(markdown: string): MarkdownBlock[] {
       continue;
     }
 
-    // Bullet list (- or *, including nested indented bullets)
-    if (/^\s*[-*]\s+/.test(line)) {
+    // Bullet list (- or *, including nested indented bullets with non-whitespace content)
+    if (/^\s*[-*]\s+\S/.test(line)) {
       const items: MarkdownInline[][] = [];
       while (i < lines.length) {
-        const itemMatch = /^\s*[-*]\s+(.+)$/.exec(lines[i]);
+        const itemMatch = /^\s*[-*]\s+(\S.*)$/.exec(lines[i]);
         if (!itemMatch) break;
         items.push(parseInlineMarkdown(itemMatch[1].trim()));
         i++;
       }
       if (items.length > 0) {
         blocks.push({ kind: "list", items });
+      } else {
+        i++;
       }
       continue;
     }
@@ -215,7 +217,7 @@ export function parseReleaseMarkdown(markdown: string): MarkdownBlock[] {
         !cur ||
         /^`{3,}/.test(cur) ||
         /^#{1,4}\s+/.test(cur) ||
-        /^\s*[-*]\s+/.test(lines[i]) ||
+        /^\s*[-*]\s+\S/.test(lines[i]) ||
         /^---+$/.test(cur)
       ) {
         break;
@@ -228,6 +230,8 @@ export function parseReleaseMarkdown(markdown: string): MarkdownBlock[] {
         kind: "paragraph",
         inlines: parseInlineMarkdown(paraLines.join(" ")),
       });
+    } else {
+      i++;
     }
   }
 
