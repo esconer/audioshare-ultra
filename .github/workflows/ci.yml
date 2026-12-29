@@ -83,9 +83,9 @@ jobs:
         with:
           gradle-version: "9.6.0"
 
-      - name: Compile Android Debug Kotlin
+      - name: Compile Android Debug Kotlin & Run Unit Tests
         working-directory: ./android
-        run: gradle :app:compileDebugKotlin --no-daemon
+        run: gradle :app:compileDebugKotlin :app:testDebugUnitTest --no-daemon
 
   arm64-dsp-benchmark:
     name: ARM64 DSP Benchmark (v1.4 NEON Sizing)
