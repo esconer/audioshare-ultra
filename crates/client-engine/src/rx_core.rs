@@ -337,7 +337,9 @@ pub struct RxCore {
     pub usb_clean_boot: bool,
     pub last_pkt_subframe_count: u8,
     pub smaller_pkt_run: u8,
+    pub usb_sf1_burst_cur: u8,
     pub usb_sf1_burst_pkts: u8,
+    pub usb_sf1_burst_below_ticks: u16,
     pub jitter_estimate_us: f32,
 
     pub scan_shield_until: Option<Instant>,
@@ -421,7 +423,9 @@ impl RxCore {
             usb_clean_boot: config.usb_link,
             last_pkt_subframe_count: 1,
             smaller_pkt_run: 0,
+            usb_sf1_burst_cur: 1,
             usb_sf1_burst_pkts: 1,
+            usb_sf1_burst_below_ticks: 0,
             jitter_estimate_us: config.initial_jitter_estimate_us,
 
             scan_shield_until: None,
@@ -485,13 +489,22 @@ impl RxCore {
         self.last_observed_ring_underruns = 0;
     }
 
+    /// Clear USB packet inter-arrival timestamp and burst-latch state.
+    #[inline]
+    fn clear_usb_packet_timing(&mut self) {
+        self.last_usb_packet_instant = None;
+        self.usb_sf1_burst_cur = 1;
+        self.usb_sf1_burst_pkts = 1;
+        self.usb_sf1_burst_below_ticks = 0;
+    }
+
     /// Finish resetting RX state after an output device reopen completes.
     /// Returns whether an active stream was reset (so caller can drain stale UDP).
     pub fn finish_output_reopen(&mut self) -> bool {
         self.clock_anchor.reset();
         self.clock_pause_tracker.reset();
         self.clear_pll_freeze();
-        self.last_usb_packet_instant = None;
+        self.clear_usb_packet_timing();
         self.loss_window.reset();
         self.owd_tracker.reset();
         self.live_edge_hold_applied_this_stall = false;
@@ -537,7 +550,7 @@ impl RxCore {
                 self.medium_blackout_relock_cooldown_until = None;
                 self.pre_blackout_scan_shield_active = false;
                 self.last_audio_rx_instant = None;
-                self.last_usb_packet_instant = None;
+                self.clear_usb_packet_timing();
                 self.last_plc_emit = None;
                 self.owd_tracker.reset();
             }
@@ -546,8 +559,7 @@ impl RxCore {
 
         self.server_dtx_silent = true;
         self.last_audio_rx_instant = None;
-        self.last_usb_packet_instant = None;
-        self.usb_sf1_burst_pkts = 1;
+        self.clear_usb_packet_timing();
         self.scan_shield_until = None;
         self.scan_shield_subframes = 0.0;
         self.scan_shield_clean_windows = 0;
@@ -586,7 +598,9 @@ impl RxCore {
             subframe_count,
         );
         if !self.usb_link || self.last_pkt_subframe_count != 1 {
+            self.usb_sf1_burst_cur = 1;
             self.usb_sf1_burst_pkts = 1;
+            self.usb_sf1_burst_below_ticks = 0;
         }
     }
 
@@ -782,7 +796,7 @@ impl RxCore {
         self.owd_tracker.reset();
         self.late_drop_tracker.reset();
         self.last_audio_rx_instant = None;
-        self.last_usb_packet_instant = None;
+        self.clear_usb_packet_timing();
         self.opus_decoder = None;
         self.opus_tail.clear();
         self.last_played_codec_mode = None;
@@ -832,18 +846,32 @@ impl RxCore {
             let stall = gap.is_some_and(|d| d > usb_gap_threshold);
             if self.last_pkt_subframe_count == 1 {
                 if gap.is_some_and(|d| d < Duration::from_micros(1_500)) {
-                    self.usb_sf1_burst_pkts = self.usb_sf1_burst_pkts.saturating_add(1).min(4);
+                    self.usb_sf1_burst_cur = self.usb_sf1_burst_cur.saturating_add(1).min(4);
                 } else {
-                    self.usb_sf1_burst_pkts = 1;
+                    self.usb_sf1_burst_cur = 1;
+                }
+                if self.usb_sf1_burst_cur > self.usb_sf1_burst_pkts {
+                    self.usb_sf1_burst_pkts = self.usb_sf1_burst_cur;
+                    self.usb_sf1_burst_below_ticks = 0;
+                } else if self.usb_sf1_burst_cur < self.usb_sf1_burst_pkts {
+                    self.usb_sf1_burst_below_ticks =
+                        self.usb_sf1_burst_below_ticks.saturating_add(1);
+                    if self.usb_sf1_burst_below_ticks >= 200 {
+                        self.usb_sf1_burst_pkts = self.usb_sf1_burst_pkts.saturating_sub(1).max(1);
+                        self.usb_sf1_burst_below_ticks = 0;
+                    }
+                } else {
+                    self.usb_sf1_burst_below_ticks = 0;
                 }
             } else {
+                self.usb_sf1_burst_cur = 1;
                 self.usb_sf1_burst_pkts = 1;
+                self.usb_sf1_burst_below_ticks = 0;
             }
             self.last_usb_packet_instant = Some(now);
             stall
         } else {
-            self.last_usb_packet_instant = None;
-            self.usb_sf1_burst_pkts = 1;
+            self.clear_usb_packet_timing();
             false
         };
         if !apply_per_packet_cushion {
@@ -900,10 +928,11 @@ impl RxCore {
             } else {
                 raw_spike_us >= self.config.non_bt_short_pkt_spike_shield_us
             };
+        let mut shield_armed = false;
         if spike_triggers_shield {
             let was_unarmed = self.scan_shield_until.is_none_or(|u| now >= u);
             let prev_sf = self.scan_shield_subframes;
-            let shield_armed = update_scan_shield(
+            shield_armed = update_scan_shield(
                 bt_now,
                 self.last_pkt_subframe_count,
                 ((raw_spike_us / 2500.0).ceil() as u16).max(20),
@@ -921,17 +950,33 @@ impl RxCore {
                 }
             }
         }
+        let hal_extra = if bt_now {
+            0.0
+        } else {
+            (hal_floor_now - 6.0).max(0.0)
+        };
         let normal_ceiling = if self.usb_link {
             wifi_ceiling
         } else {
-            base_wifi_ceiling(bt_now, self.last_pkt_subframe_count).max(self.initial_wifi_floor)
+            (base_wifi_ceiling(bt_now, self.last_pkt_subframe_count) + hal_extra)
+                .max(self.initial_wifi_floor)
         };
-        let extend_hold = should_extend_cushion_hold(
-            self.adaptive_wifi_subframes,
-            spike_floor,
-            normal_ceiling,
-            raw_spike_us,
-        ) || (!self.usb_link && self.loss_window.last_permille() > 0 && raw_spike_us >= 18_000.0);
+        let raw_spike_sf = if raw_spike_us.is_finite() {
+            (raw_spike_us / 2500.0 + 1.0 + hal_burst_sf.max(0.0)).max(spike_floor)
+        } else {
+            spike_floor
+        };
+        let extend_hold = shield_armed
+            || should_extend_cushion_hold(
+                self.adaptive_wifi_subframes,
+                raw_spike_sf,
+                normal_ceiling,
+                raw_spike_us,
+            )
+            || (!self.usb_link
+                && self.loss_window.last_permille() > 0
+                && raw_spike_us.is_finite()
+                && raw_spike_us >= 18_000.0);
         if extend_hold {
             if !self.usb_link {
                 self.clean_recovery_windows = 0;
@@ -1022,6 +1067,7 @@ impl RxCore {
         } else {
             self.config.non_bt_short_pkt_spike_shield_us
         };
+        let mut shield_armed = false;
         let mut shield_newly_armed = false;
         let mut armed_sf = 0.0f32;
         if !self.usb_link && raw_arrival_spike_us >= threshold {
@@ -1036,6 +1082,7 @@ impl RxCore {
                 &mut self.scan_shield_until,
                 &mut self.scan_shield_subframes,
             ) {
+                shield_armed = true;
                 self.scan_shield_clean_windows = 0;
                 self.adaptive_wifi_subframes =
                     self.adaptive_wifi_subframes.max(self.scan_shield_subframes);
@@ -1047,19 +1094,34 @@ impl RxCore {
                 }
             }
         }
+        let hal_floor_now = hal_burst_sf + hal_margin_sf;
+        let hal_extra = if bt_now {
+            0.0
+        } else {
+            (hal_floor_now - 6.0).max(0.0)
+        };
         let normal_ceiling = if self.usb_link {
             ceiling
         } else {
-            base_wifi_ceiling(bt_now, self.last_pkt_subframe_count).max(self.initial_wifi_floor)
+            (base_wifi_ceiling(bt_now, self.last_pkt_subframe_count) + hal_extra)
+                .max(self.initial_wifi_floor)
         };
-        let extend_hold = should_extend_cushion_hold(
-            self.adaptive_wifi_subframes,
-            spike_floor,
-            normal_ceiling,
-            raw_arrival_spike_us,
-        ) || (!self.usb_link
-            && self.loss_window.last_permille() > 0
-            && raw_arrival_spike_us >= 18_000.0);
+        let raw_spike_sf = if raw_arrival_spike_us.is_finite() {
+            (raw_arrival_spike_us / 2500.0 + 1.0 + hal_burst_sf.max(0.0)).max(spike_floor)
+        } else {
+            spike_floor
+        };
+        let extend_hold = shield_armed
+            || should_extend_cushion_hold(
+                self.adaptive_wifi_subframes,
+                raw_spike_sf,
+                normal_ceiling,
+                raw_arrival_spike_us,
+            )
+            || (!self.usb_link
+                && self.loss_window.last_permille() > 0
+                && raw_arrival_spike_us.is_finite()
+                && raw_arrival_spike_us >= 18_000.0);
         if extend_hold {
             if !self.usb_link {
                 self.clean_recovery_windows = 0;
@@ -1480,7 +1542,7 @@ impl RxCore {
     /// and a prior link's freeze window never leaks onto the new transport.
     #[inline]
     pub(crate) fn on_udp_rebind(&mut self) {
-        self.last_usb_packet_instant = None;
+        self.clear_usb_packet_timing();
         self.clear_pll_freeze();
     }
 
@@ -1973,7 +2035,7 @@ impl RxCore {
         self.medium_blackout_relock_until = None;
         self.pre_blackout_scan_shield_active = false;
         self.last_audio_rx_instant = None;
-        self.last_usb_packet_instant = None;
+        self.clear_usb_packet_timing();
         self.last_plc_emit = None;
         self.last_played_codec_mode = None;
         self.opus_tail.clear();
@@ -2959,9 +3021,36 @@ mod store_opus_primary_guard_tests {
         assert!(should_extend_cushion_hold(36.0, 10.0, 36.0, 20_000.0));
         assert!(should_extend_cushion_hold(38.0, 10.0, 36.0, 20_000.0));
 
-        // Above normal ceiling (latched scan-shield zone): only true when spike threatens cushion.
+        // Above normal ceiling (latched scan-shield zone): capped 41sf spike misses 64sf cushion,
+        // while uncapped 150ms demand (150_000/2500 + 1.0 + hal = 61.0 + hal) extends hold.
         assert!(!should_extend_cushion_hold(64.0, 20.0, 36.0, 25_000.0));
-        assert!(should_extend_cushion_hold(64.0, 60.0, 36.0, 150_000.0));
+        assert!(!should_extend_cushion_hold(64.0, 41.0, 36.0, 150_000.0));
+        assert!(should_extend_cushion_hold(64.0, 61.0, 36.0, 150_000.0));
+
+        // Non-BT large-HAL (e.g. Dolby ~26.7ms => hal_burst_sf=10.68, hal_floor_now=12.68):
+        // normal_ceiling includes hal_extra=(12.68-6.0)=6.68, extending hold in the elevated band.
+        let t0 = Instant::now();
+        let mut rx = RxCore::new(RxCoreConfig::production(4.0, false), 48_000, t0);
+        rx.usb_link = false;
+        rx.last_pkt_subframe_count = 4;
+        rx.adaptive_wifi_subframes = 41.0;
+        rx.clean_recovery_windows = 12;
+        rx.cushion_hold_until = t0;
+        let t1 = t0 + Duration::from_secs(1);
+        let _ = rx.apply_batch_arrival_spike(25_000.0, false, 10.68, 2.0, t1);
+        assert_eq!(rx.clean_recovery_windows, 0);
+        assert!(rx.cushion_hold_until > t1);
+
+        // Uncapped 150ms spike in 64sf scan-shield zone extends hold & resets clean_recovery_windows.
+        rx.adaptive_wifi_subframes = 64.0;
+        rx.scan_shield_subframes = 64.0;
+        rx.scan_shield_until = Some(t1 + Duration::from_secs(10));
+        rx.clean_recovery_windows = 7;
+        rx.cushion_hold_until = t1;
+        let t2 = t1 + Duration::from_secs(1);
+        let _ = rx.apply_batch_arrival_spike(150_000.0, false, 1.0, 1.0, t2);
+        assert_eq!(rx.clean_recovery_windows, 0);
+        assert!(rx.cushion_hold_until > t2);
     }
 
     #[test]
@@ -2996,11 +3085,37 @@ mod store_opus_primary_guard_tests {
             let t = t0 + Duration::from_micros(i * 500);
             let _ = rx.observe_packet_timing((i * 500) as u32, (i * 2500) as u32, true, false, 1.0, t, false);
         }
+        assert_eq!(rx.usb_sf1_burst_cur, 4);
         assert_eq!(rx.usb_sf1_burst_pkts, 4);
-        // Gap >= 1.5 ms resets burst counter to 1.
-        let t_gap = t0 + Duration::from_micros(4 * 500 + 2_000);
-        let _ = rx.observe_packet_timing(4_000, 12_500, true, false, 1.0, t_gap, false);
+
+        // Single gap >= 1.5 ms resets instantaneous cur to 1, but keeps latched pkts at 4
+        // so alternating bursts never oscillate the clock setpoint.
+        let mut t = t0 + Duration::from_micros(4 * 500 + 2_000);
+        let _ = rx.observe_packet_timing(4_000, 12_500, true, false, 1.0, t, false);
+        assert_eq!(rx.usb_sf1_burst_cur, 1);
+        assert_eq!(rx.usb_sf1_burst_pkts, 4);
+
+        // Sustained non-burst packets step down by 1 only after 200 consecutive below-latch packets.
+        for i in 1..200u64 {
+            t += Duration::from_micros(2_500);
+            let _ = rx.observe_packet_timing(
+                (4_000 + i * 2_500) as u32,
+                (12_500 + i * 2_500) as u32,
+                true,
+                false,
+                1.0,
+                t,
+                false,
+            );
+        }
+        assert_eq!(rx.usb_sf1_burst_pkts, 3);
+
+        // clear_usb_packet_timing resets instant, cur, latch, and below-ticks counter.
+        rx.clear_usb_packet_timing();
+        assert_eq!(rx.last_usb_packet_instant, None);
+        assert_eq!(rx.usb_sf1_burst_cur, 1);
         assert_eq!(rx.usb_sf1_burst_pkts, 1);
+        assert_eq!(rx.usb_sf1_burst_below_ticks, 0);
     }
 }
 
@@ -3010,6 +3125,29 @@ mod kani_pll_freeze_proofs {
     use super::{
         effective_bundle_mean_sf, should_extend_cushion_hold, should_trigger_backwards_resync,
     };
+
+    #[kani::proof]
+    fn kani_should_extend_cushion_hold_bounds_and_non_finite() {
+        let adaptive: f32 = kani::any();
+        let spike_floor: f32 = kani::any();
+        let ceiling: f32 = kani::any();
+        let raw_spike_us: f32 = kani::any();
+
+        let extend = should_extend_cushion_hold(adaptive, spike_floor, ceiling, raw_spike_us);
+        if !(raw_spike_us.is_finite()
+            && adaptive.is_finite()
+            && spike_floor.is_finite()
+            && ceiling.is_finite())
+        {
+            assert!(!extend);
+        } else if raw_spike_us < 18_000.0 {
+            assert!(!extend);
+        } else if adaptive <= ceiling + 2.0 {
+            assert!(extend);
+        } else {
+            assert!(extend == (spike_floor + 4.0 >= adaptive));
+        }
+    }
 
     #[kani::proof]
     fn kani_should_extend_cushion_hold_bounds() {

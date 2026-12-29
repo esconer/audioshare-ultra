@@ -7873,3 +7873,43 @@ fn t05_apply_dtx_heartbeat_zeros_clock_drift_ppm() {
     );
 }
 
+#[test]
+fn backwards_resync_non_empty_fifo_requires_streak_3_after_silence() {
+    let t0 = Instant::now();
+    let mut rx = RxCore::new(RxCoreConfig::production(10.0, false), 48_000, t0);
+    rx.stream_initialized = true;
+    rx.next_play_seq = 500;
+    rx.latest_rx_seq = 500;
+    rx.consecutive_empty_ticks = 0;
+    rx.last_audio_rx_instant = Some(t0);
+
+    // Push enough stereo samples so fifo_now_sf > 0 (2.5 ms @ 48 kHz = 120 frames = 240 samples).
+    let pcm = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+    assert!(rx.burst_fifo.push_samples(&pcm) > 0);
+    assert!(rx.fifo_subframes() >= 1.0);
+
+    // Before 500 ms silence elapsed, even 3 backwards packets must DropLate.
+    let t_early = t0 + Duration::from_millis(100);
+    for seq in [10u16, 12, 14] {
+        assert!(matches!(
+            rx.evaluate_packet_resync(seq, 2, 0, seq, t_early),
+            rx_core::ResyncDecision::DropLate
+        ));
+    }
+
+    // After >= 500 ms silence with non-empty FIFO, streak 1 and 2 drop late, streak 3 resyncs.
+    rx.backwards_resync_candidate = None;
+    let t_silent = t0 + Duration::from_millis(600);
+    assert!(matches!(
+        rx.evaluate_packet_resync(20, 2, 0, 20, t_silent),
+        rx_core::ResyncDecision::DropLate
+    ));
+    assert!(matches!(
+        rx.evaluate_packet_resync(22, 2, 0, 22, t_silent),
+        rx_core::ResyncDecision::DropLate
+    ));
+    assert!(matches!(
+        rx.evaluate_packet_resync(24, 2, 0, 24, t_silent),
+        rx_core::ResyncDecision::Resynced { .. }
+    ));
+}
