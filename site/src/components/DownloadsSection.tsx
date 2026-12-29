@@ -72,7 +72,7 @@ export function DownloadsSection(props: DownloadsSectionProps) {
   );
   const hasEmptyAssets = createMemo(() => {
     const rel = activeRelease();
-    return rel !== null && rel.assets.length === 0;
+    return rel === null || rel.assets.length === 0;
   });
 
   const resolvedCommands = createMemo(() => {

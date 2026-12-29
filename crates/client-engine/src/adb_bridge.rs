@@ -10,6 +10,16 @@ pub(crate) const ADB_TCP_RECONNECT_INTERVAL: Duration = Duration::from_millis(40
 /// sustained failure so the supervisor never polls indefinitely at 400 ms.
 pub(crate) const ADB_TCP_RECONNECT_MAX_INTERVAL: Duration = Duration::from_millis(10_000);
 
+/// Minimum healthy session duration that resets reconnect backoff even when the
+/// host sent zero frames (e.g., muted / DTX idle period), without resetting on
+/// immediate-EOF spin loops.
+pub(crate) const ADB_HEALTHY_SESSION_MIN_DURATION: Duration = Duration::from_secs(5);
+
+#[inline]
+pub(crate) fn should_reset_adb_backoff(exchanged_frame: bool, session_duration: Duration) -> bool {
+    exchanged_frame || session_duration >= ADB_HEALTHY_SESSION_MIN_DURATION
+}
+
 /// Creates the bounded exponential backoff state machine used by
 /// [`AdbTcpClientBridge`]'s supervisor loop (400 ms doubling up to 10 s).
 #[inline]
@@ -423,6 +433,7 @@ impl AdbTcpClientBridge {
                     // One TCP session: two short-lived I/O threads. Either
                     // side ending the session (EOF/error) drops `session_alive`
                     // so the supervisor can join them and reconnect.
+                    let session_started = Instant::now();
                     let session_alive = Arc::new(AtomicBool::new(true));
                     let exchanged_frame = Arc::new(AtomicBool::new(false));
                     let alive_in = Arc::clone(&session_alive);
@@ -540,8 +551,13 @@ impl AdbTcpClientBridge {
                         let _ = udp_base.send_to(&[], local_udp_addr);
                         let _ = h.join();
                     }
-                    // Reset backoff only when the peer delivered at least one valid frame.
-                    if exchanged_frame.load(Ordering::Acquire) {
+                    // Reset backoff when the peer delivered at least one valid frame, or
+                    // when the session stayed open long enough to prove it was healthy
+                    // (e.g., host DTX/mute idle) rather than an immediate-EOF spin loop.
+                    if should_reset_adb_backoff(
+                        exchanged_frame.load(Ordering::Acquire),
+                        session_started.elapsed(),
+                    ) {
                         reconnect_backoff.reset();
                     }
                     next_connect = Instant::now() + reconnect_backoff.next_delay();
@@ -685,5 +701,23 @@ mod tests {
             gap2 > gap1 + Duration::from_millis(150),
             "second reconnect gap must exceed first (gap1={gap1:?}, gap2={gap2:?})"
         );
+    }
+
+    #[test]
+    fn test_should_reset_adb_backoff_on_frame_or_healthy_idle_duration() {
+        assert!(!should_reset_adb_backoff(false, Duration::from_millis(0)));
+        assert!(!should_reset_adb_backoff(
+            false,
+            ADB_HEALTHY_SESSION_MIN_DURATION - Duration::from_millis(1)
+        ));
+        assert!(should_reset_adb_backoff(true, Duration::from_millis(1)));
+        assert!(should_reset_adb_backoff(
+            false,
+            ADB_HEALTHY_SESSION_MIN_DURATION
+        ));
+        assert!(should_reset_adb_backoff(
+            false,
+            ADB_HEALTHY_SESSION_MIN_DURATION + Duration::from_secs(10)
+        ));
     }
 }

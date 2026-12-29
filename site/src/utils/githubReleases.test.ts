@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import {
+  compareReleasesDesc,
   formatReleaseDate,
   loadReleasesHybrid,
   lookupSha256,
@@ -378,5 +379,64 @@ describe("loadReleasesHybrid cache security & freshness (#4, #13)", () => {
     } finally {
       env.restore();
     }
+  });
+
+  it("promotes source to live on 304 Not Modified and protects baked snapshots missing generatedAt", async () => {
+    const expiredCache = JSON.stringify({
+      fetchedAt: Date.now() - 60 * 60 * 1000,
+      etag: '"etag-123"',
+      releases: [mkRelease({ tagName: "v1.2.0", publishedAt: "2026-12-22T00:00:00Z" })],
+    });
+    const updates: ReleasesSnapshot[] = [];
+    const env = withMockEnv(expiredCache, (url) => {
+      if (url === "./releases.json") {
+        return new Response("not found", { status: 404 });
+      }
+      return new Response(null, { status: 304 });
+    });
+    try {
+      await loadReleasesHybrid([], (s) => updates.push(s));
+      expect(updates.map((u) => u.source)).toEqual(["cache", "live"]);
+    } finally {
+      env.restore();
+    }
+
+    const oldCache = JSON.stringify({
+      fetchedAt: Date.parse("2026-12-20T00:00:00Z"),
+      releases: [mkRelease({ tagName: "v9.9.9-stale", publishedAt: "2026-12-20T00:00:00Z" })],
+    });
+    const updates2: ReleasesSnapshot[] = [];
+    const env2 = withMockEnv(oldCache, (url) => {
+      if (url === "./releases.json") {
+        return new Response(
+          JSON.stringify({
+            releases: [mkRelease({ tagName: "v1.2.0", publishedAt: "2026-12-25T00:00:00Z" })],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      return new Response("rate limited", { status: 403 });
+    });
+    try {
+      await loadReleasesHybrid([], (s) => updates2.push(s));
+      expect(updates2.map((u) => u.source)).toEqual(["baked"]);
+      expect(updates2[0].releases.map((r) => r.tagName)).toEqual(["v1.2.0"]);
+    } finally {
+      env2.restore();
+    }
+  });
+
+  it("maintains strict weak ordering across mixed SemVer and non-SemVer tags", () => {
+    const a = mkRelease({ tagName: "v2.0.0", publishedAt: "2026-01-01T00:00:00Z" });
+    const b = mkRelease({ tagName: "nightly", publishedAt: "2026-06-01T00:00:00Z" });
+    const c = mkRelease({ tagName: "v1.0.0", publishedAt: "2026-12-01T00:00:00Z" });
+    expect(compareReleasesDesc(a, c)).toBeLessThan(0);
+    expect(compareReleasesDesc(c, b)).toBeLessThan(0);
+    expect(compareReleasesDesc(a, b)).toBeLessThan(0);
+    expect([b, c, a].sort(compareReleasesDesc).map((r) => r.tagName)).toEqual([
+      "v2.0.0",
+      "v1.0.0",
+      "nightly",
+    ]);
   });
 });

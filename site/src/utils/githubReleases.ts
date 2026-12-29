@@ -162,8 +162,14 @@ export function compareReleasesDesc(a: ReleaseRecord, b: ReleaseRecord): number 
   if (sa && sb) {
     const diff = compareSemverAsc(sb, sa);
     if (diff !== 0) return diff;
+  } else if (sa && !sb) {
+    return -1;
+  } else if (!sa && sb) {
+    return 1;
   }
-  return parseTimestamp(b.publishedAt) - parseTimestamp(a.publishedAt);
+  const timeDiff = parseTimestamp(b.publishedAt) - parseTimestamp(a.publishedAt);
+  if (timeDiff !== 0) return timeDiff;
+  return b.tagName.localeCompare(a.tagName);
 }
 
 function normalizeSha256Map(rawSha: unknown): Record<string, string> {
@@ -449,6 +455,12 @@ export async function loadReleasesHybrid(
         }
         const baked = normalizeBakedSnapshot(rawJson);
         if (baked.length > 0) {
+          if (bakedGeneratedAt === 0) {
+            bakedGeneratedAt = baked.reduce(
+              (max, r) => Math.max(max, parseTimestamp(r.publishedAt)),
+              0
+            );
+          }
           current = mergeReleases(baked, fallback);
           onUpdate({
             generatedAt:
@@ -509,7 +521,13 @@ export async function loadReleasesHybrid(
     });
 
     if (res.status === 304 && cached) {
-      writeCache({ ...cached, fetchedAt: Date.now() });
+      const refreshedAt = Date.now();
+      writeCache({ ...cached, fetchedAt: refreshedAt });
+      onUpdate({
+        generatedAt: new Date(refreshedAt).toISOString(),
+        source: "live",
+        releases: current,
+      });
       return;
     }
     if (!res.ok) return;

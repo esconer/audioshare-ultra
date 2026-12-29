@@ -24,13 +24,19 @@ const GITHUB_ALLOWED_HOSTS = new Set([
   "esconer.github.io",
 ]);
 
+const REPO_SCOPED_HOSTS = new Set(["github.com", "raw.githubusercontent.com"]);
+const ALLOWED_REPO_PATH = "/esconer/audioshare-ultra";
+
 export function toSafeHttpsUrl(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
   if (!trimmed) return null;
   try {
     const parsed = new URL(trimmed);
-    return parsed.protocol === "https:" ? parsed.href : null;
+    if (parsed.protocol !== "https:" || parsed.username || parsed.password) {
+      return null;
+    }
+    return parsed.href;
   } catch {
     return null;
   }
@@ -41,7 +47,17 @@ export function toSafeGitHubHttpsUrl(raw: unknown): string | null {
   if (!safe) return null;
   try {
     const parsed = new URL(safe);
-    return GITHUB_ALLOWED_HOSTS.has(parsed.hostname.toLowerCase()) ? parsed.href : null;
+    const host = parsed.hostname.toLowerCase();
+    if (!GITHUB_ALLOWED_HOSTS.has(host) || parsed.port !== "") {
+      return null;
+    }
+    if (REPO_SCOPED_HOSTS.has(host)) {
+      const lowerPath = parsed.pathname.toLowerCase();
+      if (lowerPath !== ALLOWED_REPO_PATH && !lowerPath.startsWith(`${ALLOWED_REPO_PATH}/`)) {
+        return null;
+      }
+    }
+    return parsed.href;
   } catch {
     return null;
   }

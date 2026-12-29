@@ -45,12 +45,18 @@ describe("toSafeGitHubHttpsUrl", () => {
     );
   });
 
-  it("rejects non-allowlisted hosts, spoofed suffixes, and non-https schemes", () => {
+  it("rejects non-allowlisted hosts, spoofed suffixes, userinfo, foreign repos, and non-https schemes", () => {
     expect(toSafeGitHubHttpsUrl("https://evil.example.com/app.apk")).toBeNull();
     expect(toSafeGitHubHttpsUrl("https://evilgithub.com/app.apk")).toBeNull();
     expect(toSafeGitHubHttpsUrl("https://api.github.com/repos/esconer/audioshare-ultra/releases/assets/1")).toBeNull();
     expect(toSafeGitHubHttpsUrl("javascript:alert(1)")).toBeNull();
     expect(toSafeGitHubHttpsUrl("http://github.com/esconer/audioshare-ultra")).toBeNull();
+    expect(toSafeGitHubHttpsUrl("https://user:pass@github.com/esconer/audioshare-ultra/releases/tag/v1.2.0")).toBeNull();
+    expect(toSafeHttpsUrl("https://user@github.com/esconer/audioshare-ultra")).toBeNull();
+    expect(toSafeGitHubHttpsUrl("https://github.com/attacker/evil/releases/download/v1.0.0/payload.exe")).toBeNull();
+    expect(toSafeGitHubHttpsUrl("https://github.com/esconer/audioshare-ultra-fake/releases/tag/v1.0.0")).toBeNull();
+    expect(toSafeGitHubHttpsUrl("https://raw.githubusercontent.com/attacker/evil/main/payload.sh")).toBeNull();
+    expect(toSafeGitHubHttpsUrl("https://github.com:8443/esconer/audioshare-ultra")).toBeNull();
   });
 });
 

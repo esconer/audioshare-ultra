@@ -150,7 +150,7 @@ export function ChangelogSection(props: ChangelogSectionProps) {
 
   const syncLabel = createMemo(() => {
     if (props.source() === "live") return "SYNCED LIVE · GITHUB RELEASES";
-    if (props.source() === "cache") return "CACHED · REFRESHING FROM GITHUB";
+    if (props.source() === "cache") return "CACHED · SYNCED WITH GITHUB";
     if (props.source() === "baked") return "SNAPSHOT · AUTO-UPDATED ON RELEASE";
     return "CURATED CHANGELOG · AUTO-SYNCS ONLINE";
   });

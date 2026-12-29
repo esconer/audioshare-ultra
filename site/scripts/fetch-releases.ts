@@ -123,6 +123,16 @@ async function main() {
     });
   }
 
+  if (releases.length === 0) {
+    const msg = "[fetch-releases] No valid published releases found; skipping snapshot.";
+    if (strict) {
+      console.error(msg);
+      process.exit(1);
+    }
+    console.warn(msg);
+    return;
+  }
+
   mkdirSync(resolve(import.meta.dir, "../public"), { recursive: true });
   writeFileSync(
     OUTPUT_PATH,

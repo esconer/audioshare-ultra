@@ -29,8 +29,7 @@ fn is_bt_token(tok: &str) -> bool {
     false
 }
 
-fn is_non_usb_wireless_or_cellular(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
+fn is_non_usb_wireless_or_cellular_lower(lower: &str) -> bool {
     if lower.contains("wi-fi")
         || lower.contains("wifi")
         || lower.contains("wireless")
@@ -40,19 +39,18 @@ fn is_non_usb_wireless_or_cellular(text: &str) -> bool {
         || lower.contains("wwan")
         || lower.contains("modem")
         || lower.contains("bnep")
+        || lower.contains("mbim")
+        || lower.contains("qmi")
+        || lower.contains("rmnet")
     {
         return true;
     }
     lower
         .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|tok| tok == "lte" || tok == "5g" || is_bt_token(tok))
+        .any(|tok| matches!(tok, "lte" | "5g" | "4g" | "3g") || is_bt_token(tok))
 }
 
-fn matches_usb_interface_token(text: &str) -> bool {
-    if is_non_usb_wireless_or_cellular(text) {
-        return false;
-    }
-    let lower = text.to_ascii_lowercase();
+fn matches_usb_interface_token_lower(lower: &str) -> bool {
     lower.contains("rndis")
         || lower.contains("remote ndis")
         || lower.contains("usb")
@@ -68,14 +66,24 @@ fn matches_usb_interface_token(text: &str) -> bool {
 /// matches a USB tethering identifier (`rndis`, `remote ndis`, `usb`, `ncm`,
 /// `android`, `gadget`, `cdc`, `enx*`, or `enp*u*`), excluding wireless/Wi-Fi,
 /// Bluetooth, and cellular adapters (`wi-fi`, `wifi`, `wireless`, `802.11`,
-/// `wlan`, `bluetooth`, `wwan`, `lte`, `5g`, `modem`, `bnep`, or token `bt`).
+/// `wlan`, `bluetooth`, `wwan`, `modem`, `bnep`, `mbim`, `qmi`, `rmnet`, or
+/// tokens `lte`, `5g`, `4g`, `3g`, `bt*`).
 pub(crate) fn is_usb_interface_name_or_desc(name: &str, description: Option<&str>) -> bool {
-    if is_non_usb_wireless_or_cellular(name)
-        || description.is_some_and(is_non_usb_wireless_or_cellular)
+    let name_lower = name.to_ascii_lowercase();
+    if is_non_usb_wireless_or_cellular_lower(&name_lower) {
+        return false;
+    }
+    let desc_lower = description.map(str::to_ascii_lowercase);
+    if desc_lower
+        .as_deref()
+        .is_some_and(is_non_usb_wireless_or_cellular_lower)
     {
         return false;
     }
-    matches_usb_interface_token(name) || description.is_some_and(matches_usb_interface_token)
+    matches_usb_interface_token_lower(&name_lower)
+        || desc_lower
+            .as_deref()
+            .is_some_and(matches_usb_interface_token_lower)
 }
 
 /// True for kernel gadget names (`usb0`, `rndis0`, `ncm0`), Windows-style
@@ -100,12 +108,22 @@ pub(crate) fn is_usb_interface_candidate(
     description: Option<&str>,
     ipv4: std::net::Ipv4Addr,
 ) -> bool {
-    if is_non_usb_wireless_or_cellular(name)
-        || description.is_some_and(is_non_usb_wireless_or_cellular)
+    let name_lower = name.to_ascii_lowercase();
+    if is_non_usb_wireless_or_cellular_lower(&name_lower) {
+        return false;
+    }
+    let desc_lower = description.map(str::to_ascii_lowercase);
+    if desc_lower
+        .as_deref()
+        .is_some_and(is_non_usb_wireless_or_cellular_lower)
     {
         return false;
     }
-    is_usb_interface_name_or_desc(name, description) || ipv4.octets()[..3] == [192, 168, 42]
+    matches_usb_interface_token_lower(&name_lower)
+        || desc_lower
+            .as_deref()
+            .is_some_and(matches_usb_interface_token_lower)
+        || ipv4.octets()[..3] == [192, 168, 42]
 }
 
 /// Maps each UP adapter's IPv4 address to its hardware `Description` string.
@@ -981,6 +999,11 @@ mod tests {
             ("Ethernet 3", Some("USB LTE Modem")),
             ("enp0s20f0u1", Some("Qualcomm Snapdragon 5G Modem")),
             ("wlan0", Some("Remote NDIS Compatible Device")),
+            ("Ethernet 4", Some("Generic Mobile Broadband MBIM USB Adapter")),
+            ("usb0", Some("Qualcomm QMI USB Network Adapter")),
+            ("rmnet0", Some("Android USB Network")),
+            ("Ethernet 5", Some("USB 4G Dongle")),
+            ("Ethernet 6", Some("3G USB Stick")),
         ];
 
         for (name, desc) in mixed_cases {
@@ -1005,6 +1028,8 @@ mod tests {
             ("Ethernet 2", Some("Realtek USB GbE Family Controller")),
             ("Ethernet 3", Some("USB 2.5GbE Ethernet")),
             ("Ethernet 4", Some("USB 5GbE Ethernet Adapter")),
+            ("Ethernet 5", Some("USB 4GbE Ethernet Adapter")),
+            ("Ethernet 6", Some("USB 3GbE Network Adapter")),
         ] {
             assert!(
                 is_usb_interface_name_or_desc(name, desc),
