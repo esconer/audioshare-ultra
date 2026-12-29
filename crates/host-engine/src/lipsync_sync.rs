@@ -424,8 +424,13 @@ pub const fn recommended_buffer_floor_ms_adaptive(
     } else {
         with_jitter
     };
-    if widened > MAX_CINEMA_ADAPTIVE_FLOOR_MS {
+    let cap = if base_floor_ms > MAX_CINEMA_ADAPTIVE_FLOOR_MS {
+        base_floor_ms
+    } else {
         MAX_CINEMA_ADAPTIVE_FLOOR_MS
+    };
+    if widened > cap {
+        cap
     } else {
         widened
     }
@@ -842,15 +847,14 @@ mod kani_proofs {
             // Interactive/gaming guarantee: 0 ms extra latency when cinema sync is inactive.
             assert_eq!(out, base_floor_ms);
         } else {
+            let cap = MAX_CINEMA_ADAPTIVE_FLOOR_MS.max(base_floor_ms);
+            assert!(out >= base_floor_ms);
             assert!(out >= CINEMA_BUFFER_FLOOR_MS);
-            assert!(out <= MAX_CINEMA_ADAPTIVE_FLOOR_MS);
-            if base_floor_ms <= MAX_CINEMA_ADAPTIVE_FLOOR_MS {
-                assert!(out >= base_floor_ms);
-            }
+            assert!(out <= cap);
             let expected = base_floor_ms
                 .saturating_add(jitter_p95_ms)
                 .max(CINEMA_BUFFER_FLOOR_MS)
-                .min(MAX_CINEMA_ADAPTIVE_FLOOR_MS);
+                .min(cap);
             assert_eq!(out, expected);
         }
     }
@@ -1033,14 +1037,13 @@ mod tests {
                 recommended_buffer_floor_ms_adaptive(100, 200, true),
                 MAX_CINEMA_ADAPTIVE_FLOOR_MS
             );
+            // Existing base floor above 250 ms is preserved (never shrunk by Cinema Mode).
             assert_eq!(
                 recommended_buffer_floor_ms_adaptive(u16::MAX, u16::MAX, true),
-                MAX_CINEMA_ADAPTIVE_FLOOR_MS
+                u16::MAX
             );
-            assert_eq!(
-                recommended_buffer_floor_ms_adaptive(300, 0, true),
-                MAX_CINEMA_ADAPTIVE_FLOOR_MS
-            );
+            assert_eq!(recommended_buffer_floor_ms_adaptive(300, 0, true), 300);
+            assert_eq!(recommended_buffer_floor_ms_adaptive(300, 80, true), 300);
         }
 
         #[test]
