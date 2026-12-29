@@ -1322,6 +1322,11 @@ pub const DEEP_CUSHION_TRIM_THRESHOLD_SUBFRAMES: f32 = 48.0;
 pub const DEEP_CUSHION_TRIM_HIGH_LOSS_PERMILLE: u16 = 150;
 
 /// Returns `(margin_sf, trigger_extra_sf)` for `trim_post_stall_backlog_with_hal_and_loss`.
+///
+/// For low/zero-loss (`!high_loss`) `pkt_subframes >= 4` framing (e.g. `opus_160k sf=4`),
+/// widens `trigger_extra` by `+pkt` subframes while keeping `keep_margin` at `max_over`
+/// so transient Wi-Fi AP clump flushes are absorbed without firing premature `BacklogTrim`
+/// skips or leaving permanent post-trim latency behind.
 #[inline]
 pub fn post_stall_trim_slack_for_loss(
     target_buf: f32,
@@ -1336,6 +1341,8 @@ pub fn post_stall_trim_slack_for_loss(
         let keep_margin = (max_over - pkt.max(4.0)).max(hal_burst_sf);
         let trigger_extra = (trigger_ceiling - keep_margin).max(3.0);
         (keep_margin, trigger_extra)
+    } else if !high_loss && pkt_subframes >= 4 {
+        (max_over, 3.0 + pkt)
     } else {
         (max_over, 3.0)
     }
@@ -2551,6 +2558,65 @@ mod w8_4_tests {
     }
 
     #[test]
+    fn post_stall_trim_slack_for_loss_absorbs_clean_sf4_clumps() {
+        // Low-loss sf=4 widens trigger_extra by +pkt (3.0 -> 7.0) while preserving keep_margin.
+        assert_eq!(post_stall_trim_slack_for_loss(36.0, 4, 0.8, false), (10.0, 7.0));
+        assert_eq!(post_stall_trim_slack_for_loss(60.0, 4, 0.8, false), (10.0, 7.0));
+        // Low-loss sf < 4 keeps exact legacy (max_over, 3.0) hysteresis untouched.
+        assert_eq!(post_stall_trim_slack_for_loss(36.0, 1, 0.8, false), (6.0, 3.0));
+        assert_eq!(post_stall_trim_slack_for_loss(36.0, 2, 0.8, false), (6.0, 3.0));
+        // High-loss sf=4 below deep threshold stays at legacy (10.0, 3.0).
+        assert_eq!(post_stall_trim_slack_for_loss(36.0, 4, 0.8, true), (10.0, 3.0));
+
+        // 0%-loss sf=4 clump flush with total=51.8 sf (5.8 sf above target+max_over=46.0)
+        // must NOT trigger BacklogTrim under low loss, but still trims under high loss.
+        let mut next_play_clean = 100u16;
+        let mut net_clean = 15.0f32;
+        assert!(!trim_post_stall_backlog_with_hal_and_loss(
+            151,
+            &mut next_play_clean,
+            &mut net_clean,
+            36.8,
+            36.0,
+            4,
+            0.8,
+            0,
+        ));
+        assert_eq!(next_play_clean, 100);
+
+        let mut next_play_lossy = 100u16;
+        let mut net_lossy = 15.0f32;
+        assert!(trim_post_stall_backlog_with_hal_and_loss(
+            151,
+            &mut next_play_lossy,
+            &mut net_lossy,
+            36.8,
+            36.0,
+            4,
+            0.8,
+            DEEP_CUSHION_TRIM_HIGH_LOSS_PERMILLE,
+        ));
+        assert_eq!(next_play_lossy, 143);
+        assert_eq!(net_lossy, 9.0);
+
+        // Genuine stall above low-loss ceiling (36 + 10 + 7 = 53 sf) still trims back to
+        // legacy target + max_over = 46 sf (no permanent latency bloat).
+        let mut next_play_stall = 100u16;
+        let mut net_stall = 20.0f32;
+        assert!(trim_post_stall_backlog_with_hal_and_loss(
+            156,
+            &mut next_play_stall,
+            &mut net_stall,
+            36.8,
+            36.0,
+            4,
+            0.8,
+            0,
+        ));
+        assert_eq!(net_stall, 9.0);
+    }
+
+    #[test]
     fn scan_shield_escalation_requires_rx_silence() {
         // Active random loss: consecutive_empty_ticks climbs past 48 while packets still arrive.
         assert!(!should_escalate_scan_shield(
@@ -2853,12 +2919,22 @@ mod kani_exp_audio_peak {
         assert!(trigger_extra.is_finite());
         assert!(keep_margin >= hal_burst_sf);
         assert!(trigger_extra >= 3.0);
+        assert!(trigger_extra <= 3.0 + pkt.max(4.0) + 1e-3);
         assert!(keep_margin + trigger_extra >= max_over + 3.0 - 1e-3);
 
         if !high_loss || target_buf < DEEP_CUSHION_TRIM_THRESHOLD_SUBFRAMES {
             assert!(keep_margin == max_over);
-            assert!(trigger_extra == 3.0);
+            if !high_loss && pkt_subframes >= 4 {
+                assert!(trigger_extra == 3.0 + pkt);
+            } else {
+                assert!(trigger_extra == 3.0);
+            }
         }
+        kani::cover!(!high_loss && pkt_subframes >= 4, "low-loss sf>=4 clump slack");
+        kani::cover!(
+            high_loss && target_buf >= DEEP_CUSHION_TRIM_THRESHOLD_SUBFRAMES,
+            "high-loss deep cushion trim"
+        );
     }
 
     #[cfg(target_arch = "x86_64")]
