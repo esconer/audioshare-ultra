@@ -3025,14 +3025,14 @@ fn test_smart_auto_probe_gate_fast_collapse_suppresses_pair_fec_and_bt_guard() {
     assert_eq!(gate.fast_collapses, 1);
     assert!(gate.lockout_until.is_none());
 
-    // Holding Lossless cleanly >= 15 s resets `fast_collapses` and restores `pair_fec`.
+    // Holding Lossless cleanly >= 60 s resets `fast_collapses` and restores `pair_fec`.
     let t2 = base + Duration::from_secs(60);
     assert!(!gate.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, t2));
     assert!(gate.should_suppress_pair_fec());
     assert!(!gate.observe_tx_mode(
         CodecMode::StudioLosslessLpc,
         0,
-        t2 + Duration::from_secs(15),
+        t2 + Duration::from_secs(60),
     ));
     assert_eq!(gate.fast_collapses, 0);
     assert!(!gate.should_suppress_pair_fec());
@@ -3052,18 +3052,18 @@ fn test_smart_auto_probe_gate_catches_4s_collapse_and_preserves_count_under_15s(
     ));
     assert_eq!(gate.fast_collapses, 1);
 
-    // A 10 s stint (< 15 s reset threshold) that still collapses must NOT wipe fast_collapses.
+    // A 30 s stint (>= 25 s fast window, < 60 s reset threshold) that still collapses must NOT wipe fast_collapses.
     let t2 = base + Duration::from_secs(30);
     assert!(!gate.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, t2));
     assert!(!gate.observe_tx_mode(
         CodecMode::OpusRld,
         80,
-        t2 + Duration::from_secs(10),
+        t2 + Duration::from_secs(30),
     ));
     assert_eq!(gate.fast_collapses, 1);
 
-    // Next fast collapse (< 5 s) engages the 300 s Lossless lockout.
-    let t3 = base + Duration::from_secs(60);
+    // Next fast collapse (< 25 s) engages the 300 s Lossless lockout.
+    let t3 = base + Duration::from_secs(80);
     assert!(!gate.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, t3));
     assert!(gate.observe_tx_mode(
         CodecMode::OpusRld,
@@ -3094,9 +3094,9 @@ fn test_smart_auto_probe_gate_two_fast_collapses_engage_300s_lockout() {
     assert_eq!(gate.fast_collapses, 1);
     assert!(gate.lockout_until.is_none());
 
-    // Wait 12 s hold + 15 s dwell -> re-enter Lossless.
-    let t_reenter = t_c1 + Duration::from_secs(28);
-    for step in 1..=28 {
+    // Wait 12 s hold + 30 s progressive backoff dwell -> re-enter Lossless.
+    let t_reenter = t_c1 + Duration::from_secs(43);
+    for step in 1..=43 {
         update_smart_auto_governor(
             0,
             QualityProfile::SmartAuto,
