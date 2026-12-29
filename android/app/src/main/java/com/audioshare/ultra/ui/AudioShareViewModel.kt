@@ -996,11 +996,20 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun hasStaleTelemetry(): Boolean =
+        _telemetry.value != TelemetrySnapshot() ||
+            _vuState.value != TelemetryVuState() ||
+            _latencyHistory.value.isNotEmpty() ||
+            _uiState.value.wireProtocolMismatch ||
+            telemetryThrottleGate.hasState() ||
+            hostSyncTracker.hasState()
+
     fun resetTelemetry() {
         _telemetry.value = TelemetrySnapshot()
         _vuState.value = TelemetryVuState()
         _latencyHistory.value = emptyList()
         telemetryThrottleGate.reset()
+        hostSyncTracker.reset()
         if (_uiState.value.wireProtocolMismatch) {
             _uiState.update { it.copy(wireProtocolMismatch = false) }
         }
@@ -1011,10 +1020,10 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
      * - Updates [vuState] immediately on every tick so VU meters stay smooth at 16 Hz.
      * - Propagates discrete state changes immediately into [uiState] and [telemetry].
      * - Throttles pure numeric telemetry readouts and [latencyHistory] sparkline
-     *   samples to ~3 Hz ([TELEMETRY_READOUT_INTERVAL_MS] = 330 ms).
+     *   samples to ~2.78 Hz (effective 360 ms under 60 ms ticks; threshold
+     *   [TELEMETRY_READOUT_INTERVAL_MS] = 330 ms).
      */
-    private var lastAppliedHostStateRev: Long = 0L
-    private var wasConnectedForHostSync: Boolean = false
+    private val hostSyncTracker = HostSyncStateTracker()
 
     fun updateTelemetry(
         raw: LongArray,
@@ -1032,19 +1041,13 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
         val btDetected = snap.btMs > 0L
         val mismatch = snap.wireProtocolMismatch
         val isConnectedNow = _uiState.value.isConnected
-        val justConnected = isConnectedNow && !wasConnectedForHostSync
-        wasConnectedForHostSync = isConnectedNow
         val hostPacked = snap.hostSyncedStatePacked
-        if (!isConnectedNow || hostPacked == 0L) {
-            lastAppliedHostStateRev = 0L
-        }
-        val hostRev = (hostPacked ushr 16) and 0xFFFFL
-        val applyHostState = isConnectedNow &&
-            hostRev != 0L &&
-            hostRev != lastAppliedHostStateRev
-        if (applyHostState) {
-            lastAppliedHostStateRev = hostRev
-        }
+        val hostSync = hostSyncTracker.evaluate(
+            isConnectedNow = isConnectedNow,
+            hostSyncedStatePacked = hostPacked
+        )
+        val justConnected = hostSync.justConnected
+        val applyHostState = hostSync.applyHostState
 
         val discreteState = TelemetryDiscreteState(
             isConnected = isConnectedNow,
@@ -1054,7 +1057,7 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
             prebufferReady = snap.prebufferReady != 0L,
             btActive = btDetected,
             wireProtocolMismatch = mismatch,
-            authRejected = snap.authErrors > 5L,
+            authRejected = snap.authErrors > AUTH_ERROR_WARNING_THRESHOLD,
             hostSilentAlert = snap.hostSilenceSec >= 3L,
             partyPeers = (snap.partyPacked and 0xFFL).toInt(),
             partyCodec = (snap.partyPacked ushr 8) and 0xFFL,

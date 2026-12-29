@@ -754,7 +754,7 @@ private fun LiveTopStatusBar(
             .map {
                 TopStatusBarSlice(
                     estimatedLatencyTenthsMs = it.estimatedLatencyTenthsMs,
-                    authRejected = it.authErrors > 5L,
+                    authRejected = it.authErrors > AUTH_ERROR_WARNING_THRESHOLD,
                     hostSilent = it.hostSilenceSec >= 3L
                 )
             }
@@ -763,7 +763,7 @@ private fun LiveTopStatusBar(
         initial = telemetryFlow.value.let {
             TopStatusBarSlice(
                 estimatedLatencyTenthsMs = it.estimatedLatencyTenthsMs,
-                authRejected = it.authErrors > 5L,
+                authRejected = it.authErrors > AUTH_ERROR_WARNING_THRESHOLD,
                 hostSilent = it.hostSilenceSec >= 3L
             )
         }

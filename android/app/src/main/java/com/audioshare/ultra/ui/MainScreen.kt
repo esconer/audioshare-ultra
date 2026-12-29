@@ -840,6 +840,13 @@ private fun MainScreenContent(
                                 lastHandledAuthFailures = 0L
                             )
                         }
+                        if (!active &&
+                            !AudioEngineService.isPartyCasting &&
+                            !AudioEngineService.isPartyCastStarting &&
+                            !AudioEngineService.isPhoneMicActive
+                        ) {
+                            vm.resetTelemetry()
+                        }
                         intent.getStringExtra(AudioEngineService.EXTRA_STREAM_ERROR)?.takeIf { it.isNotBlank() }?.let { err ->
                             scope.launch { snackbarHostState.showSnackbar(err) }
                         }
@@ -894,9 +901,12 @@ private fun MainScreenContent(
         }
     }
 
-    // Reset auth failure state on external disconnect
+    // Reset auth failure & telemetry state on external disconnect
     LaunchedEffect(state.isConnected) {
         if (!state.isConnected) {
+            if (!vm.uiState.value.castPhoneInternalAudio && !vm.uiState.value.sharePhoneMic) {
+                vm.resetTelemetry()
+            }
             vm.update { cur ->
                 val clearAuthSheet = cur.pendingAuthFailureAbort || cur.manualAuthError != null
                 cur.copy(
@@ -949,12 +959,7 @@ private fun MainScreenContent(
                         )
                     }
                 }
-                val currentTelemetry = vm.telemetry.value
-                val currentVu = vm.vuState.value
-                if (!streamingNow && !partyNow && !micNow &&
-                    (currentTelemetry.rxPackets != 0L || currentTelemetry.partyPacked != 0L ||
-                        currentTelemetry.vuPeak != 0L || currentVu.vuPeak != 0L || currentVu.partyVu != 0)
-                ) {
+                if (!streamingNow && !partyNow && !micNow && vm.hasStaleTelemetry()) {
                     vm.resetTelemetry()
                 }
                 val csv = withContext(Dispatchers.IO) {
@@ -1273,6 +1278,9 @@ private fun MainScreenContent(
                                 }
                             )
                             vm.update { it.copy(awaitingConnectResult = false, isConnected = false) }
+                            if (!vm.uiState.value.castPhoneInternalAudio && !vm.uiState.value.sharePhoneMic) {
+                                vm.resetTelemetry()
+                            }
                         },
                         onRequestLocalNetworkPerm = {
                             localNetworkPermLauncher.launch(MainActivity.PERMISSION_ACCESS_LOCAL_NETWORK)
@@ -1550,6 +1558,7 @@ private fun MainScreenContent(
                                     lastHandledAuthFailures = 0L
                                 )
                             }
+                            vm.resetTelemetry()
                         },
                         onToggleMute = {
                             sendServiceAction(
@@ -2014,6 +2023,9 @@ private fun MainScreenContent(
                 }
                 // Stop failing auth stream on dismiss so watchdog/poller does not re-open in a loop
                 if (stopFailingStream) {
+                    if (!vm.uiState.value.castPhoneInternalAudio && !vm.uiState.value.sharePhoneMic) {
+                        vm.resetTelemetry()
+                    }
                     sendServiceAction(
                         context,
                         Intent(context, AudioEngineService::class.java).apply {

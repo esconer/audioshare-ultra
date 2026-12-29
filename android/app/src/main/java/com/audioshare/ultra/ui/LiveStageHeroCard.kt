@@ -264,7 +264,7 @@ private fun TelemetrySnapshot.toHeroCardSlice(): HeroCardTelemetrySlice {
         groupDelayMs = groupDelayMs,
         hostVolumePct = hostVolumePct.coerceIn(0L, 100L),
         prebufferReady = prebufferReady != 0L,
-        authRejected = authErrors > 5L,
+        authRejected = authErrors > AUTH_ERROR_WARNING_THRESHOLD,
         hostSilenceSecShown = if (hostSilenceSec >= 3L) hostSilenceSec else 0L,
         lossTenthsPct = lossTenths
     )

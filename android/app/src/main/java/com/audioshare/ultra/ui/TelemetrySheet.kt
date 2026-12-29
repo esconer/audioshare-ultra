@@ -571,6 +571,7 @@ private fun HardwareCountersRow(telemetryFlow: StateFlow<TelemetrySnapshot>) {
             "Auth Err",
             "${t.authErrors}",
             Modifier.weight(1f),
+            // Highlight raw diagnostic counter on first rejection (top-level alerts use AUTH_ERROR_WARNING_THRESHOLD).
             valueColor = if (t.authErrors > 0L) tokens.dangerText else null
         )
     }

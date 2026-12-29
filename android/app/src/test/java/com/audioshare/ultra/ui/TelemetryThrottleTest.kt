@@ -123,4 +123,58 @@ class TelemetryThrottleTest {
         assertEquals(10f, hist.first(), 0.001f)
         assertEquals(45f, hist.last(), 0.001f)
     }
+
+    @Test
+    fun throttleGateHasStateTracksEvaluateAndReset() {
+        val gate = TelemetryThrottleGate(minIntervalMs = 330L)
+        assertFalse(gate.hasState())
+
+        // Zero-latency tick still seeds throttle state (hasEmitted / lastDiscreteState).
+        gate.evaluate(nowMs = 100L, discreteState = baseState.copy(hasRxPackets = false), latencyTenthsMs = 0L)
+        assertTrue(gate.hasState())
+
+        gate.reset()
+        assertFalse(gate.hasState())
+    }
+
+    @Test
+    fun hostSyncTrackerResetsOnDisconnectAndHostSwitchWithSameRev() {
+        val tracker = HostSyncStateTracker()
+        assertFalse(tracker.hasState())
+
+        val rev1Packed = 1L shl 16
+        val first = tracker.evaluate(isConnectedNow = true, hostSyncedStatePacked = rev1Packed)
+        assertTrue(first.justConnected)
+        assertTrue(first.applyHostState)
+        assertEquals(1L, first.hostRev)
+        assertTrue(tracker.hasState())
+
+        // Same revision on same host is suppressed.
+        val dup = tracker.evaluate(isConnectedNow = true, hostSyncedStatePacked = rev1Packed)
+        assertFalse(dup.justConnected)
+        assertFalse(dup.applyHostState)
+
+        // Fast host-to-host switch calls reset(): host B's rev=1 MUST be accepted as a fresh connect.
+        tracker.reset()
+        assertFalse(tracker.hasState())
+        assertEquals(0L, tracker.lastAppliedRev)
+        assertFalse(tracker.wasConnected)
+
+        val hostB = tracker.evaluate(isConnectedNow = true, hostSyncedStatePacked = rev1Packed)
+        assertTrue(hostB.justConnected)
+        assertTrue(hostB.applyHostState)
+        assertEquals(1L, hostB.hostRev)
+
+        // Zero packed payload clears lastAppliedRev while remaining connected.
+        val zeroed = tracker.evaluate(isConnectedNow = true, hostSyncedStatePacked = 0L)
+        assertFalse(zeroed.applyHostState)
+        assertEquals(0L, tracker.lastAppliedRev)
+        assertTrue(tracker.wasConnected)
+
+        // Disconnect clears both revision and connection state.
+        val disc = tracker.evaluate(isConnectedNow = false, hostSyncedStatePacked = rev1Packed)
+        assertFalse(disc.justConnected)
+        assertFalse(disc.applyHostState)
+        assertFalse(tracker.hasState())
+    }
 }
