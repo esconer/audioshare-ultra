@@ -837,15 +837,20 @@ private fun MainScreenContent(
                             it.copy(
                                 isConnected = active,
                                 awaitingConnectResult = false,
-                                lastHandledAuthFailures = 0L
+                                lastHandledAuthFailures = 0L,
+                                connectAttemptId = if (!active) it.connectAttemptId + 1 else it.connectAttemptId
                             )
                         }
-                        if (!active &&
-                            !AudioEngineService.isPartyCasting &&
-                            !AudioEngineService.isPartyCastStarting &&
-                            !AudioEngineService.isPhoneMicActive
-                        ) {
-                            vm.resetTelemetry()
+                        if (!active) {
+                            AudioEngineService.resetProtocolMismatchState()
+                            if (!AudioEngineService.isPartyCasting &&
+                                !AudioEngineService.isPartyCastStarting &&
+                                !AudioEngineService.isPhoneMicActive
+                            ) {
+                                vm.resetTelemetry()
+                            } else {
+                                vm.resetClientTelemetry()
+                            }
                         }
                         intent.getStringExtra(AudioEngineService.EXTRA_STREAM_ERROR)?.takeIf { it.isNotBlank() }?.let { err ->
                             scope.launch { snackbarHostState.showSnackbar(err) }
@@ -904,8 +909,11 @@ private fun MainScreenContent(
     // Reset auth failure & telemetry state on external disconnect
     LaunchedEffect(state.isConnected) {
         if (!state.isConnected) {
+            AudioEngineService.resetProtocolMismatchState()
             if (!vm.uiState.value.castPhoneInternalAudio && !vm.uiState.value.sharePhoneMic) {
                 vm.resetTelemetry()
+            } else {
+                vm.resetClientTelemetry()
             }
             vm.update { cur ->
                 val clearAuthSheet = cur.pendingAuthFailureAbort || cur.manualAuthError != null
@@ -1047,11 +1055,16 @@ private fun MainScreenContent(
                     runCatching { AudioEngineService.nativeFillTelemetry(telemetryBuf) }.getOrDefault(false)
                 }
                 val snapNow = vm.uiState.value
-                if (!filled || pollAttempt != snapNow.connectAttemptId || snapNow.awaitingConnectResult) {
+                val anyActive = snapNow.isConnected ||
+                    snapNow.castPhoneInternalAudio ||
+                    snapNow.sharePhoneMic
+                if (!filled || !anyActive || pollAttempt != snapNow.connectAttemptId || snapNow.awaitingConnectResult) {
                     delay(60)
                     continue
                 }
-                AudioEngineService.updateProtocolMismatchFromTelemetry(telemetryBuf)
+                if (snapNow.isConnected) {
+                    AudioEngineService.updateProtocolMismatchFromTelemetry(telemetryBuf)
+                }
                 vm.updateTelemetry(telemetryBuf)
                 if (snapNow.sharePhoneMic) {
                     val packedMicCfg = withContext(Dispatchers.IO) {
@@ -1277,9 +1290,18 @@ private fun MainScreenContent(
                                     action = AudioEngineService.ACTION_STOP_CLIENT_ONLY
                                 }
                             )
-                            vm.update { it.copy(awaitingConnectResult = false, isConnected = false) }
+                            vm.update {
+                                it.copy(
+                                    awaitingConnectResult = false,
+                                    isConnected = false,
+                                    connectAttemptId = it.connectAttemptId + 1
+                                )
+                            }
+                            AudioEngineService.resetProtocolMismatchState()
                             if (!vm.uiState.value.castPhoneInternalAudio && !vm.uiState.value.sharePhoneMic) {
                                 vm.resetTelemetry()
+                            } else {
+                                vm.resetClientTelemetry()
                             }
                         },
                         onRequestLocalNetworkPerm = {
@@ -1555,9 +1577,11 @@ private fun MainScreenContent(
                                     pendingAuthFailureAbort = false,
                                     manualAuthError = null,
                                     manualAuthInfo = null,
-                                    lastHandledAuthFailures = 0L
+                                    lastHandledAuthFailures = 0L,
+                                    connectAttemptId = it.connectAttemptId + 1
                                 )
                             }
+                            AudioEngineService.resetProtocolMismatchState()
                             vm.resetTelemetry()
                         },
                         onToggleMute = {
@@ -2018,13 +2042,17 @@ private fun MainScreenContent(
                         manualPinTargetOnly = false,
                         awaitingConnectResult = if (stopFailingStream) false else it.awaitingConnectResult,
                         lastHandledAuthFailures = if (stopFailingStream) 0L else it.lastHandledAuthFailures,
-                        isConnected = if (stopFailingStream) false else it.isConnected
+                        isConnected = if (stopFailingStream) false else it.isConnected,
+                        connectAttemptId = if (stopFailingStream) it.connectAttemptId + 1 else it.connectAttemptId
                     )
                 }
                 // Stop failing auth stream on dismiss so watchdog/poller does not re-open in a loop
                 if (stopFailingStream) {
+                    AudioEngineService.resetProtocolMismatchState()
                     if (!vm.uiState.value.castPhoneInternalAudio && !vm.uiState.value.sharePhoneMic) {
                         vm.resetTelemetry()
+                    } else {
+                        vm.resetClientTelemetry()
                     }
                     sendServiceAction(
                         context,

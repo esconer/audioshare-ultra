@@ -1010,8 +1010,38 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
         _latencyHistory.value = emptyList()
         telemetryThrottleGate.reset()
         hostSyncTracker.reset()
-        if (_uiState.value.wireProtocolMismatch) {
-            _uiState.update { it.copy(wireProtocolMismatch = false) }
+        if (_uiState.value.wireProtocolMismatch || _uiState.value.btEarbudsDetected) {
+            _uiState.update {
+                it.copy(
+                    wireProtocolMismatch = false,
+                    btEarbudsDetected = false
+                )
+            }
+        }
+    }
+
+    /**
+     * Resets PC-client telemetry fields (counters, sparkline history, mismatch/BT flags)
+     * while preserving active Party Cast / Phone Mic VU and party sync metrics.
+     */
+    fun resetClientTelemetry() {
+        _telemetry.update { cur ->
+            TelemetrySnapshot(
+                partyPacked = cur.partyPacked,
+                partySyncMs = cur.partySyncMs
+            )
+        }
+        _vuState.update { cur -> TelemetryVuState(partyVu = cur.partyVu) }
+        _latencyHistory.value = emptyList()
+        telemetryThrottleGate.reset()
+        hostSyncTracker.reset()
+        if (_uiState.value.wireProtocolMismatch || _uiState.value.btEarbudsDetected) {
+            _uiState.update {
+                it.copy(
+                    wireProtocolMismatch = false,
+                    btEarbudsDetected = false
+                )
+            }
         }
     }
 
@@ -1072,7 +1102,11 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
         if (decision.emitNumeric) {
             _telemetry.value = snap
         }
-        if (decision.pushSparkline) {
+        if (!isConnectedNow) {
+            if (_latencyHistory.value.isNotEmpty()) {
+                _latencyHistory.value = emptyList()
+            }
+        } else if (decision.pushSparkline) {
             val ms = snap.estimatedLatencyTenthsMs / 10f
             _latencyHistory.update { hist ->
                 appendSparklineSample(hist, ms, maxSamples = SPARKLINE_MAX_SAMPLES)
