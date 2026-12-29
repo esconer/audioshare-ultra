@@ -30,6 +30,9 @@ pub const CINEMA_HEARTBEAT_TTL_MS: u64 = 5000;
 /// Minimum jitter/buffer floor (ms) while an external player is actively compensating.
 pub const CINEMA_BUFFER_FLOOR_MS: u16 = 65;
 
+/// Hard upper cap (ms) on the jitter-adaptive cinema buffer floor.
+pub const MAX_CINEMA_ADAPTIVE_FLOOR_MS: u16 = 250;
+
 const LATENCY_MASK_12: u64 = 0x0FFF;
 const SHIFT_TOTAL: u32 = 0;
 const SHIFT_RTT_HALF: u32 = 12;
@@ -218,6 +221,7 @@ pub struct LipsyncSyncController {
     deadband_ms: u16,
     hold_ms: u64,
     published_latency_ms: u16,
+    target_latency_ms: u16,
     pending_since_ms: Option<u64>,
     pending_direction_up: bool,
     last_bt_active: bool,
@@ -239,6 +243,7 @@ impl LipsyncSyncController {
             deadband_ms,
             hold_ms,
             published_latency_ms: 0,
+            target_latency_ms: 0,
             pending_since_ms: None,
             pending_direction_up: false,
             last_bt_active: false,
@@ -265,6 +270,7 @@ impl LipsyncSyncController {
     pub fn update(&mut self, snapshot: LipsyncSnapshot, now_ms: u64) -> u16 {
         if !snapshot.streaming {
             self.published_latency_ms = 0;
+            self.target_latency_ms = 0;
             self.pending_since_ms = None;
             self.pending_direction_up = false;
             self.last_bt_active = snapshot.bt_active;
@@ -291,6 +297,7 @@ impl LipsyncSyncController {
 
         if starting || bt_flipped || shield_armed {
             self.published_latency_ms = candidate;
+            self.target_latency_ms = candidate;
             self.pending_since_ms = None;
             self.pending_direction_up = false;
             return self.published_latency_ms;
@@ -299,6 +306,7 @@ impl LipsyncSyncController {
         let diff = candidate.abs_diff(self.published_latency_ms);
         if diff < self.deadband_ms {
             self.pending_since_ms = None;
+            self.target_latency_ms = self.published_latency_ms;
             return self.published_latency_ms;
         }
 
@@ -321,7 +329,63 @@ impl LipsyncSyncController {
             }
         }
 
+        self.target_latency_ms = self.published_latency_ms;
         self.published_latency_ms
+    }
+
+    /// Advance the controller with rate-limited monotonic slewing toward the hysteretic target.
+    ///
+    /// Preserves [`Self::update`] semantics for hysteresis, mode transitions, and stop/start
+    /// snapping, while stepping `published_latency_ms` by at most `max_step_ms` per call during
+    /// active streaming so media players never experience jarring multi-hundred-millisecond jumps.
+    #[inline]
+    pub fn update_smooth(
+        &mut self,
+        snapshot: LipsyncSnapshot,
+        now_ms: u64,
+        max_step_ms: u16,
+    ) -> u16 {
+        let was_streaming = self.initialized && self.last_streaming;
+        let prev_published = self.published_latency_ms;
+
+        // Evaluate hysteresis against the un-slewed target so multi-step slews
+        // converge steadily without re-triggering deadband/hold on every tick.
+        self.published_latency_ms = self.target_latency_ms;
+        let target = self.update(snapshot, now_ms);
+
+        if !snapshot.streaming || !was_streaming {
+            self.published_latency_ms = target;
+            return target;
+        }
+
+        let slewed = slew_lipsync_target_ms(prev_published, target, max_step_ms);
+        self.published_latency_ms = slewed;
+        slewed
+    }
+}
+
+/// Pure, overflow-free monotonic slew step toward `target_ms` by at most `max_step_ms`.
+///
+/// Guarantees no overshoot, strict monotonicity toward the target, and exact convergence
+/// once `|target_ms - published_ms| <= max_step_ms`.
+#[inline]
+pub const fn slew_lipsync_target_ms(published_ms: u16, target_ms: u16, max_step_ms: u16) -> u16 {
+    if target_ms > published_ms {
+        let step = target_ms - published_ms;
+        if step <= max_step_ms {
+            target_ms
+        } else {
+            published_ms.saturating_add(max_step_ms)
+        }
+    } else if target_ms < published_ms {
+        let step = published_ms - target_ms;
+        if step <= max_step_ms {
+            target_ms
+        } else {
+            published_ms.saturating_sub(max_step_ms)
+        }
+    } else {
+        published_ms
     }
 }
 
@@ -335,6 +399,35 @@ pub const fn recommended_buffer_floor_ms(base_floor_ms: u16, cinema_active: bool
         CINEMA_BUFFER_FLOOR_MS
     } else {
         base_floor_ms
+    }
+}
+
+/// Pure helper computing a jitter-adaptive buffer floor for Cinema Mode.
+///
+/// - When `cinema_active` is `false`, returns `base_floor_ms` unchanged (0 ms extra latency
+///   for interactive/gaming traffic).
+/// - When `cinema_active` is `true`, widens the floor to
+///   `max(base_floor_ms, CINEMA_BUFFER_FLOOR_MS, base_floor_ms + jitter_p95_ms)`
+///   safely capped at [`MAX_CINEMA_ADAPTIVE_FLOOR_MS`] (`250 ms`).
+#[inline]
+pub const fn recommended_buffer_floor_ms_adaptive(
+    base_floor_ms: u16,
+    jitter_p95_ms: u16,
+    cinema_active: bool,
+) -> u16 {
+    if !cinema_active {
+        return base_floor_ms;
+    }
+    let with_jitter = base_floor_ms.saturating_add(jitter_p95_ms);
+    let widened = if with_jitter < CINEMA_BUFFER_FLOOR_MS {
+        CINEMA_BUFFER_FLOOR_MS
+    } else {
+        with_jitter
+    };
+    if widened > MAX_CINEMA_ADAPTIVE_FLOOR_MS {
+        MAX_CINEMA_ADAPTIVE_FLOOR_MS
+    } else {
+        widened
     }
 }
 
@@ -736,6 +829,63 @@ mod kani_proofs {
         assert!(active_floor >= base_floor_ms);
         assert!(active_floor >= CINEMA_BUFFER_FLOOR_MS);
     }
+
+    #[kani::proof]
+    fn kani_adaptive_buffer_floor_bounds_and_zero_overhead() {
+        let base_floor_ms: u16 = kani::any();
+        let jitter_p95_ms: u16 = kani::any();
+        let cinema_active: bool = kani::any();
+
+        let out = recommended_buffer_floor_ms_adaptive(base_floor_ms, jitter_p95_ms, cinema_active);
+
+        if !cinema_active {
+            // Interactive/gaming guarantee: 0 ms extra latency when cinema sync is inactive.
+            assert_eq!(out, base_floor_ms);
+        } else {
+            assert!(out >= CINEMA_BUFFER_FLOOR_MS);
+            assert!(out <= MAX_CINEMA_ADAPTIVE_FLOOR_MS);
+            if base_floor_ms <= MAX_CINEMA_ADAPTIVE_FLOOR_MS {
+                assert!(out >= base_floor_ms);
+            }
+            let expected = base_floor_ms
+                .saturating_add(jitter_p95_ms)
+                .max(CINEMA_BUFFER_FLOOR_MS)
+                .min(MAX_CINEMA_ADAPTIVE_FLOOR_MS);
+            assert_eq!(out, expected);
+        }
+    }
+
+    #[kani::proof]
+    fn kani_slew_lipsync_target_monotonic_no_overshoot() {
+        let published_ms: u16 = kani::any();
+        let target_ms: u16 = kani::any();
+        let max_step_ms: u16 = kani::any();
+
+        let out = slew_lipsync_target_ms(published_ms, target_ms, max_step_ms);
+
+        // Rate limit always respected.
+        assert!(out.abs_diff(published_ms) <= max_step_ms);
+
+        // Monotonic and never overshoots.
+        if target_ms > published_ms {
+            assert!(out >= published_ms && out <= target_ms);
+        } else if target_ms < published_ms {
+            assert!(out <= published_ms && out >= target_ms);
+        } else {
+            assert_eq!(out, published_ms);
+        }
+
+        // Exact convergence when within one step; exact max step otherwise.
+        if target_ms.abs_diff(published_ms) <= max_step_ms {
+            assert_eq!(out, target_ms);
+        } else {
+            assert_eq!(out.abs_diff(published_ms), max_step_ms);
+        }
+
+        if max_step_ms == 0 {
+            assert_eq!(out, published_ms);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -859,6 +1009,75 @@ mod tests {
             assert!(stopped.contains(r#""streaming":false"#));
             assert!(stopped.contains(r#""recommended_audio_delay_ms":0"#));
             assert!(stopped.contains(r#""cinema_sync_active":false"#));
+        }
+
+        #[test]
+        fn adaptive_buffer_floor_zero_overhead_jitter_and_cap() {
+            // Interactive/gaming: cinema_active=false returns exact base_floor_ms regardless of jitter.
+            assert_eq!(recommended_buffer_floor_ms_adaptive(15, 0, false), 15);
+            assert_eq!(recommended_buffer_floor_ms_adaptive(15, 120, false), 15);
+            assert_eq!(recommended_buffer_floor_ms_adaptive(300, 5000, false), 300);
+
+            // Cinema active with low jitter still honors CINEMA_BUFFER_FLOOR_MS.
+            assert_eq!(
+                recommended_buffer_floor_ms_adaptive(20, 10, true),
+                CINEMA_BUFFER_FLOOR_MS
+            );
+
+            // Cinema active absorbs Wi-Fi jitter_p95_ms on top of base_floor_ms.
+            assert_eq!(recommended_buffer_floor_ms_adaptive(30, 80, true), 110);
+            assert_eq!(recommended_buffer_floor_ms_adaptive(65, 45, true), 110);
+
+            // Cap enforced safely at MAX_CINEMA_ADAPTIVE_FLOOR_MS (250 ms) with saturation.
+            assert_eq!(
+                recommended_buffer_floor_ms_adaptive(100, 200, true),
+                MAX_CINEMA_ADAPTIVE_FLOOR_MS
+            );
+            assert_eq!(
+                recommended_buffer_floor_ms_adaptive(u16::MAX, u16::MAX, true),
+                MAX_CINEMA_ADAPTIVE_FLOOR_MS
+            );
+            assert_eq!(
+                recommended_buffer_floor_ms_adaptive(300, 0, true),
+                MAX_CINEMA_ADAPTIVE_FLOOR_MS
+            );
+        }
+
+        #[test]
+        fn slew_lipsync_target_and_update_smooth_converge_monotonically() {
+            // Pure slew upward without overshoot.
+            assert_eq!(slew_lipsync_target_ms(80, 200, 25), 105);
+            assert_eq!(slew_lipsync_target_ms(190, 200, 25), 200);
+            // Pure slew downward without overshoot.
+            assert_eq!(slew_lipsync_target_ms(200, 80, 30), 170);
+            assert_eq!(slew_lipsync_target_ms(95, 80, 30), 80);
+            // Zero step freezes output; equal target is a no-op; u16 boundaries never overflow.
+            assert_eq!(slew_lipsync_target_ms(100, 250, 0), 100);
+            assert_eq!(slew_lipsync_target_ms(100, 100, 25), 100);
+            assert_eq!(slew_lipsync_target_ms(u16::MAX, 0, u16::MAX), 0);
+            assert_eq!(slew_lipsync_target_ms(0, u16::MAX, u16::MAX), u16::MAX);
+
+            // Controller update_smooth snaps on stream start, slews smoothly on BT flip without hold stall.
+            let mut ctrl = LipsyncSyncController::default();
+            assert_eq!(ctrl.update_smooth(snap(80, false, false, true), 0, 25), 80);
+            assert_eq!(ctrl.published_latency_ms(), 80);
+
+            // BT flip triggers target=240; smooth slew steps by 40 ms per tick to exact convergence.
+            assert_eq!(ctrl.update_smooth(snap(240, true, false, true), 100, 40), 120);
+            assert_eq!(ctrl.update_smooth(snap(240, true, false, true), 150, 40), 160);
+            assert_eq!(ctrl.update_smooth(snap(240, true, false, true), 200, 40), 200);
+            assert_eq!(ctrl.update_smooth(snap(240, true, false, true), 250, 40), 240);
+            assert_eq!(ctrl.update_smooth(snap(240, true, false, true), 300, 40), 240);
+            assert_eq!(ctrl.published_latency_ms(), 240);
+
+            // Downward BT flip slews monotonically without overshoot.
+            assert_eq!(ctrl.update_smooth(snap(90, false, false, true), 400, 60), 180);
+            assert_eq!(ctrl.update_smooth(snap(90, false, false, true), 450, 60), 120);
+            assert_eq!(ctrl.update_smooth(snap(90, false, false, true), 500, 60), 90);
+
+            // Stop snaps immediately to 0.
+            assert_eq!(ctrl.update_smooth(snap(90, false, false, false), 600, 10), 0);
+            assert_eq!(ctrl.published_latency_ms(), 0);
         }
     }
 
