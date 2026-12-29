@@ -2,15 +2,17 @@
 
 All notable changes to **AudioShare Ultra** are documented in this file.
 
-## [Unreleased]
+## [1.3.0-beta.2] — `2026-12-29` (Android `versionCode 33`, Pre-release)
 
 ### Bug Fixes & Stability
 - **Live-Edge PLC Clock-Loop Windup & Opus Trim Continuity (Issue #5):** Bounded live-edge PLC anchor offset in `ClockSetpointAnchor`, completed reset hygiene across clock/resampler resets (`clock_drift_ppm` zeroed on all resampler resets), reused the `OpusStreamDecoder` in place on backlog trims, and preserved resampler continuity on PLC resyncs—eliminating the sustained latency drift and glitching reported in Issue #5 (`Muxamed241`) with zero `sim_probe` regressions across all 29 presets.
-- **Windows USB Tethering Detection & Dongle Rejection:** Detected Windows USB tethering via adapter description on randomized subnets while rejecting USB Wi-Fi dongles from the tethering check.
-- **Gaming Lock, USB Floor, SmartAuto & Rebind Hardening:** Clamped the Gaming Lock cushion, recovered the clean USB floor after transient stalls, gated pure live-edge PLC loss windows in `LossWindow::close` / `SmartAuto`, and added exponential backoff on blackout socket rebinds plus bounded ADB bridge retries.
+- **Windows USB Tethering Detection & Dongle Rejection:** Detected Windows USB tethering via adapter description on randomized subnets while rejecting USB Wi-Fi dongles, Bluetooth PAN, and cellular modems from the tethering check.
+- **Gaming Lock, USB Floor, SmartAuto & Rebind Hardening:** Clamped the Gaming Lock cushion, recovered the clean USB floor after transient stalls, gated pure live-edge PLC loss windows in `LossWindow::close` / `SmartAuto`, eliminated single-FEC-heal amplification, fixed `LossWindow::reset()` leaking `live_edge_plc`, and added exponential backoff on blackout socket rebinds plus bounded ADB bridge retries.
+- **Android Disconnect Telemetry & Host-Sync Hygiene:** Closed the 16 Hz poll disconnect race, stripped stale PC-client telemetry/VU/sparkline when Party Cast or Phone Mic stays active after disconnect, guarded Party Cast startup VU, and reset `HostSyncStateTracker` across disconnects/host switches.
 
-### Performance & Android UI
-- **Android Telemetry Throttling:** Throttled numeric telemetry readouts and sparkline recompositions to `3 Hz` while keeping the `16 Hz` VU meter responsive (`TelemetryThrottle.kt`).
+### Performance, Android UI & Site
+- **Android Telemetry Throttling & CI:** Throttled numeric telemetry readouts and sparkline recompositions to `~3 Hz` while keeping the `16 Hz` VU meter responsive (`TelemetryThrottle.kt`), and wired `:app:testDebugUnitTest` into Android CI.
+- **Website Auto-Updating Downloads & Changelog (`site/`):** Added Stable/Beta/Archive release downloads with SemVer sorting, asset-driven archive selector, hardened `localStorage` cache + safe Markdown rendering, and automated Pages rebuilds gated to actual release publishes.
 
 ### Verification & Formal Proofs
 - **77 Kani Proofs & New Regression Suites:** Expanded formal verification from `62` to **`77` `#[kani::proof]` harnesses** (`41` in `protocol`, `15` in `host-engine`, `19` in `client-engine`, `2` in `android-jni`), covering `LossGovernor`, `SmartAutoProbeGate`, rebind exponential backoff, Gaming Lock cushion clamping, USB floor recovery, and live-edge PLC anchor bounds. Added `v1_3_regression_bugfixes` and `muxamed241_trace_regression` to `audioshare-sim-tests` (`20` integration suites; **`1,322` default + `23` `#[ignore]` = `1,345` total workspace tests**).

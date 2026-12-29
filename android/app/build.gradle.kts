@@ -11,8 +11,8 @@ android {
         applicationId = "com.audioshare.ultra"
         minSdk = 26 // Android 8.0+ (Native AAudio support)
         targetSdk = 37
-        versionCode = 32
-        versionName = "1.3.0-beta.1"
+        versionCode = 33
+        versionName = "1.3.0-beta.2"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
