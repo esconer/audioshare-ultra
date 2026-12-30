@@ -970,6 +970,17 @@ impl RxCore {
         } else {
             self.initial_wifi_floor
         };
+        let hal_extra = if bt_now {
+            0.0
+        } else {
+            (hal_floor_now - 6.0).max(0.0)
+        };
+        let normal_ceiling = if self.usb_link {
+            wifi_ceiling
+        } else {
+            (base_wifi_ceiling(bt_now, self.last_pkt_subframe_count) + hal_extra)
+                .max(self.initial_wifi_floor)
+        };
         let spike_triggers_shield = !self.usb_link
             && if bt_now || self.last_pkt_subframe_count >= 4 {
                 raw_spike_us >= 50_000.0
@@ -982,7 +993,7 @@ impl RxCore {
             let prev_sf = self.scan_shield_subframes;
             shield_armed = update_scan_shield_from_spike(
                 bt_now,
-                self.last_pkt_subframe_count,
+                normal_ceiling,
                 ((raw_spike_us / 2500.0).ceil() as u16).max(20),
                 now,
                 &mut self.scan_shield_until,
@@ -1005,17 +1016,6 @@ impl RxCore {
                 }
             }
         }
-        let hal_extra = if bt_now {
-            0.0
-        } else {
-            (hal_floor_now - 6.0).max(0.0)
-        };
-        let normal_ceiling = if self.usb_link {
-            wifi_ceiling
-        } else {
-            (base_wifi_ceiling(bt_now, self.last_pkt_subframe_count) + hal_extra)
-                .max(self.initial_wifi_floor)
-        };
         let raw_spike_sf = if raw_spike_us.is_finite() {
             (raw_spike_us / 2500.0 + 1.0 + hal_burst_sf.max(0.0)).max(spike_floor)
         } else {
@@ -1135,6 +1135,18 @@ impl RxCore {
         } else {
             self.initial_wifi_floor
         };
+        let hal_floor_now = hal_burst_sf + hal_margin_sf;
+        let hal_extra = if bt_now {
+            0.0
+        } else {
+            (hal_floor_now - 6.0).max(0.0)
+        };
+        let normal_ceiling = if self.usb_link {
+            ceiling
+        } else {
+            (base_wifi_ceiling(bt_now, self.last_pkt_subframe_count) + hal_extra)
+                .max(self.initial_wifi_floor)
+        };
         let threshold = if bt_active || self.last_pkt_subframe_count >= 4 {
             50_000.0
         } else {
@@ -1149,7 +1161,7 @@ impl RxCore {
             let prev_sf = self.scan_shield_subframes;
             if update_scan_shield_from_spike(
                 bt_active,
-                self.last_pkt_subframe_count,
+                normal_ceiling,
                 empty_equiv,
                 now,
                 &mut self.scan_shield_until,
@@ -1174,18 +1186,6 @@ impl RxCore {
                 }
             }
         }
-        let hal_floor_now = hal_burst_sf + hal_margin_sf;
-        let hal_extra = if bt_now {
-            0.0
-        } else {
-            (hal_floor_now - 6.0).max(0.0)
-        };
-        let normal_ceiling = if self.usb_link {
-            ceiling
-        } else {
-            (base_wifi_ceiling(bt_now, self.last_pkt_subframe_count) + hal_extra)
-                .max(self.initial_wifi_floor)
-        };
         let raw_spike_sf = (raw_arrival_spike_us / 2500.0 + 1.0 + hal_burst_sf.max(0.0)).max(spike_floor);
         let extend_hold = shield_armed
             || should_extend_cushion_hold(

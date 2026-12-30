@@ -1555,15 +1555,21 @@ pub const SCAN_SHIELD_HOLD: Duration = Duration::from_secs(25);
 /// 2-sf non-BT Wi-Fi ceiling) that arms `scan_shield` via arrival-spike
 /// detection without waiting for 120 ms of post-drain empty ticks.
 pub const NON_BT_SPIKE_SHIELD_MIN_SUBFRAMES: u16 = 34;
+/// Required margin above the route's active `normal_ceiling` (6 sf = 15 ms)
+/// before a non-BT arrival spike arms `scan_shield`: 28+6=34 sf (85 ms) on
+/// standard 2-sf Wi-Fi, 36+6=42 sf (105 ms) on 4-sf Wi-Fi, and 37+6=43 sf
+/// (107.5 ms) on 20 ms HAL routes, preventing false shield arms inside or
+/// right at the route's normal jitter ceiling.
+pub const NON_BT_SPIKE_SHIELD_MARGIN_SUBFRAMES: u16 = 6;
 /// Minimum separation between two distinct scan-shield bursts so packets in
 /// the same post-stall flush clump do not count as a repeat burst.
 pub const SCAN_SHIELD_REPEAT_BURST_DEBOUNCE: Duration = Duration::from_millis(500);
 /// Window within which a second distinct scan-shield burst promotes the shield
 /// from fast 3 s clean-window disarm to the periodic-scan hold.
 pub const SCAN_SHIELD_REPEAT_BURST_WINDOW: Duration = Duration::from_secs(20);
-/// Hold duration for periodic non-BT Wi-Fi scan bursts (8 s, refreshed on each
-/// new burst): bridges periodic 1-8 s OS/firmware scan cadences continuously
-/// while still allowing clean recovery within ~10 s once the link settles.
+/// Hold duration for periodic non-BT Wi-Fi scan bursts (6 s, refreshed on each
+/// new burst): bridges periodic OS/firmware scan cadences continuously while
+/// still allowing clean recovery within ~10 s once the link settles.
 pub const SCAN_SHIELD_REPEAT_BURST_HOLD: Duration = Duration::from_secs(6);
 
 /// USB tethering repeat-stall protection: isolated USB hiccups stay capped at
@@ -1584,23 +1590,28 @@ fn next_scan_shield_subframes(current: f32, consecutive_empty_ticks: u16) -> f32
 
 /// Arms `scan_shield` from an arrival-spike span (total stall duration, rather
 /// than post-drain empty ticks). On BT links, `>= 20 sf` (50 ms) arms the
-/// shield; on non-BT Wi-Fi, `>= 34 sf` (85 ms, strictly above the 70 ms base
-/// ceiling) arms the shield with a tight `+6 sf` (+15 ms) headroom so periodic
-/// 85-135 ms off-channel radio pauses are absorbed without inflating clean links.
+/// shield; on non-BT Wi-Fi, spikes must exceed the route's active
+/// `normal_ceiling_sf` by at least `NON_BT_SPIKE_SHIELD_MARGIN_SUBFRAMES`
+/// (+15 ms, floor `NON_BT_SPIKE_SHIELD_MIN_SUBFRAMES` = 85 ms) so periodic
+/// 85-135 ms off-channel radio pauses on standard 2-sf routes are absorbed
+/// without falsely arming on 4-sf or high-HAL routes whose normal ceiling is
+/// already 90-100 ms.
 #[inline]
 pub fn update_scan_shield_from_spike(
     bt_active: bool,
-    pkt_subframes: u8,
+    normal_ceiling_sf: f32,
     spike_subframes: u16,
     now: Instant,
     shield_until: &mut Option<Instant>,
     shield_subframes: &mut f32,
 ) -> bool {
-    let _ = pkt_subframes;
     let trigger = if bt_active {
         spike_subframes >= SCAN_SHIELD_TRIGGER_EMPTY_TICKS
     } else {
-        spike_subframes >= NON_BT_SPIKE_SHIELD_MIN_SUBFRAMES
+        let min_trigger = (normal_ceiling_sf.ceil().max(0.0) as u16)
+            .saturating_add(NON_BT_SPIKE_SHIELD_MARGIN_SUBFRAMES)
+            .max(NON_BT_SPIKE_SHIELD_MIN_SUBFRAMES);
+        spike_subframes >= min_trigger
     };
     if trigger {
         let headroom = if bt_active || spike_subframes >= SCAN_SHIELD_2SF_TRIGGER_EMPTY_TICKS {
@@ -1618,7 +1629,7 @@ pub fn update_scan_shield_from_spike(
 
 /// Records a scan-shield arming burst. An isolated burst keeps the fast 3 s
 /// clean-window disarm; a second distinct burst arriving `0.5 s ..= 20 s` later
-/// arms `repeat_until` for `SCAN_SHIELD_HOLD` (25 s) so periodic off-channel
+/// arms `repeat_until` for `SCAN_SHIELD_REPEAT_BURST_HOLD` (6 s) so periodic off-channel
 /// Wi-Fi scans do not repeatedly drop and re-starve the buffer.
 #[inline]
 pub fn record_scan_shield_burst(

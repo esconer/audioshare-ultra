@@ -8107,3 +8107,105 @@ fn sm_m356b_usb_repeat_stall_lifts_ceiling_temporarily_and_recovers() {
     );
     assert!(rx.usb_repeat_stall_until.is_none());
 }
+
+#[test]
+fn non_bt_spike_shield_respects_route_normal_ceiling_plus_margin() {
+    let t0 = Instant::now();
+
+    // 1. Standard 2-sf non-BT Wi-Fi (normal_ceiling = 28 sf / 70 ms):
+    //    33 sf (82.5 ms) must NOT arm; 34 sf (85 ms = 28 + 6) MUST arm with +6 sf headroom.
+    let mut until = None;
+    let mut shield_sf = 0.0f32;
+    assert!(!clock_sync::update_scan_shield_from_spike(
+        false,
+        28.0,
+        33,
+        t0,
+        &mut until,
+        &mut shield_sf,
+    ));
+    assert!(until.is_none());
+    assert!(clock_sync::update_scan_shield_from_spike(
+        false,
+        28.0,
+        34,
+        t0,
+        &mut until,
+        &mut shield_sf,
+    ));
+    assert!(until.is_some());
+    assert!((shield_sf - 40.0).abs() < 0.01);
+
+    // 2. High-HAL 2-sf non-BT Wi-Fi (e.g. 20 ms HAL, normal_ceiling = 37 sf / 92.5 ms):
+    //    85..=105 ms (34..=42 sf) must NOT falsely arm scan_shield; 43 sf (107.5 ms = 37 + 6) arms.
+    let mut until_hal = None;
+    let mut shield_hal = 0.0f32;
+    for sf in [34u16, 37, 40, 42] {
+        assert!(
+            !clock_sync::update_scan_shield_from_spike(
+                false,
+                37.0,
+                sf,
+                t0,
+                &mut until_hal,
+                &mut shield_hal,
+            ),
+            "spike {} sf should stay inside normal_ceiling 37 sf + 6 sf margin",
+            sf
+        );
+    }
+    assert!(until_hal.is_none());
+    assert!(clock_sync::update_scan_shield_from_spike(
+        false,
+        37.0,
+        43,
+        t0,
+        &mut until_hal,
+        &mut shield_hal,
+    ));
+    assert!((shield_hal - 49.0).abs() < 0.01);
+
+    // 3. 4-sf non-BT Wi-Fi (normal_ceiling = 36 sf / 90 ms): 41 sf does NOT arm, 42 sf arms.
+    let mut until_4sf = None;
+    let mut shield_4sf = 0.0f32;
+    assert!(!clock_sync::update_scan_shield_from_spike(
+        false,
+        36.0,
+        41,
+        t0,
+        &mut until_4sf,
+        &mut shield_4sf,
+    ));
+    assert!(clock_sync::update_scan_shield_from_spike(
+        false,
+        36.0,
+        42,
+        t0,
+        &mut until_4sf,
+        &mut shield_4sf,
+    ));
+
+    // 4. BT coex still arms at 20 sf (50 ms) regardless of normal_ceiling.
+    let mut until_bt = None;
+    let mut shield_bt = 0.0f32;
+    assert!(clock_sync::update_scan_shield_from_spike(
+        true,
+        40.0,
+        20,
+        t0,
+        &mut until_bt,
+        &mut shield_bt,
+    ));
+    assert!((shield_bt - 32.0).abs() < 0.01);
+
+    // 5. End-to-end RxCore check on a 20 ms HAL route (hal_burst_sf = 8.0, hal_margin_sf = 7.0 ->
+    //    normal_ceiling = 28 + (15 - 6) = 37 sf / 92.5 ms): a 95 ms (38 sf) batch arrival spike
+    //    must NOT arm scan_shield or reset the clock window.
+    let mut rx = RxCore::new(RxCoreConfig::simulation(4.0, false), 48_000, t0);
+    rx.stream_initialized = true;
+    rx.prebuffer_ready = true;
+    rx.last_pkt_subframe_count = 2;
+    let (shield_newly_armed, _) = rx.apply_batch_arrival_spike(95_000.0, false, 8.0, 7.0, t0);
+    assert!(!shield_newly_armed, "95 ms spike on 20 ms HAL route must not falsely arm scan_shield");
+    assert!(rx.scan_shield_until.is_none());
+}
