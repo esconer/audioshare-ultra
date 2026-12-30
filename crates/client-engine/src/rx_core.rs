@@ -1039,9 +1039,14 @@ impl RxCore {
         hal_margin_sf: f32,
         now: Instant,
     ) -> (bool, f32) {
-        if !raw_arrival_spike_us.is_finite() {
-            return (false, 0.0);
-        }
+        // Sanitize non-finite spike inputs (NaN / ±Inf) to 0.0 so regular batch
+        // housekeeping (HAL burst observation, floor refresh, expired-shield decay,
+        // proactive floor clamp) still runs while preventing bogus shield arming.
+        let raw_arrival_spike_us = if raw_arrival_spike_us.is_finite() {
+            raw_arrival_spike_us
+        } else {
+            0.0
+        };
         self.observe_hal_burst_sf(hal_burst_sf);
         if raw_arrival_spike_us >= 18_000.0 {
             self.usb_clean_boot = false;
@@ -1085,7 +1090,7 @@ impl RxCore {
         let mut shield_armed = false;
         let mut shield_newly_armed = false;
         let mut armed_sf = 0.0f32;
-        if !self.usb_link && raw_arrival_spike_us >= threshold {
+        if !self.usb_link && raw_arrival_spike_us > 0.0 && raw_arrival_spike_us >= threshold {
             let empty_equiv = ((raw_arrival_spike_us / 2500.0).ceil() as u16).max(20);
             let was_unarmed = self.scan_shield_until.is_none_or(|u| now >= u);
             let prev_sf = self.scan_shield_subframes;
@@ -1121,11 +1126,7 @@ impl RxCore {
             (base_wifi_ceiling(bt_now, self.last_pkt_subframe_count) + hal_extra)
                 .max(self.initial_wifi_floor)
         };
-        let raw_spike_sf = if raw_arrival_spike_us.is_finite() {
-            (raw_arrival_spike_us / 2500.0 + 1.0 + hal_burst_sf.max(0.0)).max(spike_floor)
-        } else {
-            spike_floor
-        };
+        let raw_spike_sf = (raw_arrival_spike_us / 2500.0 + 1.0 + hal_burst_sf.max(0.0)).max(spike_floor);
         let extend_hold = shield_armed
             || should_extend_cushion_hold(
                 self.adaptive_wifi_subframes,
@@ -1135,7 +1136,6 @@ impl RxCore {
             )
             || (!self.usb_link
                 && self.loss_window.last_permille() > 0
-                && raw_arrival_spike_us.is_finite()
                 && raw_arrival_spike_us >= 18_000.0);
         if extend_hold {
             if !self.usb_link {
@@ -3152,7 +3152,6 @@ mod store_opus_primary_guard_tests {
         rx.usb_link = false;
         rx.usb_clean_boot = true;
         rx.last_pkt_subframe_count = 2;
-        let initial_adaptive = rx.adaptive_wifi_subframes;
         let initial_hold = rx.cushion_hold_until;
         assert_eq!(rx.scan_shield_until, None);
 
@@ -3163,8 +3162,9 @@ mod store_opus_primary_guard_tests {
             assert_eq!(armed_sf, 0.0);
             assert_eq!(rx.scan_shield_until, None);
             assert_eq!(rx.cushion_hold_until, initial_hold);
-            assert_eq!(rx.adaptive_wifi_subframes, initial_adaptive);
             assert!(rx.usb_clean_boot);
+            // Regular batch housekeeping still refreshes initial_wifi_floor and clamps adaptive floor.
+            assert!(rx.adaptive_wifi_subframes >= rx.initial_wifi_floor);
         }
     }
 
@@ -3229,9 +3229,13 @@ mod kani_pll_freeze_proofs {
             assert_eq!(out, 0);
         } else if x < 1.0 {
             assert_eq!(out, 1);
-        } else {
+        } else if x <= i16::MAX as f32 {
             assert!(out >= 1);
             assert!(out <= i16::MAX);
+            assert!((out as f32) >= x);
+            assert!(((out - 1) as f32) < x);
+        } else {
+            assert_eq!(out, i16::MAX);
         }
     }
 
