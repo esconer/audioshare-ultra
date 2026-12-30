@@ -1857,7 +1857,7 @@ unsafe fn find_best_pitch_period_cached_avx512(
             _mm512_fmadd_ps(t2, t2, _mm512_mul_ps(t0, t0)),
             _mm512_fmadd_ps(t3, t3, _mm512_mul_ps(t1, t1)),
         ));
-        let early_exit_thresh = tmpl_energy * 0.985;
+        let early_exit_thresh = tmpl_energy * 0.998004;
 
         let eval_lag = |lag: usize| -> f32 {
             let cp = h_ptr.add((template_start - lag) * 2);
@@ -2309,7 +2309,7 @@ unsafe fn find_best_pitch_period_avx512(
             _mm512_fmadd_ps(t2, t2, _mm512_mul_ps(t0, t0)),
             _mm512_fmadd_ps(t3, t3, _mm512_mul_ps(t1, t1)),
         ));
-        let early_exit_thresh = tmpl_energy * 0.985;
+        let early_exit_thresh = tmpl_energy * 0.998004;
 
         let eval_lag = |lag: usize| -> f32 {
             let cp = h_ptr.add((template_start - lag) * 2);
@@ -4314,7 +4314,7 @@ unsafe fn find_best_pitch_period_cached_avx2_fma(
         te0 = _mm256_fmadd_ps(t[6], t[6], te0);
         te1 = _mm256_fmadd_ps(t[7], t[7], te1);
         let tmpl_energy = hsum256_ps(_mm256_add_ps(te0, te1));
-        let early_exit_thresh = tmpl_energy * 0.985;
+        let early_exit_thresh = tmpl_energy * 0.998004;
 
         let eval_lag = |lag: usize| -> f32 {
             let cp = h_ptr.add((template_start - lag) * 2);
@@ -5716,7 +5716,7 @@ unsafe fn find_best_pitch_period_cached_neon(
             te1 = vfmaq_f32(te1, t[blk * 2 + 1], t[blk * 2 + 1]);
         }
         let tmpl_energy = vaddvq_f32(vaddq_f32(te0, te1));
-        let early_exit_thresh = tmpl_energy * 0.985;
+        let early_exit_thresh = tmpl_energy * 0.998004;
 
         let eval_lag = |lag: usize| -> f32 {
             let cp = h_ptr.add((template_start - lag) * 2);
@@ -6383,7 +6383,7 @@ fn find_best_pitch_period_cached_scalar(
     for &v in tmpl {
         tmpl_energy += v * v;
     }
-    let early_exit_thresh = tmpl_energy * 0.985;
+    let early_exit_thresh = tmpl_energy * 0.998004;
 
     let mut best_lag = SUBFRAME_FRAMES;
     let mut best_score = f32::MIN;
@@ -10612,6 +10612,33 @@ mod tests {
         assert_eq!(
             ramp2, expected2,
             "smooth > +1.12 overshoot must not false-trigger delayed-seam crossfade"
+        );
+    }
+
+    #[test]
+    fn wsola_short_lag_ramp_does_not_false_early_exit() {
+        // Low-frequency tone (~185 Hz, period ~259 frames) has a smooth monotonic
+        // segment where lag=16 achieves r^2 ~ 0.9905 (> old 0.985 early_exit_thresh
+        // but < exact 1/1.002 Cauchy-Schwarz bound 0.998004). Verify WSOLA does not
+        // short-circuit onto lag=16 and instead selects the true period (~259 or 519).
+        let mut seq = ZeroJitterSequencer::new();
+        let freq = 185.0f32;
+        for s in 0..8u16 {
+            let mut frame = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            for i in 0..SUBFRAME_FRAMES {
+                let n = s as usize * SUBFRAME_FRAMES + i;
+                let v = ((n as f32) * std::f32::consts::TAU * freq / 48_000.0).sin() * 0.5;
+                frame[i * 2] = v;
+                frame[i * 2 + 1] = v;
+            }
+            assert!(seq.push_primary(s, &frame));
+            let mut out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            assert_eq!(seq.pop_next(s, &mut out), STATUS_PRIMARY_LOSSLESS);
+        }
+        let (lag, frac) = seq.find_best_pitch_period();
+        assert!(
+            lag >= 250,
+            "WSOLA falsely early-exited onto short lag={lag} (frac={frac}) instead of ~259/519"
         );
     }
 }
