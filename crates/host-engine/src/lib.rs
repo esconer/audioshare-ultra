@@ -3538,23 +3538,27 @@ impl HostEngine {
             telemetry
                 .active_codec_mode
                 .store(dynamic_codec_mode as u8, Ordering::Relaxed);
-            if profile == QualityProfile::SmartAuto && has_targets && !cached_all_usb {
-                if is_dtx_active {
-                    probe_gate.observe_dtx_silence(tick_now);
-                } else if probe_gate.observe_tx_mode(
-                    dynamic_codec_mode,
-                    worst_loss_permille,
-                    tick_now,
-                ) {
-                    audioshare_protocol::diagnostics::info(
-                        "host-tx",
-                        format!(
-                            "lossless_lockout=engaged duration_s={} fast_collapses={} worst_loss_permille={}",
-                            SMART_AUTO_LOSSLESS_LOCKOUT.as_secs(),
-                            probe_gate.fast_collapses,
-                            worst_loss_permille,
-                        ),
-                    );
+            if profile == QualityProfile::SmartAuto && !cached_all_usb {
+                let has_connected_clients =
+                    has_targets || telemetry.active_clients_count.load(Ordering::Relaxed) > 0;
+                if has_connected_clients {
+                    if !has_targets || is_dtx_active {
+                        probe_gate.observe_dtx_silence(tick_now);
+                    } else if probe_gate.observe_tx_mode(
+                        dynamic_codec_mode,
+                        worst_loss_permille,
+                        tick_now,
+                    ) {
+                        audioshare_protocol::diagnostics::info(
+                            "host-tx",
+                            format!(
+                                "lossless_lockout=engaged duration_s={} fast_collapses={} worst_loss_permille={}",
+                                SMART_AUTO_LOSSLESS_LOCKOUT.as_secs(),
+                                probe_gate.fast_collapses,
+                                worst_loss_permille,
+                            ),
+                        );
+                    }
                 }
             }
 
@@ -4383,12 +4387,13 @@ pub mod sim_internals {
     pub const SMART_AUTO_MASTER_PROMOTE_SECS: u64 = 0;
     /// Wi-Fi automatic 24-bit Master promotion is blocked by default in SmartAuto.
     pub const SMART_AUTO_24B_BLOCK_DEFAULT: bool = true;
-    /// Clean dwell (seconds) in `<= 120‰` Opus before probing back to Lossless.
+    /// Clean dwell (seconds) in `<= 120‰` Opus before probing back to Lossless
+    /// (doubled to 30 s progressive backoff once `fast_collapses >= 1`).
     pub const SMART_AUTO_LOSSLESS_DWELL_SECS: u64 = super::SMART_AUTO_PROBE_DWELL.as_secs();
     /// Fast collapse threshold (seconds) out of Lossless into Opus.
     pub const SMART_AUTO_FAST_COLLAPSE_WINDOW_SECS: u64 =
         super::SMART_AUTO_FAST_COLLAPSE_WINDOW.as_secs();
-    /// Consecutive `< 25 s` collapses required to engage Lossless lockout.
+    /// Consecutive `< 25 s` collapses with `> 45‰` loss required to engage Lossless lockout.
     pub const SMART_AUTO_LOCKOUT_COLLAPSE_COUNT: u8 = super::SMART_AUTO_LOCKOUT_COLLAPSE_COUNT;
     /// Duration (seconds) of the Lossless lockout after repeated fast collapses.
     pub const SMART_AUTO_LOSSLESS_LOCKOUT_SECS: u64 = super::SMART_AUTO_LOSSLESS_LOCKOUT.as_secs();
@@ -4477,6 +4482,10 @@ pub mod sim_internals {
 
         pub fn sync_dwell(&mut self, raw_loss_permille: u16, governor: &LossGovernor, now: Instant) {
             self.0.sync_dwell(raw_loss_permille, &governor.0, now);
+        }
+
+        pub fn observe_dtx_silence(&mut self, now: Instant) {
+            self.0.observe_dtx_silence(now);
         }
 
         pub fn observe_tx_mode(

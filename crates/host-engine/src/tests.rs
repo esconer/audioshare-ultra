@@ -3002,7 +3002,7 @@ fn test_smart_auto_probe_gate_fast_collapse_suppresses_pair_fec_and_bt_guard() {
     assert!(!gate.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, base));
     assert!(!gate.should_suppress_pair_fec());
 
-    // BT earbuds switching within < 2 s has worst_loss_permille <= 45 and
+    // BT earbuds switching within < 25 s has worst_loss_permille <= 45 and
     // MUST NOT trigger fast-collapse pair_fec suppression or lockout.
     assert!(!gate.observe_tx_mode(
         CodecMode::OpusRld,
@@ -3012,7 +3012,7 @@ fn test_smart_auto_probe_gate_fast_collapse_suppresses_pair_fec_and_bt_guard() {
     assert!(!gate.should_suppress_pair_fec());
     assert_eq!(gate.fast_collapses, 0);
 
-    // Re-enter Lossless and collapse within < 2 s due to real loss (> 45‰):
+    // Re-enter Lossless and collapse within < 25 s due to real loss (> 45‰):
     // suppresses opportunistic `pair_fec` without yet engaging 300 s lockout.
     let t1 = base + Duration::from_secs(20);
     assert!(!gate.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, t1));
@@ -3036,6 +3036,45 @@ fn test_smart_auto_probe_gate_fast_collapse_suppresses_pair_fec_and_bt_guard() {
     ));
     assert_eq!(gate.fast_collapses, 0);
     assert!(!gate.should_suppress_pair_fec());
+}
+
+#[test]
+fn test_smart_auto_probe_gate_dtx_silence_pauses_dwell_since() {
+    let base = Instant::now();
+    let mut governor = LossGovernor::new(base);
+    let mut gate = SmartAutoProbeGate::new();
+
+    // Put governor in compressed Opus state (`> 45‰`, `<= 120‰`) with hold expired
+    // so dwell_since is armed.
+    governor.update(80, base);
+    let t_dwell_start = base + Duration::from_secs(13);
+    governor.update(0, t_dwell_start);
+    assert!(governor.value > SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE);
+    assert!(!gate.observe_tx_mode(CodecMode::OpusRld, governor.value, t_dwell_start));
+    let (floor, _) = gate.release_floor(0, &governor, t_dwell_start);
+    assert_eq!(floor, SMART_AUTO_PROBE_HOLD_FLOOR_PERMILLE);
+    assert_eq!(gate.dwell_since, Some(t_dwell_start));
+
+    // >= 30 s of DTX silence must shift dwell_since forward so it does NOT unlock
+    // Lossless on the first active tick after resume.
+    let t_dtx_1 = t_dwell_start + Duration::from_secs(15);
+    let t_dtx_2 = t_dtx_1 + Duration::from_secs(20);
+    gate.observe_dtx_silence(t_dtx_1);
+    gate.observe_dtx_silence(t_dtx_2);
+    assert_eq!(gate.dwell_since, Some(t_dtx_2));
+
+    // Rollback timestamp must be ignored.
+    gate.observe_dtx_silence(t_dwell_start);
+    assert_eq!(gate.dwell_since, Some(t_dtx_2));
+
+    let t_resume = t_dtx_2 + Duration::from_secs(1);
+    let (floor_after_resume, _) = gate.release_floor(0, &governor, t_resume);
+    assert_eq!(floor_after_resume, SMART_AUTO_PROBE_HOLD_FLOOR_PERMILLE);
+
+    // After full 15 s of *active* clean dwell post-resume, Lossless unlocks.
+    let t_unlocked = t_dtx_2 + Duration::from_secs(15);
+    let (floor_unlocked, _) = gate.release_floor(0, &governor, t_unlocked);
+    assert_eq!(floor_unlocked, 0);
 }
 
 #[test]
@@ -3079,7 +3118,7 @@ fn test_smart_auto_probe_gate_two_fast_collapses_engage_300s_lockout() {
     let mut governor = LossGovernor::new(base);
     let mut gate = SmartAutoProbeGate::new();
 
-    // Collapse #1 (< 2 s).
+    // Collapse #1 (< 25 s).
     assert!(!gate.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, base));
     let t_c1 = base + Duration::from_secs(1);
     update_smart_auto_governor(
@@ -3109,7 +3148,7 @@ fn test_smart_auto_probe_gate_two_fast_collapses_engage_300s_lockout() {
     assert!(governor.value <= SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE);
     assert!(!gate.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, t_reenter));
 
-    // Collapse #2 (< 2 s): engages 300 s Lossless lockout!
+    // Collapse #2 (< 25 s): engages 300 s Lossless lockout!
     let t_c2 = t_reenter + Duration::from_millis(1500);
     update_smart_auto_governor(
         75,

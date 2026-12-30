@@ -203,6 +203,7 @@ pub(crate) fn step_group_delay_hysteresis(
 /// with zero `unsafe` and zero `clock_gettime` FFI calls.
 pub(crate) trait GovernorClock: Copy + Ord + std::ops::Add<Duration, Output = Self> {
     fn saturating_duration_since(self, earlier: Self) -> Duration;
+    fn saturating_add(self, duration: Duration) -> Self;
 }
 
 impl GovernorClock for Instant {
@@ -210,12 +211,22 @@ impl GovernorClock for Instant {
     fn saturating_duration_since(self, earlier: Self) -> Duration {
         Instant::saturating_duration_since(&self, earlier)
     }
+
+    #[inline]
+    fn saturating_add(self, duration: Duration) -> Self {
+        self.checked_add(duration).unwrap_or(self)
+    }
 }
 
 impl GovernorClock for Duration {
     #[inline]
     fn saturating_duration_since(self, earlier: Self) -> Duration {
         self.saturating_sub(earlier)
+    }
+
+    #[inline]
+    fn saturating_add(self, duration: Duration) -> Self {
+        Duration::saturating_add(self, duration)
     }
 }
 
@@ -435,10 +446,18 @@ impl<T: GovernorClock> SmartAutoProbeGateGeneric<T> {
         }
     }
 
-    /// Pause the active Lossless timers across a DTX silence gap so silent
-    /// intervals do not count toward the 25 s fast-collapse window or the 60 s
-    /// collapse-reset threshold.
+    /// Pause the active Lossless and dwell timers across a DTX silence gap so
+    /// silent intervals do not count toward the 25 s fast-collapse window, the
+    /// 60 s collapse-reset threshold, or the 15 s / 30 s probe dwell window.
+    ///
+    /// Note: `lockout_until` intentionally keeps ticking on wall-clock time
+    /// across silence gaps (300 s cooldown design tradeoff).
     pub(crate) fn observe_dtx_silence(&mut self, now: T) {
+        if let Some(prev) = self.last_tick {
+            if now < prev {
+                return;
+            }
+        }
         let delta = self
             .last_tick
             .map(|prev| now.saturating_duration_since(prev))
@@ -446,8 +465,11 @@ impl<T: GovernorClock> SmartAutoProbeGateGeneric<T> {
         self.last_tick = Some(now);
         if self.was_lossless {
             if let Some(entered_at) = self.last_entered_lossless {
-                self.last_entered_lossless = Some(entered_at + delta);
+                self.last_entered_lossless = Some(entered_at.saturating_add(delta));
             }
+        }
+        if let Some(dwell_at) = self.dwell_since {
+            self.dwell_since = Some(dwell_at.saturating_add(delta));
         }
     }
 
@@ -2858,26 +2880,48 @@ mod kani_smart_auto_governors {
     #[kani::unwind(4)]
     fn prove_smart_auto_probe_gate_dtx_silence_pauses_timers() {
         let base = kani_epoch();
-        let dtx_s: u64 = kani::any();
+        let pre_dtx_s: u64 = kani::any();
+        let dtx1_s: u64 = kani::any();
+        let dtx2_s: u64 = kani::any();
         let active_s: u64 = kani::any();
-        kani::assume(dtx_s <= 120);
+        kani::assume(pre_dtx_s > 0 && pre_dtx_s <= 20);
+        kani::assume(dtx1_s <= 60);
+        kani::assume(dtx2_s <= 60);
         kani::assume(active_s <= 90);
 
         let mut gate = SmartAutoProbeGateGeneric::new();
         assert!(!gate.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, base));
-        let t_dtx_end = base + Duration::from_secs(dtx_s);
-        gate.observe_dtx_silence(t_dtx_end);
-        // Active Lossless duration is measured strictly from `last_entered_lossless`,
-        // which must have shifted forward by the exact DTX duration.
-        assert_eq!(gate.last_entered_lossless, Some(base + Duration::from_secs(dtx_s)));
+        // Advance active time before DTX starts and arm dwell_since.
+        let t_pre = base + Duration::from_secs(pre_dtx_s);
+        assert!(!gate.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, t_pre));
+        gate.dwell_since = Some(t_pre);
 
-        let t_collapse = t_dtx_end + Duration::from_secs(active_s);
+        // Two consecutive DTX silence ticks accumulate pause duration.
+        let t_dtx1 = t_pre + Duration::from_secs(dtx1_s);
+        gate.observe_dtx_silence(t_dtx1);
+        let t_dtx2 = t_dtx1 + Duration::from_secs(dtx2_s);
+        gate.observe_dtx_silence(t_dtx2);
+        let total_dtx = Duration::from_secs(dtx1_s + dtx2_s);
+
+        // Active Lossless duration and dwell_since must both shift forward by
+        // the exact accumulated DTX duration.
+        assert_eq!(gate.last_entered_lossless, Some(base + total_dtx));
+        assert_eq!(gate.dwell_since, Some(t_pre + total_dtx));
+        assert_eq!(gate.last_tick, Some(t_dtx2));
+
+        // Rollback guard: a timestamp earlier than last_tick must be ignored.
+        gate.observe_dtx_silence(base);
+        assert_eq!(gate.last_tick, Some(t_dtx2));
+        assert_eq!(gate.last_entered_lossless, Some(base + total_dtx));
+        assert_eq!(gate.dwell_since, Some(t_pre + total_dtx));
+
+        let t_collapse = t_dtx2 + Duration::from_secs(active_s);
         let _ = gate.observe_tx_mode(
             CodecMode::OpusRld,
             SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE + 1,
             t_collapse,
         );
-        if active_s < SMART_AUTO_FAST_COLLAPSE_WINDOW.as_secs() {
+        if pre_dtx_s + active_s < SMART_AUTO_FAST_COLLAPSE_WINDOW.as_secs() {
             assert_eq!(gate.fast_collapses, 1);
             kani::cover!(true, "dtx_gap_preserves_fast_collapse");
         } else {
