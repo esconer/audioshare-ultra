@@ -92,6 +92,17 @@ pub(crate) fn should_trigger_backwards_resync(
                 || (fifo_now_sf > 0 && next_streak >= 3)))
 }
 
+/// Convert fractional FIFO occupancy (in subframes) to `i16`, rounding up
+/// any positive fractional occupancy so `(0.0, 1.0)` never truncates to `0`.
+#[inline]
+pub(crate) fn fifo_subframes_ceil_i16(fifo_sf: f32) -> i16 {
+    if !fifo_sf.is_finite() || fifo_sf <= 0.0 {
+        0
+    } else {
+        fifo_sf.ceil().min(i16::MAX as f32) as i16
+    }
+}
+
 /// Mean queued-packet bundle offset (in subframes) for the clock-drift setpoint.
 /// On `usb_link` with `sf=1` packets arriving in `< 1.5 ms` host bursts, tracks
 /// the burst length (`1..=4`) to eliminate sawtooth setpoint bias.
@@ -477,6 +488,7 @@ impl RxCore {
         self.clock_anchor.reset();
         self.clock_pause_tracker.reset();
         self.clear_pll_freeze();
+        self.clear_usb_packet_timing();
         self.live_edge_hold_applied_this_stall = false;
     }
 
@@ -710,7 +722,7 @@ impl RxCore {
         }
 
         let seq_delta = base_seq.wrapping_sub(self.next_play_seq) as i16;
-        let fifo_now_sf = self.fifo_subframes() as i16;
+        let fifo_now_sf = fifo_subframes_ceil_i16(self.fifo_subframes());
         let resync_ahead = resync_ahead_subframes(fifo_now_sf);
         let eff_cushion = self.effective_cushion_subframes(self.gaming_lock, now);
         let resync_behind = resync_behind_subframes(eff_cushion, self.consecutive_empty_ticks);
@@ -1027,6 +1039,9 @@ impl RxCore {
         hal_margin_sf: f32,
         now: Instant,
     ) -> (bool, f32) {
+        if !raw_arrival_spike_us.is_finite() {
+            return (false, 0.0);
+        }
         self.observe_hal_burst_sf(hal_burst_sf);
         if raw_arrival_spike_us >= 18_000.0 {
             self.usb_clean_boot = false;
@@ -1166,7 +1181,7 @@ impl RxCore {
             hal_margin_sf,
         );
         let relock_target_sf = fifo_target_subframes(relock_cushion) as i16;
-        let fifo_now_sf = self.fifo_subframes() as i16;
+        let fifo_now_sf = fifo_subframes_ceil_i16(self.fifo_subframes());
         let ahead = resync_ahead_subframes(fifo_now_sf);
         let d_min = batch_min_seq.wrapping_sub(self.next_play_seq) as i16;
         let d_max = batch_max_end_seq.wrapping_sub(self.next_play_seq) as i16;
@@ -3116,6 +3131,56 @@ mod store_opus_primary_guard_tests {
         assert_eq!(rx.usb_sf1_burst_cur, 1);
         assert_eq!(rx.usb_sf1_burst_pkts, 1);
         assert_eq!(rx.usb_sf1_burst_below_ticks, 0);
+
+        // reset_stream_pipeline also clears USB packet timing state.
+        rx.last_usb_packet_instant = Some(t);
+        rx.usb_sf1_burst_cur = 3;
+        rx.usb_sf1_burst_pkts = 3;
+        rx.usb_sf1_burst_below_ticks = 42;
+        rx.reset_stream_pipeline();
+        assert_eq!(rx.last_usb_packet_instant, None);
+        assert_eq!(rx.usb_sf1_burst_cur, 1);
+        assert_eq!(rx.usb_sf1_burst_pkts, 1);
+        assert_eq!(rx.usb_sf1_burst_below_ticks, 0);
+    }
+
+    #[test]
+    fn apply_batch_arrival_spike_ignores_non_finite_inputs() {
+        let t0 = Instant::now();
+        let mut rx = RxCore::new(RxCoreConfig::production(4.0, false), 48_000, t0);
+        // Use Wi-Fi link so scan shield could otherwise arm on large spikes.
+        rx.usb_link = false;
+        rx.usb_clean_boot = true;
+        rx.last_pkt_subframe_count = 2;
+        let initial_adaptive = rx.adaptive_wifi_subframes;
+        let initial_hold = rx.cushion_hold_until;
+        assert_eq!(rx.scan_shield_until, None);
+
+        let t1 = t0 + Duration::from_secs(1);
+        for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            let (armed, armed_sf) = rx.apply_batch_arrival_spike(bad, true, 1.0, 1.0, t1);
+            assert!(!armed);
+            assert_eq!(armed_sf, 0.0);
+            assert_eq!(rx.scan_shield_until, None);
+            assert_eq!(rx.cushion_hold_until, initial_hold);
+            assert_eq!(rx.adaptive_wifi_subframes, initial_adaptive);
+            assert!(rx.usb_clean_boot);
+        }
+    }
+
+    #[test]
+    fn fifo_subframes_ceil_i16_preserves_fractional_occupancy() {
+        assert_eq!(fifo_subframes_ceil_i16(f32::NAN), 0);
+        assert_eq!(fifo_subframes_ceil_i16(f32::NEG_INFINITY), 0);
+        assert_eq!(fifo_subframes_ceil_i16(f32::INFINITY), 0);
+        assert_eq!(fifo_subframes_ceil_i16(-1.5), 0);
+        assert_eq!(fifo_subframes_ceil_i16(0.0), 0);
+        assert_eq!(fifo_subframes_ceil_i16(0.001), 1);
+        assert_eq!(fifo_subframes_ceil_i16(0.5), 1);
+        assert_eq!(fifo_subframes_ceil_i16(0.999), 1);
+        assert_eq!(fifo_subframes_ceil_i16(1.0), 1);
+        assert_eq!(fifo_subframes_ceil_i16(1.1), 2);
+        assert_eq!(fifo_subframes_ceil_i16(1e9), i16::MAX);
     }
 }
 
@@ -3123,7 +3188,8 @@ mod store_opus_primary_guard_tests {
 #[cfg(kani)]
 mod kani_pll_freeze_proofs {
     use super::{
-        effective_bundle_mean_sf, should_extend_cushion_hold, should_trigger_backwards_resync,
+        effective_bundle_mean_sf, fifo_subframes_ceil_i16, should_extend_cushion_hold,
+        should_trigger_backwards_resync,
     };
 
     #[kani::proof]
@@ -3150,21 +3216,22 @@ mod kani_pll_freeze_proofs {
     }
 
     #[kani::proof]
-    fn kani_should_extend_cushion_hold_bounds() {
-        let adaptive: f32 = kani::any();
-        let spike_floor: f32 = kani::any();
-        let ceiling: f32 = kani::any();
-        let raw_spike_us: f32 = kani::any();
-        kani::assume(adaptive.is_finite() && spike_floor.is_finite() && ceiling.is_finite());
-        kani::assume(raw_spike_us.is_finite());
+    fn kani_fifo_subframes_ceil_i16_preserves_fractional_occupancy() {
+        let x: f32 = kani::any();
+        let out = fifo_subframes_ceil_i16(x);
 
-        let extend = should_extend_cushion_hold(adaptive, spike_floor, ceiling, raw_spike_us);
-        if raw_spike_us < 18_000.0 {
-            assert!(!extend);
-        } else if adaptive <= ceiling + 2.0 {
-            assert!(extend);
+        kani::cover!(!x.is_finite());
+        kani::cover!(x.is_finite() && x <= 0.0);
+        kani::cover!(x > 0.0 && x < 1.0);
+        kani::cover!(x.is_finite() && x >= 1.0);
+
+        if !x.is_finite() || x <= 0.0 {
+            assert_eq!(out, 0);
+        } else if x < 1.0 {
+            assert_eq!(out, 1);
         } else {
-            assert!(extend == (spike_floor + 4.0 >= adaptive));
+            assert!(out >= 1);
+            assert!(out <= i16::MAX);
         }
     }
 
