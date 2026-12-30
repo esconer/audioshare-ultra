@@ -1551,11 +1551,139 @@ pub const SCAN_SHIELD_TRIGGER_EMPTY_TICKS: u16 = 20;
 pub const SCAN_SHIELD_2SF_TRIGGER_EMPTY_TICKS: u16 = 48;
 pub const SCAN_SHIELD_MAX_SUBFRAMES: f32 = 110.0; // 275 ms
 pub const SCAN_SHIELD_HOLD: Duration = Duration::from_secs(25);
+/// Minimum total arrival-spike span (34 sf = 85 ms, safely above the 70 ms
+/// 2-sf non-BT Wi-Fi ceiling) that arms `scan_shield` via arrival-spike
+/// detection without waiting for 120 ms of post-drain empty ticks.
+pub const NON_BT_SPIKE_SHIELD_MIN_SUBFRAMES: u16 = 34;
+/// Minimum separation between two distinct scan-shield bursts so packets in
+/// the same post-stall flush clump do not count as a repeat burst.
+pub const SCAN_SHIELD_REPEAT_BURST_DEBOUNCE: Duration = Duration::from_millis(500);
+/// Window within which a second distinct scan-shield burst promotes the shield
+/// from fast 3 s clean-window disarm to the periodic-scan hold.
+pub const SCAN_SHIELD_REPEAT_BURST_WINDOW: Duration = Duration::from_secs(20);
+/// Hold duration for periodic non-BT Wi-Fi scan bursts (8 s, refreshed on each
+/// new burst): bridges periodic 1-8 s OS/firmware scan cadences continuously
+/// while still allowing clean recovery within ~10 s once the link settles.
+pub const SCAN_SHIELD_REPEAT_BURST_HOLD: Duration = Duration::from_secs(6);
+
+/// USB tethering repeat-stall protection: isolated USB hiccups stay capped at
+/// `USB_ADAPTIVE_MAX_SUBFRAMES` (30 ms), while repeated `>= 25 ms` stalls
+/// within 10 s temporarily lift the USB ceiling to 42.5 ms for 8 s so RNDIS/NCM
+/// 30-40 ms stall clusters play cleanly without raising clean-USB latency.
+pub const USB_REPEAT_STALL_THRESHOLD_US: f32 = 25_000.0;
+pub const USB_REPEAT_STALL_DEBOUNCE: Duration = Duration::from_millis(250);
+pub const USB_REPEAT_STALL_WINDOW: Duration = Duration::from_secs(10);
+pub const USB_REPEAT_STALL_HOLD: Duration = Duration::from_secs(8);
+pub const USB_REPEAT_STALL_MAX_SUBFRAMES: f32 = 17.0; // 42.5 ms
 
 #[inline]
 fn next_scan_shield_subframes(current: f32, consecutive_empty_ticks: u16) -> f32 {
     let needed = (consecutive_empty_ticks as f32 + 12.0).min(SCAN_SHIELD_MAX_SUBFRAMES);
     current.max(needed)
+}
+
+/// Arms `scan_shield` from an arrival-spike span (total stall duration, rather
+/// than post-drain empty ticks). On BT links, `>= 20 sf` (50 ms) arms the
+/// shield; on non-BT Wi-Fi, `>= 34 sf` (85 ms, strictly above the 70 ms base
+/// ceiling) arms the shield with a tight `+6 sf` (+15 ms) headroom so periodic
+/// 85-135 ms off-channel radio pauses are absorbed without inflating clean links.
+#[inline]
+pub fn update_scan_shield_from_spike(
+    bt_active: bool,
+    pkt_subframes: u8,
+    spike_subframes: u16,
+    now: Instant,
+    shield_until: &mut Option<Instant>,
+    shield_subframes: &mut f32,
+) -> bool {
+    let _ = pkt_subframes;
+    let trigger = if bt_active {
+        spike_subframes >= SCAN_SHIELD_TRIGGER_EMPTY_TICKS
+    } else {
+        spike_subframes >= NON_BT_SPIKE_SHIELD_MIN_SUBFRAMES
+    };
+    if trigger {
+        let headroom = if bt_active || spike_subframes >= SCAN_SHIELD_2SF_TRIGGER_EMPTY_TICKS {
+            12.0
+        } else {
+            6.0
+        };
+        let needed = (spike_subframes as f32 + headroom).min(SCAN_SHIELD_MAX_SUBFRAMES);
+        *shield_until = Some(now + SCAN_SHIELD_HOLD);
+        *shield_subframes = shield_subframes.max(needed);
+        return true;
+    }
+    false
+}
+
+/// Records a scan-shield arming burst. An isolated burst keeps the fast 3 s
+/// clean-window disarm; a second distinct burst arriving `0.5 s ..= 20 s` later
+/// arms `repeat_until` for `SCAN_SHIELD_HOLD` (25 s) so periodic off-channel
+/// Wi-Fi scans do not repeatedly drop and re-starve the buffer.
+#[inline]
+pub fn record_scan_shield_burst(
+    now: Instant,
+    last_burst: &mut Option<Instant>,
+    repeat_until: &mut Option<Instant>,
+) -> bool {
+    if let Some(prev) = *last_burst {
+        let elapsed = now.saturating_duration_since(prev);
+        if elapsed < SCAN_SHIELD_REPEAT_BURST_DEBOUNCE {
+            return false;
+        }
+        if elapsed <= SCAN_SHIELD_REPEAT_BURST_WINDOW {
+            *last_burst = Some(now);
+            *repeat_until = Some(now + SCAN_SHIELD_REPEAT_BURST_HOLD);
+            return true;
+        }
+    }
+    *last_burst = Some(now);
+    false
+}
+
+/// Tracks repeated `>= 25 ms` USB tethering stalls. Isolated stalls keep the
+/// 30 ms base USB ceiling; a second distinct `>= 25 ms` stall arriving
+/// `0.25 s ..= 10 s` later arms `repeat_until` for 8 s.
+#[inline]
+pub fn update_usb_repeat_stall(
+    raw_spike_us: f32,
+    now: Instant,
+    last_stall: &mut Option<Instant>,
+    repeat_until: &mut Option<Instant>,
+) -> bool {
+    if !raw_spike_us.is_finite() || raw_spike_us < USB_REPEAT_STALL_THRESHOLD_US {
+        return false;
+    }
+    if let Some(prev) = *last_stall {
+        let elapsed = now.saturating_duration_since(prev);
+        if elapsed < USB_REPEAT_STALL_DEBOUNCE {
+            return false;
+        }
+        if elapsed <= USB_REPEAT_STALL_WINDOW {
+            *last_stall = Some(now);
+            *repeat_until = Some(now + USB_REPEAT_STALL_HOLD);
+            return true;
+        }
+    }
+    *last_stall = Some(now);
+    false
+}
+
+/// Effective USB adaptive ceiling: 30 ms (`USB_ADAPTIVE_MAX_SUBFRAMES`) on
+/// normal/clean USB, temporarily lifted to 42.5 ms (`USB_REPEAT_STALL_MAX_SUBFRAMES`)
+/// while repeated `>= 25 ms` USB stalls are active.
+#[inline]
+pub fn effective_usb_ceiling(
+    hal_burst_sf: f32,
+    hal_margin_sf: f32,
+    repeat_stall_active: bool,
+) -> f32 {
+    let base = if repeat_stall_active {
+        USB_REPEAT_STALL_MAX_SUBFRAMES
+    } else {
+        USB_ADAPTIVE_MAX_SUBFRAMES
+    };
+    base.max(hal_burst_sf + hal_margin_sf + 4.0)
 }
 
 #[inline]

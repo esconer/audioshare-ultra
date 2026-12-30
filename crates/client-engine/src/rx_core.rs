@@ -34,7 +34,8 @@ use audioshare_protocol::{SAMPLE_RATE, SUBFRAME_STEREO_SAMPLES};
 use super::clock_sync::{
     arm_clean_recovery_trim_on_target_drop, base_wifi_ceiling, clock_anchor_floor_subframes,
     clock_loop_observation, decay_adaptive_cushion_synced, decay_expired_scan_shield,
-    disarm_non_bt_scan_shield_on_clean_windows, effective_link_ceiling, fifo_target_subframes,
+    disarm_non_bt_scan_shield_on_clean_windows, effective_link_ceiling, effective_usb_ceiling,
+    fifo_target_subframes, record_scan_shield_burst,
     gaming_base_target_subframes, hal_burst_margin_for_link,
     in_flight_wait_for_cushion, is_contiguous_clump_continuation, is_link_jittering,
     late_drop_cushion_lift_subframes, live_jump_scan_shield_span,
@@ -45,6 +46,7 @@ use super::clock_sync::{
     should_jump_live_edge_blackout, should_relock_medium_blackout,
     spike_cushion_subframes_with_hal, spike_hold_duration, trim_clean_recovery_backlog_with_hal,
     trim_post_stall_backlog_with_hal_and_loss, update_pkt_subframe_count, update_scan_shield,
+    update_scan_shield_from_spike, update_usb_repeat_stall,
     usb_clean_floor_subframes, ClockAnchorSample, ClockLoopPauseTracker, ClockSetpointAnchor,
     LateDropCushionTracker, LossWindow, OwdTracker, ADAPTIVE_DECAY_MAX_FEC_PERMILLE,
     MEDIUM_BLACKOUT_RELOCK_COOLDOWN, MEDIUM_BLACKOUT_RELOCK_WINDOW,
@@ -194,7 +196,7 @@ impl RxCoreConfig {
             usb_link,
             bt_active: !usb_link && bt_active,
             initial_jitter_estimate_us: 2500.0,
-            non_bt_short_pkt_spike_shield_us: 140_000.0,
+            non_bt_short_pkt_spike_shield_us: 85_000.0,
             backwards_resync_min_silence: Duration::from_millis(500),
             prebuffer_base_floor_cap_subframes: None,
             snap_trim_to_packet_boundary: true,
@@ -356,6 +358,10 @@ pub struct RxCore {
     pub scan_shield_until: Option<Instant>,
     pub scan_shield_subframes: f32,
     pub scan_shield_clean_windows: u16,
+    pub last_scan_shield_burst_instant: Option<Instant>,
+    pub scan_shield_repeat_burst_until: Option<Instant>,
+    pub last_usb_heavy_stall_instant: Option<Instant>,
+    pub usb_repeat_stall_until: Option<Instant>,
     pub medium_blackout_relock_until: Option<Instant>,
     pub medium_blackout_relock_cooldown_until: Option<Instant>,
     pub pre_blackout_scan_shield_active: bool,
@@ -442,6 +448,10 @@ impl RxCore {
             scan_shield_until: None,
             scan_shield_subframes: 0.0,
             scan_shield_clean_windows: 0,
+            last_scan_shield_burst_instant: None,
+            scan_shield_repeat_burst_until: None,
+            last_usb_heavy_stall_instant: None,
+            usb_repeat_stall_until: None,
             medium_blackout_relock_until: None,
             medium_blackout_relock_cooldown_until: None,
             pre_blackout_scan_shield_active: false,
@@ -508,6 +518,8 @@ impl RxCore {
         self.usb_sf1_burst_cur = 1;
         self.usb_sf1_burst_pkts = 1;
         self.usb_sf1_burst_below_ticks = 0;
+        self.last_usb_heavy_stall_instant = None;
+        self.usb_repeat_stall_until = None;
     }
 
     /// Finish resetting RX state after an output device reopen completes.
@@ -555,6 +567,8 @@ impl RxCore {
                 self.scan_shield_until = None;
                 self.scan_shield_subframes = 0.0;
                 self.scan_shield_clean_windows = 0;
+                self.last_scan_shield_burst_instant = None;
+                self.scan_shield_repeat_burst_until = None;
                 self.last_spike_instant = None;
                 self.clean_recovery_trim_until = None;
                 self.clear_pll_freeze();
@@ -575,6 +589,8 @@ impl RxCore {
         self.scan_shield_until = None;
         self.scan_shield_subframes = 0.0;
         self.scan_shield_clean_windows = 0;
+        self.last_scan_shield_burst_instant = None;
+        self.scan_shield_repeat_burst_until = None;
         self.last_spike_instant = None;
         self.clean_recovery_trim_until = None;
         self.clear_pll_freeze();
@@ -625,8 +641,18 @@ impl RxCore {
         hal_burst_sf: f32,
         hal_margin_sf: f32,
     ) -> f32 {
+        if self.usb_link {
+            self.scan_shield_until = None;
+            self.scan_shield_subframes = 0.0;
+            self.scan_shield_repeat_burst_until = None;
+            let repeat_stall = self.usb_repeat_stall_until.is_some_and(|u| now < u);
+            if !repeat_stall {
+                self.usb_repeat_stall_until = None;
+            }
+            return effective_usb_ceiling(hal_burst_sf, hal_margin_sf, repeat_stall);
+        }
         effective_link_ceiling(
-            self.usb_link,
+            false,
             bt_active,
             self.last_pkt_subframe_count,
             now,
@@ -919,6 +945,16 @@ impl RxCore {
             now,
         );
         let hal_floor_now = hal_burst_sf + hal_margin_now;
+        if self.usb_link
+            && update_usb_repeat_stall(
+                raw_spike_us,
+                now,
+                &mut self.last_usb_heavy_stall_instant,
+                &mut self.usb_repeat_stall_until,
+            )
+        {
+            self.cushion_hold_until = self.cushion_hold_until.max(now + Duration::from_secs(6));
+        }
         let wifi_ceiling = self
             .link_ceiling(bt_now, now, hal_burst_sf, hal_margin_now)
             .max(self.initial_wifi_floor);
@@ -944,7 +980,7 @@ impl RxCore {
         if spike_triggers_shield {
             let was_unarmed = self.scan_shield_until.is_none_or(|u| now >= u);
             let prev_sf = self.scan_shield_subframes;
-            shield_armed = update_scan_shield(
+            shield_armed = update_scan_shield_from_spike(
                 bt_now,
                 self.last_pkt_subframe_count,
                 ((raw_spike_us / 2500.0).ceil() as u16).max(20),
@@ -953,6 +989,13 @@ impl RxCore {
                 &mut self.scan_shield_subframes,
             );
             if shield_armed {
+                if !bt_now {
+                    record_scan_shield_burst(
+                        now,
+                        &mut self.last_scan_shield_burst_instant,
+                        &mut self.scan_shield_repeat_burst_until,
+                    );
+                }
                 self.adaptive_wifi_subframes =
                     self.adaptive_wifi_subframes.max(self.scan_shield_subframes);
                 self.scan_shield_clean_windows = 0;
@@ -1067,6 +1110,16 @@ impl RxCore {
         let bt_now = !self.usb_link && bt_active;
         let bt_coex_floor = bt_coex_floor_for_link(link_base_floor, bt_now);
         self.initial_wifi_floor = wifi_floor_for_packet(bt_coex_floor, self.last_pkt_subframe_count);
+        if self.usb_link
+            && update_usb_repeat_stall(
+                raw_arrival_spike_us,
+                now,
+                &mut self.last_usb_heavy_stall_instant,
+                &mut self.usb_repeat_stall_until,
+            )
+        {
+            self.cushion_hold_until = self.cushion_hold_until.max(now + Duration::from_secs(6));
+        }
         let ceiling = self
             .link_ceiling(bt_active, now, hal_burst_sf, hal_margin_sf)
             .max(self.initial_wifi_floor);
@@ -1094,7 +1147,7 @@ impl RxCore {
             let empty_equiv = ((raw_arrival_spike_us / 2500.0).ceil() as u16).max(20);
             let was_unarmed = self.scan_shield_until.is_none_or(|u| now >= u);
             let prev_sf = self.scan_shield_subframes;
-            if update_scan_shield(
+            if update_scan_shield_from_spike(
                 bt_active,
                 self.last_pkt_subframe_count,
                 empty_equiv,
@@ -1103,6 +1156,13 @@ impl RxCore {
                 &mut self.scan_shield_subframes,
             ) {
                 shield_armed = true;
+                if !bt_active {
+                    record_scan_shield_burst(
+                        now,
+                        &mut self.last_scan_shield_burst_instant,
+                        &mut self.scan_shield_repeat_burst_until,
+                    );
+                }
                 self.scan_shield_clean_windows = 0;
                 self.adaptive_wifi_subframes =
                     self.adaptive_wifi_subframes.max(self.scan_shield_subframes);
@@ -1243,6 +1303,13 @@ impl RxCore {
                 &mut self.scan_shield_until,
                 &mut self.scan_shield_subframes,
             ) {
+                if !bt_active {
+                    record_scan_shield_burst(
+                        now,
+                        &mut self.last_scan_shield_burst_instant,
+                        &mut self.scan_shield_repeat_burst_until,
+                    );
+                }
                 let ceil = self.link_ceiling(bt_active, now, hal_burst_sf, hal_margin_sf);
                 self.adaptive_wifi_subframes = self
                     .adaptive_wifi_subframes
@@ -1982,6 +2049,13 @@ impl RxCore {
                     )
                 };
                 if shield_armed {
+                    if !bt_now {
+                        record_scan_shield_burst(
+                            now,
+                            &mut self.last_scan_shield_burst_instant,
+                            &mut self.scan_shield_repeat_burst_until,
+                        );
+                    }
                     self.scan_shield_clean_windows = 0;
                     if was_unarmed || self.scan_shield_subframes > prev_sf + 0.5 {
                         shield_newly_armed = true;
@@ -2080,22 +2154,36 @@ impl RxCore {
         let closed = self.loss_window.close();
         self.owd_tracker.close_window();
         let dtx_or_unready = !self.prebuffer_ready || self.server_dtx_silent;
+        let repeat_burst_hold_active = !self.usb_link
+            && !self.server_dtx_silent
+            && self.scan_shield_repeat_burst_until.is_some_and(|u| now < u);
+        if !repeat_burst_hold_active {
+            self.scan_shield_repeat_burst_until = None;
+        }
         if self.server_dtx_silent {
             self.scan_shield_until = None;
             self.scan_shield_subframes = 0.0;
             self.scan_shield_clean_windows = 0;
+            self.last_scan_shield_burst_instant = None;
+            self.scan_shield_repeat_burst_until = None;
         } else if !self.usb_link && self.prebuffer_ready {
-            if now >= self.cushion_hold_until && closed == 0 && self.consecutive_empty_ticks == 0 {
+            if !repeat_burst_hold_active
+                && now >= self.cushion_hold_until
+                && closed == 0
+                && self.consecutive_empty_ticks == 0
+            {
                 self.scan_shield_clean_windows = self.scan_shield_clean_windows.saturating_add(1);
             } else {
                 self.scan_shield_clean_windows = 0;
             }
-            if disarm_non_bt_scan_shield_on_clean_windows(
-                bt_active,
-                self.scan_shield_clean_windows,
-                &mut self.scan_shield_until,
-                &mut self.scan_shield_subframes,
-            ) {
+            if !repeat_burst_hold_active
+                && disarm_non_bt_scan_shield_on_clean_windows(
+                    bt_active,
+                    self.scan_shield_clean_windows,
+                    &mut self.scan_shield_until,
+                    &mut self.scan_shield_subframes,
+                )
+            {
                 self.scan_shield_clean_windows = 0;
                 self.clean_recovery_trim_until = Some(now + Duration::from_millis(400));
             }
@@ -2114,7 +2202,7 @@ impl RxCore {
             self.cushion_hold_until = now + adaptive_hold_duration(self.usb_link, 6_000);
             self.usb_clean_boot = false;
             self.clean_recovery_windows = 0;
-        } else if !dtx_or_unready && now >= self.cushion_hold_until {
+        } else if !dtx_or_unready && now >= self.cushion_hold_until && !repeat_burst_hold_active {
             if closed == 0 && self.consecutive_empty_ticks == 0 {
                 self.clean_recovery_windows = self.clean_recovery_windows.saturating_add(1);
             } else {

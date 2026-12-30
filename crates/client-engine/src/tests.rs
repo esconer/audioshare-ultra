@@ -6750,7 +6750,7 @@ fn rx_core_config_presets_preserve_calibrated_i04_thresholds() {
     assert_eq!(prod.initial_jitter_estimate_us, 2500.0);
     assert_eq!(sim.initial_jitter_estimate_us, 0.0);
 
-    assert_eq!(prod.non_bt_short_pkt_spike_shield_us, 140_000.0);
+    assert_eq!(prod.non_bt_short_pkt_spike_shield_us, 85_000.0);
     assert_eq!(sim.non_bt_short_pkt_spike_shield_us, 50_000.0);
 
     assert_eq!(prod.backwards_resync_min_silence, Duration::from_millis(500));
@@ -7947,3 +7947,163 @@ fn backwards_resync_fractional_fifo_requires_streak_3_after_silence() {
     ));
 }
 
+
+#[test]
+fn sm_m356b_wifi_periodic_scan_burst_arms_and_holds_shield_then_recovers() {
+    let t0 = Instant::now();
+    // Production non-BT 2-sf Wi-Fi (matching SM-M356B Sessions 1 & 4).
+    let mut rx = RxCore::new(RxCoreConfig::production(10.0, false), 48_000, t0);
+    rx.stream_initialized = true;
+    rx.prebuffer_ready = true;
+    rx.last_pkt_subframe_count = 2;
+
+    // 1. Sub-85ms jitter (60ms spike) stays below spike shield threshold and never arms scan_shield.
+    let mut rx_us = 0u32;
+    let mut tx_us = 0u32;
+    let mut t = t0;
+    rx.observe_packet_timing(rx_us, tx_us, true, false, 0.8, t, true);
+    rx_us = rx_us.wrapping_add(65_000);
+    tx_us = tx_us.wrapping_add(5_000);
+    t += Duration::from_millis(65);
+    rx.observe_packet_timing(rx_us, tx_us, true, false, 0.8, t, true);
+    assert!(rx.scan_shield_until.is_none(), "60 ms spike must not arm non-BT scan_shield");
+    assert_eq!(rx.scan_shield_subframes, 0.0);
+
+    // 2. First 115ms off-channel scan pause (missed by legacy 140ms threshold) arms scan_shield
+    //    above the 70ms base ceiling, without activating repeat-burst hold yet.
+    rx_us = rx_us.wrapping_add(120_000);
+    tx_us = tx_us.wrapping_add(5_000);
+    t += Duration::from_millis(120);
+    rx.observe_packet_timing(rx_us, tx_us, true, false, 0.8, t, true);
+    assert!(rx.scan_shield_until.is_some(), "115 ms scan burst must arm scan_shield");
+    assert!(
+        rx.scan_shield_subframes >= 48.0,
+        "expected shield >= 48 sf (120 ms), got {}",
+        rx.scan_shield_subframes
+    );
+    assert!(
+        rx.scan_shield_repeat_burst_until.is_none(),
+        "isolated first burst must keep fast 3s clean-window disarm"
+    );
+
+    // Same-clump follow-up packet 20ms later is debounced and does not trigger repeat-burst hold.
+    rx_us = rx_us.wrapping_add(20_000);
+    tx_us = tx_us.wrapping_add(5_000);
+    t += Duration::from_millis(20);
+    rx.observe_packet_timing(rx_us, tx_us, true, false, 0.8, t, true);
+    assert!(rx.scan_shield_repeat_burst_until.is_none());
+
+    // 3. Second distinct 120ms scan burst 4s later arms repeat-burst hold (6s), preventing
+    //    premature 3s clean-window disarm while periodic scans are ongoing.
+    rx_us = rx_us.wrapping_add(4_000_000);
+    tx_us = tx_us.wrapping_add(4_000_000);
+    t += Duration::from_secs(4);
+    rx.observe_packet_timing(rx_us, tx_us, true, false, 0.8, t, true);
+    rx_us = rx_us.wrapping_add(125_000);
+    tx_us = tx_us.wrapping_add(5_000);
+    t += Duration::from_millis(125);
+    rx.observe_packet_timing(rx_us, tx_us, true, false, 0.8, t, true);
+    assert!(
+        rx.scan_shield_repeat_burst_until.is_some(),
+        "second distinct burst within 20s must arm repeat-burst hold"
+    );
+
+    // 4s of clean 500ms windows (inside the 6s repeat-burst hold) must NOT disarm scan_shield.
+    let burst2 = t;
+    for i in 1..=8 {
+        rx.close_feedback_window(burst2 + Duration::from_millis(i * 500), false);
+    }
+    assert!(
+        rx.scan_shield_subframes > 0.0,
+        "scan_shield must stay armed during active 6s repeat-burst hold"
+    );
+
+    // 4. Once clean Wi-Fi persists past the 6s hold + clean windows, scan_shield disarms cleanly
+    //    and adaptive cushion recovers back toward floor.
+    for i in 13..=30 {
+        let win_t = burst2 + Duration::from_millis(i * 500);
+        // Feed clean 5ms packets across the 500ms window so jitter_estimate_us and OWD p95 settle.
+        for p in 0..20u32 {
+            rx_us = rx_us.wrapping_add(5_000);
+            tx_us = tx_us.wrapping_add(5_000);
+            rx.observe_packet_timing(
+                rx_us,
+                tx_us,
+                true,
+                false,
+                0.8,
+                win_t + Duration::from_millis(u64::from(p) * 5),
+                true,
+            );
+        }
+        rx.close_feedback_window(win_t + Duration::from_millis(105), false);
+    }
+    assert_eq!(rx.scan_shield_subframes, 0.0, "scan_shield must disarm after clean recovery");
+    assert!(
+        rx.adaptive_wifi_subframes <= rx.initial_wifi_floor + 1.0,
+        "adaptive cushion must recover cleanly: {} vs floor {}",
+        rx.adaptive_wifi_subframes,
+        rx.initial_wifi_floor
+    );
+}
+
+#[test]
+fn sm_m356b_usb_repeat_stall_lifts_ceiling_temporarily_and_recovers() {
+    let t0 = Instant::now();
+    // Production USB tethering (target_buffer_subframes = 3.5, matching SM-M356B Session 2).
+    let mut rx = RxCore::new(RxCoreConfig::production(2.0, false), 48_000, t0);
+    assert!(rx.usb_link);
+    rx.stream_initialized = true;
+    rx.prebuffer_ready = true;
+    rx.last_pkt_subframe_count = 1;
+
+    // 1. Baseline clean USB keeps 30ms (12 sf) ceiling.
+    assert_eq!(
+        rx.link_ceiling(false, t0, 0.8, 1.5),
+        USB_ADAPTIVE_MAX_SUBFRAMES
+    );
+
+    // 2. First isolated 36ms USB stall stays capped at 30ms (12 sf) — zero impact on isolated glitches.
+    let mut rx_us = 0u32;
+    let mut tx_us = 0u32;
+    let mut t = t0;
+    rx.observe_packet_timing(rx_us, tx_us, true, false, 0.8, t, true);
+    rx_us = rx_us.wrapping_add(38_500);
+    tx_us = tx_us.wrapping_add(2_500);
+    t += Duration::from_micros(38_500);
+    rx.observe_packet_timing(rx_us, tx_us, true, false, 0.8, t, true);
+    assert!(rx.usb_repeat_stall_until.is_none());
+    assert_eq!(
+        rx.link_ceiling(false, t, 0.8, 1.5),
+        USB_ADAPTIVE_MAX_SUBFRAMES
+    );
+    assert!(rx.adaptive_wifi_subframes <= USB_ADAPTIVE_MAX_SUBFRAMES + 0.01);
+
+    // 3. Second 39.3ms USB stall 1.5s later activates temporary 42.5ms (17 sf) repeat-stall ceiling.
+    rx_us = rx_us.wrapping_add(1_500_000);
+    tx_us = tx_us.wrapping_add(1_500_000);
+    t += Duration::from_millis(1_500);
+    rx.observe_packet_timing(rx_us, tx_us, true, false, 0.8, t, true);
+    rx_us = rx_us.wrapping_add(41_800);
+    tx_us = tx_us.wrapping_add(2_500);
+    t += Duration::from_micros(41_800);
+    rx.observe_packet_timing(rx_us, tx_us, true, false, 0.8, t, true);
+    assert!(rx.usb_repeat_stall_until.is_some());
+    assert_eq!(
+        rx.link_ceiling(false, t, 0.8, 1.5),
+        clock_sync::USB_REPEAT_STALL_MAX_SUBFRAMES
+    );
+    assert!(
+        rx.adaptive_wifi_subframes > USB_ADAPTIVE_MAX_SUBFRAMES,
+        "repeat USB stall must lift cushion above 30ms cap: got {} sf",
+        rx.adaptive_wifi_subframes
+    );
+
+    // 4. After 8s of clean USB, ceiling reverts to 30ms (12 sf) cleanly.
+    let t_after = t + clock_sync::USB_REPEAT_STALL_HOLD + Duration::from_millis(100);
+    assert_eq!(
+        rx.link_ceiling(false, t_after, 0.8, 1.5),
+        USB_ADAPTIVE_MAX_SUBFRAMES
+    );
+    assert!(rx.usb_repeat_stall_until.is_none());
+}
