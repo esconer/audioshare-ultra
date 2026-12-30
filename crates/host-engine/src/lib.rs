@@ -1009,6 +1009,7 @@ impl HostEngine {
         map: &HashMap<SocketAddr, ConnectedClient>,
         telemetry: &HostTelemetry,
     ) {
+        let now = Instant::now();
         let mut max_bt = 0u16;
         let mut max_downstream = 0u16;
         let mut max_true_loss = 0u16;
@@ -1025,7 +1026,9 @@ impl HostEngine {
             max_downstream = max_downstream.max(c.bluetooth_delay_ms.max(c.hardware_delay_ms));
             max_true_loss = max_true_loss.max(c.true_loss_permille);
             max_late_drop = max_late_drop.max(c.late_drop_permille);
-            max_jitter_p95 = max_jitter_p95.max(c.jitter_p95_us);
+            if now.saturating_duration_since(c.last_seen) < Duration::from_secs(3) {
+                max_jitter_p95 = max_jitter_p95.max(c.jitter_p95_us);
+            }
             max_owd_grad = max_owd_grad.max(c.owd_gradient_ms_x10);
         }
         telemetry
@@ -1121,6 +1124,7 @@ impl HostEngine {
         let mut max_jitter_p95 = 0u16;
         let mut max_owd_grad = i16::MIN;
         let mut worst_loss_permille = 0u16;
+        let jitter_now = now_for_loss.unwrap_or_else(Instant::now);
 
         for c in map.values() {
             if c.muted {
@@ -1148,18 +1152,16 @@ impl HostEngine {
                 TxTransportTier::AdaptiveWireless => cached_adaptive_wireless_targets.push(c.addr),
             }
 
-            if let Some(now) = now_for_loss {
-                if now.saturating_duration_since(c.last_seen) < Duration::from_secs(3) {
+            if jitter_now.saturating_duration_since(c.last_seen) < Duration::from_secs(3) {
+                max_jitter_p95 = max_jitter_p95.max(c.jitter_p95_us);
+                if now_for_loss.is_some() {
                     let eff = effective_client_loss_permille(
                         c.fec_rate_permille,
                         c.true_loss_permille,
                         c.late_drop_permille,
                     );
                     worst_loss_permille = worst_loss_permille.max(eff);
-                    max_jitter_p95 = max_jitter_p95.max(c.jitter_p95_us);
                 }
-            } else {
-                max_jitter_p95 = max_jitter_p95.max(c.jitter_p95_us);
             }
         }
 

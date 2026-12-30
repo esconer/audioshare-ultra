@@ -5175,6 +5175,11 @@ fn test_p3_sync_targets_and_telemetry_fused_parity_all_client_combinations() {
             "{label}: max_client_jitter_p95_us mismatch"
         );
         assert_eq!(
+            ref_tel.max_client_jitter_p95_us.load(Ordering::Relaxed),
+            ref_fresh_jitter_p95,
+            "{label}: refresh_client_delay_telemetry stale jitter mismatch"
+        );
+        assert_eq!(
             fused_tel.max_client_owd_gradient_ms_x10.load(Ordering::Relaxed),
             ref_tel.max_client_owd_gradient_ms_x10.load(Ordering::Relaxed),
             "{label}: max_client_owd_gradient_ms_x10 mismatch"
@@ -5212,6 +5217,11 @@ fn test_p3_sync_targets_and_telemetry_fused_parity_all_client_combinations() {
         );
         assert_eq!(none_worst, 0, "{label}: None now_for_loss must return 0");
         assert_eq!(none_all_usb, ref_all_usb, "{label}: None all_usb mismatch");
+        assert_eq!(
+            none_tel.max_client_jitter_p95_us.load(Ordering::Relaxed),
+            ref_fresh_jitter_p95,
+            "{label}: None now_for_loss stale jitter mismatch"
+        );
     };
 
     // 1. Empty map
