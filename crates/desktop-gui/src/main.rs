@@ -388,6 +388,7 @@ struct AudioShareApp {
     mpv_script_installed_cache: bool,
     lipsync_state: Arc<AtomicLipsyncState>,
     lipsync_controller: LipsyncSyncController,
+    last_lipsync_update_ms: Option<u64>,
     lipsync_server: Option<LipsyncSyncServer>,
     vlc_bridge: Option<cinema_sync::VlcHttpBridge>,
     broadcast_zero_peers_since: Option<Instant>,
@@ -573,6 +574,7 @@ impl AudioShareApp {
             mpv_script_installed_cache: cinema_sync::is_mpv_script_installed(),
             lipsync_state: Arc::new(AtomicLipsyncState::new()),
             lipsync_controller: LipsyncSyncController::default(),
+            last_lipsync_update_ms: None,
             lipsync_server: None,
             vlc_bridge: None,
             broadcast_zero_peers_since: None,
@@ -1224,6 +1226,7 @@ impl AudioShareApp {
         let now_ms = self.lipsync_state.elapsed_ms();
         let stopped = LipsyncSnapshot::default();
         self.lipsync_controller.update(stopped, now_ms);
+        self.last_lipsync_update_ms = None;
         self.lipsync_state.publish(stopped);
         if let Some(ref mut vlc) = self.vlc_bridge {
             vlc.set_delay_ms(0);
@@ -1858,14 +1861,37 @@ impl eframe::App for AudioShareApp {
                 apply_automatic_video_lipsync_offset_ms(target_lipsync);
             }
             if self.enable_media_lipsync_server && self.cinematic_mode {
-                let raw_snap = cinema_sync::build_lipsync_snapshot(
+                let mpv_active = self.lipsync_state.cinema_sync_active();
+                let vlc_active = self
+                    .vlc_bridge
+                    .as_ref()
+                    .is_some_and(cinema_sync::VlcHttpBridge::is_connected);
+                let cinema_live = mpv_active || vlc_active;
+                let client_jitter_p95_ms =
+                    (((host.telemetry.max_client_jitter_p95_us.load(Ordering::Relaxed) as u32)
+                        + 500)
+                        / 1000) as u16;
+                let adaptive_floor_ms = recommended_buffer_floor_ms_adaptive(
+                    CINEMA_BUFFER_FLOOR_MS,
+                    client_jitter_p95_ms,
+                    cinema_live,
+                );
+                let streaming = client_count > 0;
+                let mut raw_snap = cinema_sync::build_lipsync_snapshot(
                     &host.telemetry,
                     client_count,
                     self.manual_lipsync_trim_ms,
-                    true,
+                    streaming,
                 );
+                if cinema_live && streaming {
+                    raw_snap.total_latency_ms = raw_snap.total_latency_ms.max(adaptive_floor_ms);
+                }
                 let now_ms = self.lipsync_state.elapsed_ms();
-                let smoothed_ms = self.lipsync_controller.update_smooth(raw_snap, now_ms, 25);
+                let max_step_ms = lipsync_slew_max_step_ms(self.last_lipsync_update_ms, now_ms);
+                self.last_lipsync_update_ms = Some(now_ms);
+                let smoothed_ms =
+                    self.lipsync_controller
+                        .update_smooth(raw_snap, now_ms, max_step_ms);
                 let published = LipsyncSnapshot {
                     total_latency_ms: smoothed_ms,
                     ..raw_snap
@@ -1874,23 +1900,12 @@ impl eframe::App for AudioShareApp {
                 if let Some(ref mut vlc) = self.vlc_bridge {
                     vlc.set_delay_ms(published.recommended_audio_delay_ms());
                 }
-                let mpv_active = self.lipsync_state.cinema_sync_active();
-                let vlc_active = self
-                    .vlc_bridge
-                    .as_ref()
-                    .is_some_and(cinema_sync::VlcHttpBridge::is_connected);
-                let cinema_live = mpv_active || vlc_active;
                 if host.cinema_sync_active() != cinema_live {
-                    let adaptive_floor_ms = recommended_buffer_floor_ms_adaptive(
-                        CINEMA_BUFFER_FLOOR_MS,
-                        published.jitter_ms,
-                        cinema_live,
-                    );
                     audioshare_protocol::diagnostics::info(
                         "cinema-sync",
                         format!(
-                            "active={} adaptive_floor_ms={} jitter_ms={} smoothed_ms={}",
-                            cinema_live, adaptive_floor_ms, published.jitter_ms, smoothed_ms
+                            "active={} adaptive_floor_ms={} client_jitter_p95_ms={} smoothed_ms={}",
+                            cinema_live, adaptive_floor_ms, client_jitter_p95_ms, smoothed_ms
                         ),
                     );
                     host.set_cinema_sync_active(cinema_live);
@@ -3055,6 +3070,34 @@ fn parse_manual_server_addr(raw: &str) -> Result<SocketAddr, String> {
                 raw, DEFAULT_PORT
             )
         })
+}
+
+fn lipsync_slew_max_step_ms(prev_ms: Option<u64>, now_ms: u64) -> u16 {
+    let dt_ms = prev_ms
+        .map(|p| now_ms.saturating_sub(p))
+        .unwrap_or(16)
+        .clamp(1, 1000);
+    ((dt_ms * 120) / 1000).clamp(1, 60) as u16
+}
+
+#[cfg(test)]
+mod lipsync_slew_tests {
+    use super::lipsync_slew_max_step_ms;
+
+    #[test]
+    fn lipsync_slew_max_step_scales_with_dt_and_clamps() {
+        // 144 Hz (~7 ms frame): (7 * 120) / 1000 = 0 -> clamped to 1 ms.
+        assert_eq!(lipsync_slew_max_step_ms(Some(1000), 1007), 1);
+        // 60 Hz (~16 ms frame): (16 * 120) / 1000 = 1 ms.
+        assert_eq!(lipsync_slew_max_step_ms(Some(1000), 1016), 1);
+        assert_eq!(lipsync_slew_max_step_ms(None, 500), 1);
+        // 10 Hz (100 ms frame): (100 * 120) / 1000 = 12 ms.
+        assert_eq!(lipsync_slew_max_step_ms(Some(1000), 1100), 12);
+        // Minimize wake (5000 ms): clamped dt=1000 -> 120 -> clamped step=60 ms.
+        assert_eq!(lipsync_slew_max_step_ms(Some(1000), 6000), 60);
+        // Clock rollback (now < prev): saturating_sub=0 -> clamped dt=1 -> step=1 ms.
+        assert_eq!(lipsync_slew_max_step_ms(Some(2000), 1000), 1);
+    }
 }
 
 #[cfg(test)]

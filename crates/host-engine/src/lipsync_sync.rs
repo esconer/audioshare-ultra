@@ -373,6 +373,16 @@ impl LipsyncSyncController {
             self.target_latency_ms = candidate;
             self.pending_since_ms = None;
             self.pending_direction_up = false;
+        } else if candidate < target && prev_published < target {
+            let capped = if candidate > prev_published {
+                candidate
+            } else {
+                prev_published
+            };
+            target = capped;
+            self.target_latency_ms = capped;
+            self.pending_since_ms = None;
+            self.pending_direction_up = false;
         }
 
         let slewed = slew_lipsync_target_ms(prev_published, target, max_step_ms);
@@ -908,6 +918,88 @@ mod kani_proofs {
             assert_eq!(out, published_ms);
         }
     }
+
+    #[kani::proof]
+    fn kani_lipsync_controller_update_smooth_bounds_and_reversal() {
+        let deadband_ms: u16 = kani::any();
+        let hold_ms: u64 = kani::any();
+        let max_step_ms: u16 = kani::any();
+        let mut ctrl = LipsyncSyncController::new(deadband_ms, hold_ms);
+
+        let s1 = LipsyncSnapshot {
+            total_latency_ms: kani::any(),
+            rtt_half_ms: 0,
+            jitter_ms: 0,
+            hw_output_ms: 0,
+            bt_active: kani::any(),
+            scan_shield_active: kani::any(),
+            active_peers: 1,
+            streaming: true,
+        };
+        let t1: u64 = kani::any();
+        let out1 = ctrl.update_smooth(s1, t1, max_step_ms);
+        assert!(out1 <= MAX_LIPSYNC_LATENCY_MS);
+
+        let s2 = LipsyncSnapshot {
+            total_latency_ms: kani::any(),
+            rtt_half_ms: 0,
+            jitter_ms: 0,
+            hw_output_ms: 0,
+            bt_active: kani::any(),
+            scan_shield_active: kani::any(),
+            active_peers: 1,
+            streaming: true,
+        };
+        let t2: u64 = kani::any();
+        let out2 = ctrl.update_smooth(s2, t2, max_step_ms);
+        assert!(out2 <= MAX_LIPSYNC_LATENCY_MS);
+        assert!(out2.abs_diff(out1) <= max_step_ms);
+
+        let s3 = LipsyncSnapshot {
+            total_latency_ms: kani::any(),
+            rtt_half_ms: 0,
+            jitter_ms: 0,
+            hw_output_ms: 0,
+            bt_active: kani::any(),
+            scan_shield_active: kani::any(),
+            active_peers: 1,
+            streaming: true,
+        };
+        let t3: u64 = kani::any();
+        let prev_target_2 = ctrl.target_latency_ms;
+        let shield_cleared_3 = !s3.scan_shield_active && ctrl.last_scan_shield_active;
+        let cand3 = if s3.total_latency_ms > MAX_LIPSYNC_LATENCY_MS {
+            MAX_LIPSYNC_LATENCY_MS
+        } else {
+            s3.total_latency_ms
+        };
+        let out3 = ctrl.update_smooth(s3, t3, max_step_ms);
+        assert!(out3 <= MAX_LIPSYNC_LATENCY_MS);
+        assert!(out3.abs_diff(out2) <= max_step_ms);
+        if (shield_cleared_3 || out2 < prev_target_2)
+            && cand3 < prev_target_2
+            && s3.bt_active == s2.bt_active
+            && !(s3.scan_shield_active && !s2.scan_shield_active)
+        {
+            let upper = if cand3 > out2 { cand3 } else { out2 };
+            assert!(out3 <= upper);
+        }
+
+        // Stop immediately resets published_latency_ms to 0.
+        let s_stop = LipsyncSnapshot {
+            total_latency_ms: kani::any(),
+            rtt_half_ms: 0,
+            jitter_ms: 0,
+            hw_output_ms: 0,
+            bt_active: kani::any(),
+            scan_shield_active: kani::any(),
+            active_peers: 0,
+            streaming: false,
+        };
+        let t4: u64 = kani::any();
+        assert_eq!(ctrl.update_smooth(s_stop, t4, max_step_ms), 0);
+        assert_eq!(ctrl.published_latency_ms(), 0);
+    }
 }
 
 #[cfg(test)]
@@ -1115,6 +1207,28 @@ mod tests {
             assert_eq!(ctrl.update_smooth(snap(80, false, false, true), 250, 25), 105);
             assert_eq!(ctrl.update_smooth(snap(80, false, false, true), 300, 25), 80);
             assert_eq!(ctrl.published_latency_ms(), 80);
+        }
+
+        #[test]
+        fn update_smooth_transient_bt_flip_drop_does_not_slew_up() {
+            let mut ctrl = LipsyncSyncController::default(); // deadband=12, hold=1500
+            // Start streaming at 80 ms with BT off.
+            assert_eq!(ctrl.update_smooth(snap(80, false, false, true), 0, 25), 80);
+            // Transient BT flip raises target to 240 ms; first slew step is 80 + 25 = 105.
+            assert_eq!(ctrl.update_smooth(snap(240, true, false, true), 100, 25), 105);
+            // While bt_active stays true, raw candidate drops back to 90 ms during the 1500 ms hold.
+            // Must NOT continue slewing upward toward the stale 240 ms spike.
+            assert_eq!(ctrl.update_smooth(snap(90, true, false, true), 200, 25), 105);
+            assert_eq!(ctrl.update_smooth(snap(90, true, false, true), 500, 25), 105);
+            assert_eq!(ctrl.published_latency_ms(), 105);
+
+            // If candidate is between prev_published and stale target (e.g. 150 ms), cap target to candidate.
+            let mut ctrl2 = LipsyncSyncController::default();
+            assert_eq!(ctrl2.update_smooth(snap(80, false, false, true), 0, 25), 80);
+            assert_eq!(ctrl2.update_smooth(snap(240, true, false, true), 100, 25), 105);
+            assert_eq!(ctrl2.update_smooth(snap(150, true, false, true), 200, 25), 130);
+            assert_eq!(ctrl2.update_smooth(snap(150, true, false, true), 300, 25), 150);
+            assert_eq!(ctrl2.update_smooth(snap(150, true, false, true), 400, 25), 150);
         }
     }
 
