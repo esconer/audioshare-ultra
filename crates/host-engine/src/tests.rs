@@ -5163,9 +5163,15 @@ fn test_p3_sync_targets_and_telemetry_fused_parity_all_client_combinations() {
             ref_tel.max_client_late_drop_permille.load(Ordering::Relaxed),
             "{label}: max_client_late_drop_permille mismatch"
         );
+        let ref_fresh_jitter_p95 = map
+            .values()
+            .filter(|c| !c.muted && now.saturating_duration_since(c.last_seen) < Duration::from_secs(3))
+            .map(|c| c.jitter_p95_us)
+            .max()
+            .unwrap_or(0);
         assert_eq!(
             fused_tel.max_client_jitter_p95_us.load(Ordering::Relaxed),
-            ref_tel.max_client_jitter_p95_us.load(Ordering::Relaxed),
+            ref_fresh_jitter_p95,
             "{label}: max_client_jitter_p95_us mismatch"
         );
         assert_eq!(

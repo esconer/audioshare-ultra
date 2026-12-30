@@ -482,6 +482,11 @@ impl<T: GovernorClock> SmartAutoProbeGateGeneric<T> {
         worst_loss_permille: u16,
         now: T,
     ) -> bool {
+        if let Some(prev) = self.last_tick {
+            if now < prev {
+                return false;
+            }
+        }
         self.last_tick = Some(now);
         if codec_mode == CodecMode::StudioLosslessLpc {
             if !self.was_lossless {
@@ -2310,6 +2315,54 @@ mod replay_guard_tests {
         assert_eq!(entry.last_seen, stale_last_seen);
         assert_eq!(entry.consecutive_send_errors, 3);
     }
+
+    #[test]
+    fn sync_targets_and_telemetry_ignores_stale_client_jitter_p95() {
+        let now = Instant::now();
+        let fresh_addr: SocketAddr = "192.168.1.10:59010".parse().unwrap();
+        let stale_addr: SocketAddr = "192.168.1.11:59010".parse().unwrap();
+
+        let make_client = |addr: SocketAddr, last_seen: Instant, jitter_p95_us: u16| ConnectedClient {
+            addr,
+            last_seen,
+            bluetooth_delay_ms: 0,
+            hardware_delay_ms: 12,
+            fec_rate_permille: 0,
+            true_loss_permille: 0,
+            late_drop_permille: 0,
+            jitter_p95_us,
+            owd_gradient_ms_x10: 0,
+            is_usb: false,
+            muted: false,
+            gaming_lock: false,
+            client_volume: 100,
+            feedback_window: FeedbackReplayWindow::default(),
+            negotiated_caps: LOCAL_SUPPORTED_CAPS,
+            consecutive_send_errors: 0,
+        };
+
+        let mut map = HashMap::new();
+        map.insert(fresh_addr, make_client(fresh_addr, now - Duration::from_secs(1), 4_500));
+        map.insert(stale_addr, make_client(stale_addr, now - Duration::from_secs(5), 45_000));
+
+        let telemetry = HostTelemetry::default();
+        let mut targets = Vec::new();
+        let mut all_usb = false;
+        let mut cw = Vec::new();
+        let mut aw = Vec::new();
+
+        HostEngine::sync_targets_and_telemetry(
+            &map,
+            &telemetry,
+            &mut targets,
+            &mut all_usb,
+            &mut cw,
+            &mut aw,
+            Some(now),
+        );
+        // Stale client (>= 3 s since last_seen) must not inflate max_client_jitter_p95_us.
+        assert_eq!(telemetry.max_client_jitter_p95_us.load(Ordering::Relaxed), 4_500);
+    }
 }
 
 #[cfg(test)]
@@ -2889,12 +2942,19 @@ mod kani_smart_auto_governors {
         kani::assume(dtx2_s <= 60);
         kani::assume(active_s <= 90);
 
+        // Initial silence before any TX tick (`last_tick == None`) is a clean no-op
+        // that only seeds `last_tick`.
+        let mut fresh = SmartAutoProbeGateGeneric::new();
+        fresh.observe_dtx_silence(base);
+        assert_eq!(fresh.last_tick, Some(base));
+        assert_eq!(fresh.last_entered_lossless, None);
+        assert_eq!(fresh.dwell_since, None);
+
         let mut gate = SmartAutoProbeGateGeneric::new();
         assert!(!gate.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, base));
-        // Advance active time before DTX starts and arm dwell_since.
+        // Advance active time before DTX starts.
         let t_pre = base + Duration::from_secs(pre_dtx_s);
         assert!(!gate.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, t_pre));
-        gate.dwell_since = Some(t_pre);
 
         // Two consecutive DTX silence ticks accumulate pause duration.
         let t_dtx1 = t_pre + Duration::from_secs(dtx1_s);
@@ -2903,17 +2963,20 @@ mod kani_smart_auto_governors {
         gate.observe_dtx_silence(t_dtx2);
         let total_dtx = Duration::from_secs(dtx1_s + dtx2_s);
 
-        // Active Lossless duration and dwell_since must both shift forward by
-        // the exact accumulated DTX duration.
+        // Active Lossless duration must shift forward by exact accumulated DTX duration.
         assert_eq!(gate.last_entered_lossless, Some(base + total_dtx));
-        assert_eq!(gate.dwell_since, Some(t_pre + total_dtx));
         assert_eq!(gate.last_tick, Some(t_dtx2));
 
-        // Rollback guard: a timestamp earlier than last_tick must be ignored.
+        // Rollback guard: timestamps earlier than last_tick must be ignored by both methods.
         gate.observe_dtx_silence(base);
+        assert!(!gate.observe_tx_mode(
+            CodecMode::OpusRld,
+            SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE + 1,
+            base,
+        ));
         assert_eq!(gate.last_tick, Some(t_dtx2));
         assert_eq!(gate.last_entered_lossless, Some(base + total_dtx));
-        assert_eq!(gate.dwell_since, Some(t_pre + total_dtx));
+        assert_eq!(gate.fast_collapses, 0);
 
         let t_collapse = t_dtx2 + Duration::from_secs(active_s);
         let _ = gate.observe_tx_mode(
@@ -2927,6 +2990,53 @@ mod kani_smart_auto_governors {
         } else {
             assert_eq!(gate.fast_collapses, 0);
             kani::cover!(true, "active_lossless_past_25s_not_fast");
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_smart_auto_probe_gate_dtx_silence_pauses_release_floor_dwell() {
+        let base = kani_epoch();
+        let pre_dwell_s: u64 = kani::any();
+        let dtx1_s: u64 = kani::any();
+        let dtx2_s: u64 = kani::any();
+        let post_dwell_s: u64 = kani::any();
+        kani::assume(pre_dwell_s <= 10);
+        kani::assume(dtx1_s <= 60);
+        kani::assume(dtx2_s <= 60);
+        kani::assume(post_dwell_s <= 25);
+
+        let mut gate = SmartAutoProbeGateGeneric::new();
+        // Governor in Tier-1 compressed band (46..=90‰) with hold already expired.
+        let mut gov = LossGovernorGeneric::new(base);
+        gov.value = SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE + 10;
+        gov.hold_until = base;
+        // Arm dwell_since legitimately through release_floor (while was_lossless == false).
+        let (floor0, _) = gate.release_floor(0, &gov, base);
+        assert_eq!(floor0, SMART_AUTO_PROBE_HOLD_FLOOR_PERMILLE);
+        assert_eq!(gate.dwell_since, Some(base));
+        assert!(!gate.observe_tx_mode(CodecMode::OpusRld, 0, base));
+
+        // Advance active pre-DTX time, then pause across two DTX silence ticks.
+        let t_pre = base + Duration::from_secs(pre_dwell_s);
+        assert!(!gate.observe_tx_mode(CodecMode::OpusRld, 0, t_pre));
+        let t_dtx1 = t_pre + Duration::from_secs(dtx1_s);
+        gate.observe_dtx_silence(t_dtx1);
+        let t_dtx2 = t_dtx1 + Duration::from_secs(dtx2_s);
+        gate.observe_dtx_silence(t_dtx2);
+        let total_dtx = Duration::from_secs(dtx1_s + dtx2_s);
+        assert_eq!(gate.dwell_since, Some(base + total_dtx));
+
+        // Evaluate release_floor after post_dwell_s of active audio: only active
+        // time (pre_dwell_s + post_dwell_s) counts toward SMART_AUTO_PROBE_DWELL.
+        let t_eval = t_dtx2 + Duration::from_secs(post_dwell_s);
+        let (floor_after, _) = gate.release_floor(0, &gov, t_eval);
+        if pre_dwell_s + post_dwell_s >= SMART_AUTO_PROBE_DWELL.as_secs() {
+            assert_eq!(floor_after, 0);
+            kani::cover!(true, "dwell_met_after_active_time");
+        } else {
+            assert_eq!(floor_after, SMART_AUTO_PROBE_HOLD_FLOOR_PERMILLE);
+            kani::cover!(true, "dtx_gap_does_not_satisfy_dwell");
         }
     }
 }

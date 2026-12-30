@@ -1141,7 +1141,6 @@ impl HostEngine {
             max_downstream = max_downstream.max(c.bluetooth_delay_ms.max(c.hardware_delay_ms));
             max_true_loss = max_true_loss.max(c.true_loss_permille);
             max_late_drop = max_late_drop.max(c.late_drop_permille);
-            max_jitter_p95 = max_jitter_p95.max(c.jitter_p95_us);
             max_owd_grad = max_owd_grad.max(c.owd_gradient_ms_x10);
 
             match classify_peer_transport_tier(c) {
@@ -1157,7 +1156,10 @@ impl HostEngine {
                         c.late_drop_permille,
                     );
                     worst_loss_permille = worst_loss_permille.max(eff);
+                    max_jitter_p95 = max_jitter_p95.max(c.jitter_p95_us);
                 }
+            } else {
+                max_jitter_p95 = max_jitter_p95.max(c.jitter_p95_us);
             }
         }
 
@@ -2413,7 +2415,9 @@ impl HostEngine {
                         let fb_profile = QualityProfile::from_u8(
                             telemetry.quality_profile.load(Ordering::Relaxed),
                         );
-                        if !was_dtx_active {
+                        let all_clients_muted = cached_targets.is_empty()
+                            && telemetry.active_clients_count.load(Ordering::Relaxed) > 0;
+                        if !was_dtx_active && !all_clients_muted {
                             update_smart_auto_governor(
                                 raw_worst,
                                 fb_profile,
@@ -2813,7 +2817,9 @@ impl HostEngine {
                         let sweep_profile = QualityProfile::from_u8(
                             telemetry.quality_profile.load(Ordering::Relaxed),
                         );
-                        if !was_dtx_active {
+                        let all_clients_muted = cached_targets.is_empty()
+                            && telemetry.active_clients_count.load(Ordering::Relaxed) > 0;
+                        if !was_dtx_active && !all_clients_muted {
                             update_smart_auto_governor(
                                 raw_worst,
                                 sweep_profile,
@@ -2871,6 +2877,8 @@ impl HostEngine {
             let bt_active = telemetry.max_client_bt_delay_ms.load(Ordering::Relaxed) > 0;
             let any_wifi = telemetry.any_wifi_client.load(Ordering::Relaxed);
             let worst_loss_permille = loss_governor.value;
+            let all_clients_muted = cached_targets.is_empty()
+                && telemetry.active_clients_count.load(Ordering::Relaxed) > 0;
             let bt_coex_10ms_active = if profile == QualityProfile::SmartAuto && any_wifi {
                 bt_coex_10ms_gate.update_with_dtx(
                     bt_active,
@@ -2878,6 +2886,10 @@ impl HostEngine {
                     was_dtx_active,
                     tick_now,
                 )
+            } else if profile == QualityProfile::SmartAuto && all_clients_muted {
+                // Keep 10 ms BT coex gate state frozen while all connected
+                // clients are muted (mirrors DTX silence; unmuting resumes smoothly).
+                bt_coex_10ms_gate.armed
             } else {
                 bt_coex_10ms_gate.reset();
                 false
