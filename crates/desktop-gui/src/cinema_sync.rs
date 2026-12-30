@@ -77,8 +77,9 @@ pub(crate) fn build_lipsync_snapshot(
         0
     };
 
-    // Report actual measured non-BT jitter/FIFO delay without artificial inflation so
-    // clean Wi-Fi (~15-30 ms) never over-compensates and pulls audio early.
+    // Report measured non-BT downstream delay plus the 10 ms baseline FIFO margin
+    // (without any unbacked Cinema floor clamp) so clean Wi-Fi stays synced and
+    // negative manual_lipsync_trim_ms adjustments are preserved.
     let downstream_non_bt = raw_downstream_ms.saturating_sub(bt_delay_ms);
     let jitter_ms = downstream_non_bt.saturating_add(10);
     let rtt_half_ms = packet_ms.saturating_add(cap_ms).saturating_add(codec_ms);

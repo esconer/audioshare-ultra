@@ -373,7 +373,13 @@ impl LipsyncSyncController {
             self.target_latency_ms = candidate;
             self.pending_since_ms = None;
             self.pending_direction_up = false;
-        } else if candidate < target && prev_published < target {
+        } else if candidate < target
+            && prev_published < target
+            && target.saturating_sub(candidate) > self.deadband_ms
+        {
+            // Only cap an active upward slew when raw latency drops outside the
+            // deadband (e.g., a transient BT flip disappearing), never on small
+            // single-frame jitter dips within `deadband_ms`.
             let capped = if candidate > prev_published {
                 candidate
             } else {
@@ -381,8 +387,10 @@ impl LipsyncSyncController {
             };
             target = capped;
             self.target_latency_ms = capped;
-            self.pending_since_ms = None;
-            self.pending_direction_up = false;
+            if capped.saturating_sub(candidate) <= self.deadband_ms {
+                self.pending_since_ms = None;
+                self.pending_direction_up = false;
+            }
         }
 
         let slewed = slew_lipsync_target_ms(prev_published, target, max_step_ms);
@@ -976,13 +984,22 @@ mod kani_proofs {
         let out3 = ctrl.update_smooth(s3, t3, max_step_ms);
         assert!(out3 <= MAX_LIPSYNC_LATENCY_MS);
         assert!(out3.abs_diff(out2) <= max_step_ms);
-        if (shield_cleared_3 || out2 < prev_target_2)
+        let large_drop_while_slewing_up =
+            out2 < prev_target_2 && prev_target_2.saturating_sub(cand3) > deadband_ms;
+        if (shield_cleared_3 || large_drop_while_slewing_up)
             && cand3 < prev_target_2
             && s3.bt_active == s2.bt_active
             && !(s3.scan_shield_active && !s2.scan_shield_active)
         {
             let upper = if cand3 > out2 { cand3 } else { out2 };
             assert!(out3 <= upper);
+            assert!(ctrl.target_latency_ms <= upper);
+            if shield_cleared_3 {
+                assert!(ctrl.pending_since_ms.is_none());
+                if cand3 < out2 && max_step_ms > 0 {
+                    assert!(out3 < out2);
+                }
+            }
         }
 
         // Stop immediately resets published_latency_ms to 0.
@@ -999,6 +1016,26 @@ mod kani_proofs {
         let t4: u64 = kani::any();
         assert_eq!(ctrl.update_smooth(s_stop, t4, max_step_ms), 0);
         assert_eq!(ctrl.published_latency_ms(), 0);
+
+        // Restart immediately snaps to the new candidate without slewing from 0.
+        let s_restart = LipsyncSnapshot {
+            total_latency_ms: kani::any(),
+            rtt_half_ms: 0,
+            jitter_ms: 0,
+            hw_output_ms: 0,
+            bt_active: kani::any(),
+            scan_shield_active: kani::any(),
+            active_peers: 1,
+            streaming: true,
+        };
+        let t5: u64 = kani::any();
+        let expected_restart = if s_restart.total_latency_ms > MAX_LIPSYNC_LATENCY_MS {
+            MAX_LIPSYNC_LATENCY_MS
+        } else {
+            s_restart.total_latency_ms
+        };
+        assert_eq!(ctrl.update_smooth(s_restart, t5, max_step_ms), expected_restart);
+        assert_eq!(ctrl.published_latency_ms(), expected_restart);
     }
 }
 
@@ -1229,6 +1266,20 @@ mod tests {
             assert_eq!(ctrl2.update_smooth(snap(150, true, false, true), 200, 25), 130);
             assert_eq!(ctrl2.update_smooth(snap(150, true, false, true), 300, 25), 150);
             assert_eq!(ctrl2.update_smooth(snap(150, true, false, true), 400, 25), 150);
+        }
+
+        #[test]
+        fn update_smooth_small_jitter_dip_does_not_abort_upward_slew() {
+            let mut ctrl = LipsyncSyncController::default(); // deadband=12, hold=1500
+            // Start at 50 ms, then jump target to 100 ms (first slew step -> 55 ms).
+            assert_eq!(ctrl.update_smooth(snap(50, false, false, true), 0, 5), 50);
+            assert_eq!(ctrl.update_smooth(snap(100, false, false, true), 100, 5), 50);
+            assert_eq!(ctrl.update_smooth(snap(100, false, false, true), 1600, 5), 55);
+            // A small 2 ms jitter dip (100 -> 98, within 12 ms deadband) must NOT
+            // abort the upward slew or prematurely cap target at 98.
+            assert_eq!(ctrl.update_smooth(snap(98, false, false, true), 1616, 5), 60);
+            assert_eq!(ctrl.target_latency_ms, 100);
+            assert_eq!(ctrl.update_smooth(snap(100, false, false, true), 1632, 5), 65);
         }
     }
 

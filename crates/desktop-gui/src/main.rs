@@ -389,6 +389,7 @@ struct AudioShareApp {
     lipsync_state: Arc<AtomicLipsyncState>,
     lipsync_controller: LipsyncSyncController,
     last_lipsync_update_ms: Option<u64>,
+    lipsync_slew_accum_us: u64,
     lipsync_server: Option<LipsyncSyncServer>,
     vlc_bridge: Option<cinema_sync::VlcHttpBridge>,
     broadcast_zero_peers_since: Option<Instant>,
@@ -575,6 +576,7 @@ impl AudioShareApp {
             lipsync_state: Arc::new(AtomicLipsyncState::new()),
             lipsync_controller: LipsyncSyncController::default(),
             last_lipsync_update_ms: None,
+            lipsync_slew_accum_us: 0,
             lipsync_server: None,
             vlc_bridge: None,
             broadcast_zero_peers_since: None,
@@ -1227,6 +1229,7 @@ impl AudioShareApp {
         let stopped = LipsyncSnapshot::default();
         self.lipsync_controller.update(stopped, now_ms);
         self.last_lipsync_update_ms = None;
+        self.lipsync_slew_accum_us = 0;
         self.lipsync_state.publish(stopped);
         if let Some(ref mut vlc) = self.vlc_bridge {
             vlc.set_delay_ms(0);
@@ -1877,17 +1880,22 @@ impl eframe::App for AudioShareApp {
                     cinema_live,
                 );
                 let streaming = client_count > 0;
-                let mut raw_snap = cinema_sync::build_lipsync_snapshot(
+                // Publish actual measured latency (with user manual_lipsync_trim_ms);
+                // `adaptive_floor_ms` is diagnostic-only until a real client/host
+                // audio jitter-buffer floor is wired so clean Wi-Fi (~34 ms) never
+                // over-compensates and pulls audio early.
+                let raw_snap = cinema_sync::build_lipsync_snapshot(
                     &host.telemetry,
                     client_count,
                     self.manual_lipsync_trim_ms,
                     streaming,
                 );
-                if cinema_live && streaming {
-                    raw_snap.total_latency_ms = raw_snap.total_latency_ms.max(adaptive_floor_ms);
-                }
                 let now_ms = self.lipsync_state.elapsed_ms();
-                let max_step_ms = lipsync_slew_max_step_ms(self.last_lipsync_update_ms, now_ms);
+                let max_step_ms = lipsync_slew_max_step_ms(
+                    self.last_lipsync_update_ms,
+                    now_ms,
+                    &mut self.lipsync_slew_accum_us,
+                );
                 self.last_lipsync_update_ms = Some(now_ms);
                 let smoothed_ms =
                     self.lipsync_controller
@@ -3072,12 +3080,24 @@ fn parse_manual_server_addr(raw: &str) -> Result<SocketAddr, String> {
         })
 }
 
-fn lipsync_slew_max_step_ms(prev_ms: Option<u64>, now_ms: u64) -> u16 {
+fn lipsync_slew_max_step_ms(prev_ms: Option<u64>, now_ms: u64, accum_us: &mut u64) -> u16 {
     let dt_ms = prev_ms
         .map(|p| now_ms.saturating_sub(p))
         .unwrap_or(16)
-        .clamp(1, 1000);
-    ((dt_ms * 120) / 1000).clamp(1, 60) as u16
+        .min(1000);
+    if dt_ms == 0 {
+        return 0;
+    }
+    // Accumulate fractional slew budget at 120 ms/s (120 us per ms of dt) so
+    // effective slew rate stays ~120 ms/s across 60 Hz, 144 Hz, and 240 Hz UIs.
+    *accum_us = accum_us.saturating_add(dt_ms.saturating_mul(120));
+    let step = (*accum_us / 1000).min(60);
+    *accum_us = if step == 60 {
+        0
+    } else {
+        *accum_us - step * 1000
+    };
+    step as u16
 }
 
 #[cfg(test)]
@@ -3086,17 +3106,43 @@ mod lipsync_slew_tests {
 
     #[test]
     fn lipsync_slew_max_step_scales_with_dt_and_clamps() {
-        // 144 Hz (~7 ms frame): (7 * 120) / 1000 = 0 -> clamped to 1 ms.
-        assert_eq!(lipsync_slew_max_step_ms(Some(1000), 1007), 1);
-        // 60 Hz (~16 ms frame): (16 * 120) / 1000 = 1 ms.
-        assert_eq!(lipsync_slew_max_step_ms(Some(1000), 1016), 1);
-        assert_eq!(lipsync_slew_max_step_ms(None, 500), 1);
-        // 10 Hz (100 ms frame): (100 * 120) / 1000 = 12 ms.
-        assert_eq!(lipsync_slew_max_step_ms(Some(1000), 1100), 12);
-        // Minimize wake (5000 ms): clamped dt=1000 -> 120 -> clamped step=60 ms.
-        assert_eq!(lipsync_slew_max_step_ms(Some(1000), 6000), 60);
-        // Clock rollback (now < prev): saturating_sub=0 -> clamped dt=1 -> step=1 ms.
-        assert_eq!(lipsync_slew_max_step_ms(Some(2000), 1000), 1);
+        // First tick (None -> default 16 ms): 1920 us -> 1 ms, remainder 920 us.
+        let mut acc = 0u64;
+        assert_eq!(lipsync_slew_max_step_ms(None, 500, &mut acc), 1);
+        assert_eq!(acc, 920);
+
+        // 10 Hz (100 ms frame): 12_000 us -> exact 12 ms.
+        let mut acc10 = 0u64;
+        assert_eq!(lipsync_slew_max_step_ms(Some(1000), 1100, &mut acc10), 12);
+        assert_eq!(acc10, 0);
+
+        // Minimize wake (5000 ms): clamped dt=1000 -> step capped at 60 ms, backlog cleared.
+        let mut acc_wake = 500u64;
+        assert_eq!(lipsync_slew_max_step_ms(Some(1000), 6000, &mut acc_wake), 60);
+        assert_eq!(acc_wake, 0);
+
+        // Clock rollback (now < prev) or duplicate timestamp: dt=0 -> 0 ms step.
+        let mut acc_rb = 400u64;
+        assert_eq!(lipsync_slew_max_step_ms(Some(2000), 1000, &mut acc_rb), 0);
+        assert_eq!(acc_rb, 400);
+
+        // Refresh-rate invariance: 1 second at 60 Hz, 144 Hz, and 240 Hz all yield ~120 ms/s.
+        for (dt_ms, frames) in [(16u64, 62u64), (7u64, 143u64), (4u64, 250u64)] {
+            let mut acc_hz = 0u64;
+            let mut now = 1000u64;
+            let mut total_step = 0u32;
+            for _ in 0..frames {
+                let prev = now;
+                now += dt_ms;
+                total_step += u32::from(lipsync_slew_max_step_ms(Some(prev), now, &mut acc_hz));
+            }
+            let elapsed_ms = frames * dt_ms;
+            let expected_ms = ((elapsed_ms * 120) / 1000) as u32;
+            assert!(
+                total_step.abs_diff(expected_ms) <= 1,
+                "dt={dt_ms}ms frames={frames}: total_step={total_step} expected~{expected_ms}"
+            );
+        }
     }
 }
 
