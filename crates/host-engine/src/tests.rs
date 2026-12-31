@@ -5153,22 +5153,50 @@ fn test_p3_sync_targets_and_telemetry_fused_parity_all_client_combinations() {
             ref_tel.max_client_downstream_delay_ms.load(Ordering::Relaxed),
             "{label}: max_client_downstream_delay_ms mismatch"
         );
-        assert_eq!(
-            fused_tel.max_client_true_loss_permille.load(Ordering::Relaxed),
-            ref_tel.max_client_true_loss_permille.load(Ordering::Relaxed),
-            "{label}: max_client_true_loss_permille mismatch"
-        );
-        assert_eq!(
-            fused_tel.max_client_late_drop_permille.load(Ordering::Relaxed),
-            ref_tel.max_client_late_drop_permille.load(Ordering::Relaxed),
-            "{label}: max_client_late_drop_permille mismatch"
-        );
-        let ref_fresh_jitter_p95 = map
+        let fresh_unmuted: Vec<&ConnectedClient> = map
             .values()
             .filter(|c| !c.muted && now.saturating_duration_since(c.last_seen) < Duration::from_secs(3))
+            .collect();
+        let ref_fresh_true_loss = fresh_unmuted
+            .iter()
+            .map(|c| c.true_loss_permille)
+            .max()
+            .unwrap_or(0);
+        let ref_fresh_late_drop = fresh_unmuted
+            .iter()
+            .map(|c| c.late_drop_permille)
+            .max()
+            .unwrap_or(0);
+        let ref_fresh_jitter_p95 = fresh_unmuted
+            .iter()
             .map(|c| c.jitter_p95_us)
             .max()
             .unwrap_or(0);
+        let ref_fresh_owd_grad = fresh_unmuted
+            .iter()
+            .map(|c| c.owd_gradient_ms_x10)
+            .max()
+            .unwrap_or(0);
+        assert_eq!(
+            fused_tel.max_client_true_loss_permille.load(Ordering::Relaxed),
+            ref_fresh_true_loss,
+            "{label}: max_client_true_loss_permille mismatch"
+        );
+        assert_eq!(
+            ref_tel.max_client_true_loss_permille.load(Ordering::Relaxed),
+            ref_fresh_true_loss,
+            "{label}: refresh_client_delay_telemetry stale true_loss mismatch"
+        );
+        assert_eq!(
+            fused_tel.max_client_late_drop_permille.load(Ordering::Relaxed),
+            ref_fresh_late_drop,
+            "{label}: max_client_late_drop_permille mismatch"
+        );
+        assert_eq!(
+            ref_tel.max_client_late_drop_permille.load(Ordering::Relaxed),
+            ref_fresh_late_drop,
+            "{label}: refresh_client_delay_telemetry stale late_drop mismatch"
+        );
         assert_eq!(
             fused_tel.max_client_jitter_p95_us.load(Ordering::Relaxed),
             ref_fresh_jitter_p95,
@@ -5181,8 +5209,13 @@ fn test_p3_sync_targets_and_telemetry_fused_parity_all_client_combinations() {
         );
         assert_eq!(
             fused_tel.max_client_owd_gradient_ms_x10.load(Ordering::Relaxed),
-            ref_tel.max_client_owd_gradient_ms_x10.load(Ordering::Relaxed),
+            ref_fresh_owd_grad,
             "{label}: max_client_owd_gradient_ms_x10 mismatch"
+        );
+        assert_eq!(
+            ref_tel.max_client_owd_gradient_ms_x10.load(Ordering::Relaxed),
+            ref_fresh_owd_grad,
+            "{label}: refresh_client_delay_telemetry stale owd_gradient mismatch"
         );
         assert_eq!(
             fused_tel.client_gaming_lock.load(Ordering::Relaxed),
@@ -5218,9 +5251,24 @@ fn test_p3_sync_targets_and_telemetry_fused_parity_all_client_combinations() {
         assert_eq!(none_worst, 0, "{label}: None now_for_loss must return 0");
         assert_eq!(none_all_usb, ref_all_usb, "{label}: None all_usb mismatch");
         assert_eq!(
+            none_tel.max_client_true_loss_permille.load(Ordering::Relaxed),
+            ref_fresh_true_loss,
+            "{label}: None now_for_loss stale true_loss mismatch"
+        );
+        assert_eq!(
+            none_tel.max_client_late_drop_permille.load(Ordering::Relaxed),
+            ref_fresh_late_drop,
+            "{label}: None now_for_loss stale late_drop mismatch"
+        );
+        assert_eq!(
             none_tel.max_client_jitter_p95_us.load(Ordering::Relaxed),
             ref_fresh_jitter_p95,
             "{label}: None now_for_loss stale jitter mismatch"
+        );
+        assert_eq!(
+            none_tel.max_client_owd_gradient_ms_x10.load(Ordering::Relaxed),
+            ref_fresh_owd_grad,
+            "{label}: None now_for_loss stale owd_gradient mismatch"
         );
     };
 
@@ -7116,3 +7164,53 @@ fn test_missing_capture_endpoint_error_and_telemetry_defaults() {
         "Output config error: device busy"
     ));
 }
+
+#[test]
+fn hello_from_stale_client_resets_feedback_telemetry() {
+    let now = Instant::now();
+    let addr: SocketAddr = "192.168.1.77:65535".parse().unwrap();
+
+    // Fresh (< 3 s) client keeps its reported feedback metrics across HELLO.
+    let mut fresh = ConnectedClient {
+        addr,
+        last_seen: now - Duration::from_millis(500),
+        is_usb: false,
+        muted: false,
+        fec_rate_permille: 40,
+        true_loss_permille: 25,
+        late_drop_permille: 15,
+        jitter_p95_us: 4_500,
+        owd_gradient_ms_x10: 12,
+        bluetooth_delay_ms: 0,
+        hardware_delay_ms: 20,
+        client_volume: 100,
+        gaming_lock: false,
+        feedback_window: FeedbackReplayWindow::default(),
+        consecutive_send_errors: 2,
+        negotiated_caps: 0,
+    };
+    HostEngine::refresh_client_on_hello(&mut fresh, now);
+    assert_eq!(fresh.last_seen, now);
+    assert_eq!(fresh.consecutive_send_errors, 0);
+    assert_eq!(fresh.fec_rate_permille, 40);
+    assert_eq!(fresh.true_loss_permille, 25);
+    assert_eq!(fresh.late_drop_permille, 15);
+    assert_eq!(fresh.jitter_p95_us, 4_500);
+    assert_eq!(fresh.owd_gradient_ms_x10, 12);
+
+    // Stale (>= 3 s) client clears expired feedback metrics before refreshing last_seen.
+    let mut stale = ConnectedClient {
+        last_seen: now - Duration::from_secs(3),
+        consecutive_send_errors: 3,
+        ..fresh
+    };
+    HostEngine::refresh_client_on_hello(&mut stale, now);
+    assert_eq!(stale.last_seen, now);
+    assert_eq!(stale.consecutive_send_errors, 0);
+    assert_eq!(stale.fec_rate_permille, 0);
+    assert_eq!(stale.true_loss_permille, 0);
+    assert_eq!(stale.late_drop_permille, 0);
+    assert_eq!(stale.jitter_p95_us, 0);
+    assert_eq!(stale.owd_gradient_ms_x10, 0);
+}
+

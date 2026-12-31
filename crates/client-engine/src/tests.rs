@@ -6750,7 +6750,7 @@ fn rx_core_config_presets_preserve_calibrated_i04_thresholds() {
     assert_eq!(prod.initial_jitter_estimate_us, 2500.0);
     assert_eq!(sim.initial_jitter_estimate_us, 0.0);
 
-    assert_eq!(prod.non_bt_short_pkt_spike_shield_us, 85_000.0);
+    assert_eq!(prod.non_bt_short_pkt_spike_shield_us, 82_500.0);
     assert_eq!(sim.non_bt_short_pkt_spike_shield_us, 50_000.0);
 
     assert_eq!(prod.backwards_resync_min_silence, Duration::from_millis(500));
@@ -8209,3 +8209,207 @@ fn non_bt_spike_shield_respects_route_normal_ceiling_plus_margin() {
     assert!(!shield_newly_armed, "95 ms spike on 20 ms HAL route must not falsely arm scan_shield");
     assert!(rx.scan_shield_until.is_none());
 }
+
+#[test]
+fn single_continuous_stall_does_not_self_promote_repeat_burst_hold() {
+    let t0 = Instant::now();
+    let mut rx = RxCore::new(RxCoreConfig::production(10.0, false), 48_000, t0);
+    rx.stream_initialized = true;
+    rx.prebuffer_ready = true;
+    rx.last_pkt_subframe_count = 2;
+    rx.last_audio_rx_instant = Some(t0);
+    rx.next_play_seq = 10;
+    rx.latest_rx_seq = 10;
+
+    let plan = RxTargetPlan {
+        hal_burst_sf: 0.8,
+        hal_margin_sf: 3.0,
+        base_target: 10.0,
+        base_fifo_subframes: 10,
+        target_buf: 10.0,
+        target_fifo_subframes: 10,
+        fifo_watermark: 10 * SUBFRAME_STEREO_SAMPLES,
+        plc_emergency_watermark: 2 * SUBFRAME_STEREO_SAMPLES,
+        one_subframe_samples: SUBFRAME_STEREO_SAMPLES,
+    };
+    let mut raw = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+
+    // Establish initial packet timing reference before the stall.
+    rx.observe_packet_timing(0, 0, true, false, 0.8, t0, true);
+
+    // Run a single continuous 650 ms empty stall (260 ticks * 2.5 ms).
+    let mut now = t0;
+    for _ in 0..260 {
+        now += Duration::from_micros(2_500);
+        let _ = rx.pop_and_decode_subframe(&plan, false, true, now, &mut raw);
+    }
+    assert!(
+        rx.scan_shield_until.is_some(),
+        "single 650 ms stall must still arm scan_shield"
+    );
+    assert!(
+        rx.last_scan_shield_burst_instant.is_some(),
+        "single stall must record its first burst timestamp"
+    );
+    assert!(
+        rx.scan_shield_repeat_burst_until.is_none(),
+        "single continuous >= 620 ms stall must not self-promote into repeat_burst_hold"
+    );
+
+    // Recovery packet arrival & batch spike from the SAME stall must not double-record.
+    rx.observe_packet_timing(650_000, 5_000, true, false, 0.8, now, true);
+    let _ = rx.apply_batch_arrival_spike(650_000.0, false, 0.8, 3.0, now);
+    assert!(
+        rx.scan_shield_repeat_burst_until.is_none(),
+        "recovery packet from the same stall must not self-promote into repeat_burst_hold"
+    );
+
+    // Playing a real primary packet clears the per-stall latch so a genuinely distinct
+    // burst arriving 2 s later DOES promote repeat_burst_hold.
+    let pcm = [0.1f32; SUBFRAME_STEREO_SAMPLES];
+    let recovery_seq = rx.next_play_seq;
+    assert!(rx.sequencer.push_primary(recovery_seq, &pcm));
+    rx.latest_rx_seq = recovery_seq.wrapping_add(1);
+    let outcome = rx.pop_and_decode_subframe(&plan, false, true, now, &mut raw);
+    assert!(
+        matches!(
+            outcome,
+            PopDecodeOutcome::Popped {
+                status: STATUS_PRIMARY_LOSSLESS,
+                ..
+            }
+        ),
+        "expected STATUS_PRIMARY_LOSSLESS, got {outcome:?}"
+    );
+
+    let later = now + Duration::from_secs(2);
+    rx.observe_packet_timing(2_650_000, 2_005_000, true, false, 0.8, later, true);
+    rx.observe_packet_timing(
+        2_770_000,
+        2_010_000,
+        true,
+        false,
+        0.8,
+        later + Duration::from_millis(120),
+        true,
+    );
+    assert!(
+        rx.scan_shield_repeat_burst_until.is_some(),
+        "second distinct burst after playback recovery must arm repeat_burst_hold"
+    );
+}
+
+#[test]
+fn repeat_burst_state_cleared_on_resets_rebind_and_usb_handoff() {
+    let t0 = Instant::now();
+    let seed = |rx: &mut RxCore| {
+        rx.last_scan_shield_burst_instant = Some(t0);
+        rx.scan_shield_repeat_burst_until = Some(t0 + Duration::from_secs(6));
+    };
+    let assert_cleared = |rx: &RxCore, label: &str| {
+        assert!(
+            rx.last_scan_shield_burst_instant.is_none(),
+            "{label}: last_scan_shield_burst_instant must be cleared"
+        );
+        assert!(
+            rx.scan_shield_repeat_burst_until.is_none(),
+            "{label}: scan_shield_repeat_burst_until must be cleared"
+        );
+    };
+
+    let mut rx = RxCore::new(RxCoreConfig::production(10.0, false), 48_000, t0);
+    seed(&mut rx);
+    rx.reset_stream_pipeline();
+    assert_cleared(&rx, "reset_stream_pipeline");
+
+    seed(&mut rx);
+    let _ = rx.finish_output_reopen();
+    assert_cleared(&rx, "finish_output_reopen");
+
+    seed(&mut rx);
+    rx.complete_plc_burst_resync();
+    assert_cleared(&rx, "complete_plc_burst_resync");
+
+    seed(&mut rx);
+    rx.on_udp_rebind();
+    assert_cleared(&rx, "on_udp_rebind");
+
+    // Wi-Fi -> USB link_ceiling -> Wi-Fi must not leak last_scan_shield_burst_instant.
+    seed(&mut rx);
+    rx.usb_link = true;
+    let _ = rx.link_ceiling(false, t0 + Duration::from_millis(100), 1.0, 2.0);
+    rx.usb_link = false;
+    assert_cleared(&rx, "usb link_ceiling handoff");
+
+    // Medium-blackout relock branch in evaluate_batch_jump clears repeat-burst history.
+    seed(&mut rx);
+    rx.stream_initialized = true;
+    rx.prebuffer_ready = true;
+    rx.pre_blackout_scan_shield_active = false;
+    rx.medium_blackout_relock_until = Some(t0 + Duration::from_secs(2));
+    rx.next_play_seq = 100;
+    let relock_outcome = rx.evaluate_batch_jump(
+        30,
+        100,
+        Some(t0),
+        105,
+        125,
+        false,
+        0.8,
+        3.0,
+        t0 + Duration::from_millis(80),
+    );
+    assert!(
+        matches!(
+            relock_outcome,
+            BatchJumpOutcome::Jumped {
+                medium_relock: true,
+                ..
+            }
+        ),
+        "expected medium_relock jump, got {relock_outcome:?}"
+    );
+    assert_cleared(&rx, "medium_relock");
+}
+
+#[test]
+fn non_bt_spike_boundary_parity_and_non_finite_ceiling_guard() {
+    let t0 = Instant::now();
+
+    // Non-finite normal_ceiling_sf must fail closed instead of wrapping to min_trigger=34.
+    for bad_ceiling in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut until = None;
+        let mut shield = 0.0f32;
+        assert!(
+            !clock_sync::update_scan_shield_from_spike(
+                false,
+                bad_ceiling,
+                60,
+                t0,
+                &mut until,
+                &mut shield,
+            ),
+            "non-finite ceiling {bad_ceiling} must fail closed"
+        );
+        assert!(until.is_none());
+        assert_eq!(shield, 0.0);
+    }
+
+    // Prod and sim must agree strictly across 82_500 us (ceil=33 -> no arm)
+    // and 83_000 us (ceil=34 -> arm).
+    for (label, cfg) in [
+        ("production", RxCoreConfig::production(4.0, false)),
+        ("simulation", RxCoreConfig::simulation(4.0, false)),
+    ] {
+        let mut rx = RxCore::new(cfg, 48_000, t0);
+        rx.stream_initialized = true;
+        rx.prebuffer_ready = true;
+        rx.last_pkt_subframe_count = 2;
+        let (armed_below, _) = rx.apply_batch_arrival_spike(82_500.0, false, 0.8, 3.0, t0);
+        assert!(!armed_below, "{label}: 82_500 us (ceil=33) must not arm");
+
+        let (armed_above, _) = rx.apply_batch_arrival_spike(83_000.0, false, 0.8, 3.0, t0);
+        assert!(armed_above, "{label}: 83_000 us (ceil=34) must arm in both prod and sim");
+    }
+}
+

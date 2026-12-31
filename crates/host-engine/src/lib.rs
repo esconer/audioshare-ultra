@@ -1016,20 +1016,20 @@ impl HostEngine {
         let mut max_late_drop = 0u16;
         let mut max_jitter_p95 = 0u16;
         let mut max_owd_grad = i16::MIN;
-        let mut any_unmuted = false;
+        let mut any_fresh = false;
         for c in map.values() {
             if c.muted {
                 continue;
             }
-            any_unmuted = true;
             max_bt = max_bt.max(c.bluetooth_delay_ms);
             max_downstream = max_downstream.max(c.bluetooth_delay_ms.max(c.hardware_delay_ms));
-            max_true_loss = max_true_loss.max(c.true_loss_permille);
-            max_late_drop = max_late_drop.max(c.late_drop_permille);
             if now.saturating_duration_since(c.last_seen) < Duration::from_secs(3) {
+                any_fresh = true;
+                max_true_loss = max_true_loss.max(c.true_loss_permille);
+                max_late_drop = max_late_drop.max(c.late_drop_permille);
                 max_jitter_p95 = max_jitter_p95.max(c.jitter_p95_us);
+                max_owd_grad = max_owd_grad.max(c.owd_gradient_ms_x10);
             }
-            max_owd_grad = max_owd_grad.max(c.owd_gradient_ms_x10);
         }
         telemetry
             .max_client_bt_delay_ms
@@ -1045,7 +1045,7 @@ impl HostEngine {
             .max_client_jitter_p95_us
             .store(max_jitter_p95, Ordering::Relaxed);
         telemetry.max_client_owd_gradient_ms_x10.store(
-            if any_unmuted { max_owd_grad } else { 0 },
+            if any_fresh { max_owd_grad } else { 0 },
             Ordering::Relaxed,
         );
     }
@@ -1093,13 +1093,30 @@ impl HostEngine {
         map.values().any(|c| !c.muted && c.gaming_lock)
     }
 
+    /// Refresh an existing client's liveness timestamp on `HELLO`. If the peer
+    /// has been silent for >= 3 s, clear its stale feedback metrics first so
+    /// the empty `HELLO` cannot revive expired loss/jitter/OWD telemetry.
+    pub(crate) fn refresh_client_on_hello(entry: &mut ConnectedClient, now: Instant) {
+        if now.saturating_duration_since(entry.last_seen) >= Duration::from_secs(3) {
+            entry.fec_rate_permille = 0;
+            entry.true_loss_permille = 0;
+            entry.late_drop_permille = 0;
+            entry.jitter_p95_us = 0;
+            entry.owd_gradient_ms_x10 = 0;
+        }
+        entry.last_seen = now;
+        entry.consecutive_send_errors = 0;
+    }
+
     /// Fused single-pass synchronization of all client-derived telemetry
     /// atomics, target lists, transport-tier partitions, and (optionally)
     /// fresh-feedback worst loss while holding the `clients` mutex.
     ///
     /// Replaces 9+ separate `HashMap::values()` scans with one pass over
-    /// `map.values()`, preserving identical outputs for every telemetry atomic,
-    /// delay maximum, USB/Wi-Fi flag, target list, and fresh worst-loss value.
+    /// `map.values()`, preserving identical outputs for every telemetry atomic
+    /// (with the 3 s freshness guard applied to loss, late-drop, jitter, and
+    /// OWD-gradient feedback), delay maximum, USB/Wi-Fi flag, target list, and
+    /// fresh worst-loss value.
     pub(crate) fn sync_targets_and_telemetry(
         map: &HashMap<SocketAddr, ConnectedClient>,
         telemetry: &HostTelemetry,
@@ -1114,6 +1131,7 @@ impl HostEngine {
         cached_adaptive_wireless_targets.clear();
 
         let mut any_unmuted = false;
+        let mut any_fresh = false;
         let mut all_usb = true;
         let mut any_wifi = false;
         let mut any_gaming_lock = false;
@@ -1143,9 +1161,6 @@ impl HostEngine {
 
             max_bt = max_bt.max(c.bluetooth_delay_ms);
             max_downstream = max_downstream.max(c.bluetooth_delay_ms.max(c.hardware_delay_ms));
-            max_true_loss = max_true_loss.max(c.true_loss_permille);
-            max_late_drop = max_late_drop.max(c.late_drop_permille);
-            max_owd_grad = max_owd_grad.max(c.owd_gradient_ms_x10);
 
             match classify_peer_transport_tier(c) {
                 TxTransportTier::CleanWired => cached_clean_wired_targets.push(c.addr),
@@ -1153,7 +1168,11 @@ impl HostEngine {
             }
 
             if jitter_now.saturating_duration_since(c.last_seen) < Duration::from_secs(3) {
+                any_fresh = true;
+                max_true_loss = max_true_loss.max(c.true_loss_permille);
+                max_late_drop = max_late_drop.max(c.late_drop_permille);
                 max_jitter_p95 = max_jitter_p95.max(c.jitter_p95_us);
+                max_owd_grad = max_owd_grad.max(c.owd_gradient_ms_x10);
                 if now_for_loss.is_some() {
                     let eff = effective_client_loss_permille(
                         c.fec_rate_permille,
@@ -1182,7 +1201,7 @@ impl HostEngine {
             .max_client_jitter_p95_us
             .store(max_jitter_p95, Ordering::Relaxed);
         telemetry.max_client_owd_gradient_ms_x10.store(
-            if any_unmuted { max_owd_grad } else { 0 },
+            if any_fresh { max_owd_grad } else { 0 },
             Ordering::Relaxed,
         );
         telemetry
@@ -2067,9 +2086,10 @@ impl HostEngine {
                         false
                     };
                     {
+                        let now = Instant::now();
                         let entry = map.entry(src_addr).or_insert(ConnectedClient {
                             addr: src_addr,
-                            last_seen: Instant::now(),
+                            last_seen: now,
                             is_usb,
                             muted: false,
                             fec_rate_permille: 0,
@@ -2085,8 +2105,7 @@ impl HostEngine {
                             consecutive_send_errors: 0,
                             negotiated_caps: 0,
                         });
-                        entry.last_seen = Instant::now();
-                        entry.consecutive_send_errors = 0;
+                        Self::refresh_client_on_hello(entry, now);
                     }
                     telemetry
                         .active_clients_count

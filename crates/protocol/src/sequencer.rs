@@ -1977,12 +1977,12 @@ unsafe fn find_best_pitch_period_cached_avx512(
         if z0.score >= short_max * 0.85 || z0.score <= 0.0 {
             refine_cand!(z0);
         }
-        if best_score < early_exit_thresh && (z1.score >= short_max * 0.85 || z1.score <= 0.0) {
+        if best_center_score < early_exit_thresh && (z1.score >= short_max * 0.85 || z1.score <= 0.0) {
             refine_cand!(z1);
         }
 
         // Stage 1B + 2B: sync any remaining dirty subframes (bits 2..6) only if short scan didn't early-exit.
-        if best_score < early_exit_thresh {
+        if best_center_score < early_exit_thresh {
             let mut rem = *dirty_mask & 0x3F;
             while rem != 0 {
                 let b = rem.trailing_zeros() as usize;
@@ -2000,7 +2000,7 @@ unsafe fn find_best_pitch_period_cached_avx512(
             let long_max = z2.score.max(z3.score).max(z4.score);
             let mut refined_coarse = f32::MIN;
             for z in [z2, z3, z4] {
-                if best_score >= early_exit_thresh {
+                if best_center_score >= early_exit_thresh {
                     break;
                 }
                 if (z.score >= long_max * 0.90 && z.score > refined_coarse * 1.02) || z.score <= 0.0 {
@@ -2304,7 +2304,8 @@ unsafe fn find_best_pitch_period_avx512(
 
         // Exact full-template energy ||T||^2 for Cauchy-Schwarz branch-and-bound early exit:
         // by Cauchy-Schwarz, no lag can exceed ||T||^2, so once a shorter lag satisfies
-        // `best_score * 1.002 >= tmpl_energy`, no longer lag can ever beat the 0.2% anti-harmonic margin.
+        // `best_center_score * 1.002 >= tmpl_energy`, no longer lag can ever beat the 0.2% anti-harmonic margin
+        // (since `best_score >= best_center_score` for every accepted parabolic peak).
         let tmpl_energy = _mm512_reduce_add_ps(_mm512_add_ps(
             _mm512_fmadd_ps(t2, t2, _mm512_mul_ps(t0, t0)),
             _mm512_fmadd_ps(t3, t3, _mm512_mul_ps(t1, t1)),
@@ -2395,15 +2396,15 @@ unsafe fn find_best_pitch_period_avx512(
         if z0.score >= short_max * 0.70 || z0.score <= 0.0 {
             refine_cand!(z0);
         }
-        if best_score < early_exit_thresh && (z1.score >= short_max * 0.70 || z1.score <= 0.0) {
+        if best_center_score < early_exit_thresh && (z1.score >= short_max * 0.70 || z1.score <= 0.0) {
             refine_cand!(z1);
         }
 
         // Stage 1B + 2B: Only scan long lags (124..=600) if short lags did not prove Cauchy-Schwarz optimality!
-        if best_score < early_exit_thresh {
+        if best_center_score < early_exit_thresh {
             let [z2, z3, z4] = wsola_coarse_scan_long_avx512(h_ptr, r_sign, m2_tail);
             for z in [z2, z3, z4] {
-                if best_score >= early_exit_thresh {
+                if best_center_score >= early_exit_thresh {
                     break;
                 }
                 refine_cand!(z);
@@ -2472,8 +2473,7 @@ unsafe fn refine_pitch_period_local_avx512(
             );
             if s_0 >= s_m && s_0 >= s_p {
                 let frac = parabolic_sub_sample_free(s_m, s_0, s_p);
-                let peak = s_0 - 0.25 * (s_m - s_p) * frac;
-                if peak >= tmpl_energy * 0.985 {
+                if s_0 >= tmpl_energy * 0.996004 {
                     return (clamped_center, frac);
                 }
             }
@@ -4437,11 +4437,11 @@ unsafe fn find_best_pitch_period_cached_avx2_fma(
         if z0.score >= short_max * 0.85 || z0.score <= 0.0 {
             refine_cand!(z0);
         }
-        if best_score < early_exit_thresh && (z1.score >= short_max * 0.85 || z1.score <= 0.0) {
+        if best_center_score < early_exit_thresh && (z1.score >= short_max * 0.85 || z1.score <= 0.0) {
             refine_cand!(z1);
         }
 
-        if best_score < early_exit_thresh {
+        if best_center_score < early_exit_thresh {
             let mut rem = *dirty_mask & 0x3F;
             while rem != 0 {
                 let b = rem.trailing_zeros() as usize;
@@ -4459,7 +4459,7 @@ unsafe fn find_best_pitch_period_cached_avx2_fma(
             let long_max = z2.score.max(z3.score).max(z4.score);
             let mut refined_coarse = f32::MIN;
             for z in [z2, z3, z4] {
-                if best_score >= early_exit_thresh {
+                if best_center_score >= early_exit_thresh {
                     break;
                 }
                 if (z.score >= long_max * 0.90 && z.score > refined_coarse * 1.02) || z.score <= 0.0 {
@@ -5839,11 +5839,11 @@ unsafe fn find_best_pitch_period_cached_neon(
         if z0.score >= short_max * 0.85 || z0.score <= 0.0 {
             refine_cand!(z0);
         }
-        if best_score < early_exit_thresh && (z1.score >= short_max * 0.85 || z1.score <= 0.0) {
+        if best_center_score < early_exit_thresh && (z1.score >= short_max * 0.85 || z1.score <= 0.0) {
             refine_cand!(z1);
         }
 
-        if best_score < early_exit_thresh {
+        if best_center_score < early_exit_thresh {
             let mut rem = *dirty_mask & 0x3F;
             while rem != 0 {
                 let b = rem.trailing_zeros() as usize;
@@ -5861,7 +5861,7 @@ unsafe fn find_best_pitch_period_cached_neon(
             let long_max = z2.score.max(z3.score).max(z4.score);
             let mut refined_coarse = f32::MIN;
             for z in [z2, z3, z4] {
-                if best_score >= early_exit_thresh {
+                if best_center_score >= early_exit_thresh {
                     break;
                 }
                 if (z.score >= long_max * 0.90 && z.score > refined_coarse * 1.02) || z.score <= 0.0 {
@@ -6484,11 +6484,11 @@ fn find_best_pitch_period_cached_scalar(
     if z0.score >= short_max * 0.85 || z0.score <= 0.0 {
         refine_cand!(z0);
     }
-    if best_score < early_exit_thresh && (z1.score >= short_max * 0.85 || z1.score <= 0.0) {
+    if best_center_score < early_exit_thresh && (z1.score >= short_max * 0.85 || z1.score <= 0.0) {
         refine_cand!(z1);
     }
 
-    if best_score < early_exit_thresh {
+    if best_center_score < early_exit_thresh {
         let mut rem = *dirty_mask & 0x3F;
         while rem != 0 {
             let b = rem.trailing_zeros() as usize;
@@ -6506,7 +6506,7 @@ fn find_best_pitch_period_cached_scalar(
         let long_max = z2.score.max(z3.score).max(z4.score);
         let mut refined_coarse = f32::MIN;
         for z in [z2, z3, z4] {
-            if best_score >= early_exit_thresh {
+            if best_center_score >= early_exit_thresh {
                 break;
             }
             if (z.score >= long_max * 0.90 && z.score > refined_coarse * 1.02) || z.score <= 0.0 {
@@ -10617,13 +10617,14 @@ mod tests {
 
     #[test]
     fn wsola_short_lag_ramp_does_not_false_early_exit() {
-        // Low-frequency tone (~185 Hz, period ~259 frames) has a smooth monotonic
-        // segment where lag=16 achieves r^2 ~ 0.9905 (> old 0.985 early_exit_thresh
-        // but < exact 1/1.002 Cauchy-Schwarz bound 0.998004). Verify WSOLA does not
-        // short-circuit onto lag=16 and instead selects the true period (~259 or 519).
+        // Low-frequency tone (185 Hz, period ~259.5 frames) over 6 subframes (720 frames)
+        // places the 32-frame template at frames 688..720 where lag=16 achieves
+        // r^2 ~ 0.9885 (> old 0.985 early_exit_thresh, < exact 1/1.002 Cauchy-Schwarz
+        // bound 0.998004). Verify every cached WSOLA backend (and uncached AVX-512 when
+        // available) does not short-circuit onto lag=16 and selects the true period (~259/519).
         let mut seq = ZeroJitterSequencer::new();
         let freq = 185.0f32;
-        for s in 0..8u16 {
+        for s in 0..6u16 {
             let mut frame = [0.0f32; SUBFRAME_STEREO_SAMPLES];
             for i in 0..SUBFRAME_FRAMES {
                 let n = s as usize * SUBFRAME_FRAMES + i;
@@ -10635,11 +10636,102 @@ mod tests {
             let mut out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
             assert_eq!(seq.pop_next(s, &mut out), STATUS_PRIMARY_LOSSLESS);
         }
-        let (lag, frac) = seq.find_best_pitch_period();
+
+        let hist_head = 0usize;
+        let history = *seq.history_slice();
+        let template_start = HISTORY_FRAMES - CROSSFADE_FRAMES;
+        let tmpl = &history[template_start * 2..HISTORY_STEREO_SAMPLES];
+        let tmpl_energy: f32 = tmpl.iter().map(|&v| v * v).sum();
+        let lag16_r2 = eval_lag_full_scalar(&history, template_start, tmpl, 16) / tmpl_energy;
         assert!(
-            lag >= 250,
-            "WSOLA falsely early-exited onto short lag={lag} (frac={frac}) instead of ~259/519"
+            lag16_r2 > 0.985 && lag16_r2 < 0.998004,
+            "fixture must fall strictly between old 0.985 and new 0.998004 bounds, got r^2={lag16_r2}"
         );
+
+        let fresh_coarse = || {
+            let mut c = CoarseHistoryCache::new_boxed();
+            c.dirty_mid_mask = 0x3F;
+            c.dirty_side_mask = 0x3F;
+            c
+        };
+
+        let mut coarse = fresh_coarse();
+        let (lag_scalar, frac_scalar) =
+            find_best_pitch_period_cached_scalar(&history, hist_head, &mut coarse);
+        assert!(
+            lag_scalar >= 250,
+            "cached scalar WSOLA falsely early-exited onto lag={lag_scalar} (frac={frac_scalar})"
+        );
+
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+            let mut coarse_avx2 = fresh_coarse();
+            let (lag, frac) = unsafe {
+                use core::arch::x86_64::*;
+                let tp = history.as_ptr().add(template_start * 2);
+                let t = [
+                    _mm256_loadu_ps(tp),
+                    _mm256_loadu_ps(tp.add(8)),
+                    _mm256_loadu_ps(tp.add(16)),
+                    _mm256_loadu_ps(tp.add(24)),
+                    _mm256_loadu_ps(tp.add(32)),
+                    _mm256_loadu_ps(tp.add(40)),
+                    _mm256_loadu_ps(tp.add(48)),
+                    _mm256_loadu_ps(tp.add(56)),
+                ];
+                find_best_pitch_period_cached_avx2_fma(&history, hist_head, &mut coarse_avx2, &t)
+            };
+            assert!(
+                lag >= 250,
+                "cached AVX2+FMA WSOLA falsely early-exited onto lag={lag} (frac={frac})"
+            );
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            let mut coarse_512 = fresh_coarse();
+            let (lag_cached, frac_cached) = unsafe {
+                use core::arch::x86_64::*;
+                let tp = history.as_ptr().add(template_start * 2);
+                let t0 = _mm512_loadu_ps(tp);
+                let t1 = _mm512_loadu_ps(tp.add(16));
+                let t2 = _mm512_loadu_ps(tp.add(32));
+                let t3 = _mm512_loadu_ps(tp.add(48));
+                find_best_pitch_period_cached_avx512(
+                    &history,
+                    hist_head,
+                    &mut coarse_512,
+                    t0,
+                    t1,
+                    t2,
+                    t3,
+                )
+            };
+            assert!(
+                lag_cached >= 250,
+                "cached AVX-512 WSOLA falsely early-exited onto lag={lag_cached} (frac={frac_cached})"
+            );
+            let (lag_uncached, frac_uncached) = unsafe { find_best_pitch_period_avx512(&history) };
+            assert!(
+                lag_uncached >= 250,
+                "uncached AVX-512 WSOLA falsely early-exited onto lag={lag_uncached} (frac={frac_uncached})"
+            );
+        }
+
+        #[cfg(target_arch = "aarch64")]
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            let mut coarse_neon = fresh_coarse();
+            let (lag, frac) = unsafe {
+                use core::arch::aarch64::*;
+                let tp = history.as_ptr().add(template_start * 2);
+                let t = core::array::from_fn(|k| vld1q_f32(tp.add(k * 4)));
+                find_best_pitch_period_cached_neon(&history, hist_head, &mut coarse_neon, &t)
+            };
+            assert!(
+                lag >= 250,
+                "cached NEON WSOLA falsely early-exited onto lag={lag} (frac={frac})"
+            );
+        }
     }
 }
 

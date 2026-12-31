@@ -1608,6 +1608,9 @@ pub fn update_scan_shield_from_spike(
     let trigger = if bt_active {
         spike_subframes >= SCAN_SHIELD_TRIGGER_EMPTY_TICKS
     } else {
+        if !normal_ceiling_sf.is_finite() {
+            return false;
+        }
         let min_trigger = (normal_ceiling_sf.ceil().max(0.0) as u16)
             .saturating_add(NON_BT_SPIKE_SHIELD_MARGIN_SUBFRAMES)
             .max(NON_BT_SPIKE_SHIELD_MIN_SUBFRAMES);

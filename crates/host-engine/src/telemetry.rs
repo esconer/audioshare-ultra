@@ -561,13 +561,13 @@ pub struct HostTelemetry {
     /// Failed `send_to` calls on the real-time TX socket. The socket is
     /// non-blocking, so without this counter a saturated link drops silently.
     pub tx_send_errors: AtomicU64,
-    /// Worst active client `true_loss_permille` from `ASULCTR3` feedback.
+    /// Worst fresh (< 3 s since `last_seen`) active client `true_loss_permille` from `ASULCTR3` feedback.
     pub max_client_true_loss_permille: AtomicU16,
-    /// Worst active client `late_drop_permille` from `ASULCTR3` feedback.
+    /// Worst fresh (< 3 s since `last_seen`) active client `late_drop_permille` from `ASULCTR3` feedback.
     pub max_client_late_drop_permille: AtomicU16,
-    /// Worst active client `jitter_p95_us` from `ASULCTR3` feedback.
+    /// Worst fresh (< 3 s since `last_seen`) active client `jitter_p95_us` from `ASULCTR3` feedback.
     pub max_client_jitter_p95_us: AtomicU16,
-    /// Highest active client `owd_gradient_ms_x10` from `ASULCTR3` feedback.
+    /// Highest fresh (< 3 s since `last_seen`) active client `owd_gradient_ms_x10` from `ASULCTR3` feedback.
     pub max_client_owd_gradient_ms_x10: AtomicI16,
     /// Count of rejected legacy protocol v2 (`0xA4` / `ASULCTR2`) packets so
     /// Desktop GUI can render a v2/v3 version-mismatch banner.
