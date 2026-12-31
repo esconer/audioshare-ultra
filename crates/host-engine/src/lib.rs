@@ -2409,6 +2409,7 @@ impl HostEngine {
                         // clients do not receive audio, so they cannot drive
                         // the governor.
                         let now_fb = Instant::now();
+                        let was_all_usb = cached_all_usb;
                         let raw_worst = Self::sync_targets_and_telemetry(
                             &map,
                             &telemetry,
@@ -2418,6 +2419,17 @@ impl HostEngine {
                             &mut cached_adaptive_wireless_targets,
                             Some(now_fb),
                         );
+                        if !was_all_usb && cached_all_usb {
+                            reset_governors_on_all_usb_transition(
+                                raw_worst,
+                                now_fb,
+                                &mut loss_governor,
+                                &mut high_loss_gate,
+                                &mut bt_coex_10ms_gate,
+                                &mut probe_gate,
+                                &telemetry,
+                            );
+                        }
                         cached_all_cap_ext = batch_has_capability_ext(&map, &cached_targets);
                         cached_clean_wired_cap_ext =
                             batch_has_capability_ext(&map, &cached_clean_wired_targets);
@@ -2450,16 +2462,24 @@ impl HostEngine {
                                 &mut probe_gate,
                                 now_fb,
                             );
-                            // Raw report drives the consecutive-window counter;
-                            // the paced estimate keeps it armed through the hold,
-                            // and elevated p95 jitter both escalates sustained
-                            // clumpy links to sf=4 and blocks the 6 s fast release.
-                            high_loss_gate.observe_with_jitter(
-                                raw_worst,
-                                loss_governor.value,
-                                max_jitter_p95_us,
-                                now_fb,
-                            );
+                            if fb_profile == QualityProfile::SmartAuto {
+                                // Raw report drives the consecutive-window counter;
+                                // the paced estimate keeps it armed through the hold.
+                                // Only non-USB links feed p95 jitter so USB/ADB stalls
+                                // can never arm `jitter_armed`, while severe USB loss
+                                // still escalates to sf=4 when un-locked.
+                                let eff_jitter_p95_us = if cached_all_usb {
+                                    0
+                                } else {
+                                    max_jitter_p95_us
+                                };
+                                high_loss_gate.observe_with_jitter(
+                                    raw_worst,
+                                    loss_governor.value,
+                                    eff_jitter_p95_us,
+                                    now_fb,
+                                );
+                            }
                         }
                         clean_link_promoter.update(
                             raw_worst,
@@ -2884,6 +2904,9 @@ impl HostEngine {
                     "profile_change"
                 };
                 reset_probe_gate(&mut probe_gate, reason);
+                if profile != QualityProfile::SmartAuto {
+                    high_loss_gate = HighLossWindowGate::new();
+                }
                 last_profile = profile;
             }
             let selected_kbps = telemetry
@@ -2942,19 +2965,19 @@ impl HostEngine {
                 tx_bitrate_kbps = selected_kbps.clamp(SMART_AUTO_OPUS_FLOOR_KBPS, 224);
             }
             // Sustained high-jitter low-loss Wi-Fi escalation: step Smart Auto
-            // from Opus sf=2 (5 ms / 200 pps) to sf=4 (10 ms / 100 pps) while
-            // `high_loss_gate.is_jitter_armed()` is active on non-USB,
+            // (from either StudioLosslessLpc or Opus sf=2) to Opus sf=4 (10 ms / 100 pps)
+            // while `high_loss_gate.is_jitter_armed()` is active on non-USB,
             // non-gaming-locked Wi-Fi.
             if profile == QualityProfile::SmartAuto
                 && !cached_all_usb
                 && any_wifi
                 && !(raw_gaming_lock && !bt_active)
                 && high_loss_gate.is_jitter_armed()
-                && dynamic_codec_mode == CodecMode::CompressedLowDelay
                 && subframes_per_pkt < 4
             {
+                dynamic_codec_mode = CodecMode::CompressedLowDelay;
                 subframes_per_pkt = 4;
-                tx_bitrate_kbps = tx_bitrate_kbps.clamp(SMART_AUTO_OPUS_FLOOR_KBPS, 224);
+                tx_bitrate_kbps = selected_kbps.clamp(SMART_AUTO_OPUS_FLOOR_KBPS, 224);
             }
             // Hysteresis lives in session state, not in the pure 8-arg
             // `select_tx_profile` helper used by unit tests: a single lossy

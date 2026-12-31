@@ -98,16 +98,29 @@ fn session4_sf2_deep_cushion_clumps_avoid_trim_starve_loop() {
         "expected deep cushion >= 120 ms, got {:.2} ms",
         c.target_buf_max_ms
     );
-    // With ~30 rhythmic 80-190 ms clumps over 20 s, trims must stay bounded (no trim-starve loop).
+    // With ~30 rhythmic 80-190 ms clumps over 20 s, trims must stay near zero (actual: 0).
     assert!(
-        c.backlog_trims <= 15,
-        "expected bounded backlog_trims <= 15, got {}",
+        c.backlog_trims <= 2,
+        "expected bounded backlog_trims <= 2, got {}",
         c.backlog_trims
     );
-    // Tail latency must stay well-behaved without permanent post-trim bloat.
+    // Tail latency must stay well-behaved without permanent post-trim bloat (actual: ~196.5 ms).
     assert!(
-        q.lat_p99_ms <= 360.0,
-        "expected lat_p99_ms <= 360 ms, got {:.2} ms",
+        q.lat_p99_ms <= 240.0,
+        "expected lat_p99_ms <= 240 ms, got {:.2} ms",
         q.lat_p99_ms
+    );
+    // Bound live-edge PLC dropouts so trim-starve regressions cannot pass silently
+    // (actual: plc_total=64, plc_live=64, max_consec_plc=34).
+    assert!(
+        c.plc_frames <= 120 && c.plc_live_frames <= 120,
+        "expected bounded PLC frames <= 120, got total={} live={}",
+        c.plc_frames,
+        c.plc_live_frames
+    );
+    assert!(
+        c.max_consecutive_plc <= 45,
+        "expected max_consecutive_plc <= 45, got {}",
+        c.max_consecutive_plc
     );
 }

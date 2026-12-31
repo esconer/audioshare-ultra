@@ -1326,7 +1326,8 @@ pub const DEEP_CUSHION_TRIM_THRESHOLD_SUBFRAMES: f32 = 48.0;
 pub const DEEP_CUSHION_TRIM_HIGH_LOSS_PERMILLE: u16 = 150;
 
 /// Maximum recent loss rate (25 permille = 2.5%) for clean/low-loss Wi-Fi AP
-/// clump slack on `pkt_subframes >= 4` framing. Losses in `25..150‰` stay on
+/// clump slack on `pkt_subframes >= 4` framing (and `pkt_subframes >= 2` at or
+/// above [`DEEP_CUSHION_TRIM_THRESHOLD_SUBFRAMES`]). Losses in `25..150‰` stay on
 /// the legacy `(max_over, 3.0)` hysteresis so crossing `149 -> 150‰` keeps
 /// `trigger_ceiling` continuous at `max_over + 3.0` (`13.0 sf` for `sf=4`).
 pub const LOW_LOSS_CLUMP_SLACK_MAX_PERMILLE: u16 = 25;
@@ -1338,13 +1339,14 @@ pub const LOW_LOSS_CLUMP_SLACK_MAX_PERMILLE: u16 = 25;
 ///   `(max_over - pkt.max(4.0)).max(hal_burst_sf)` while preserving the legacy
 ///   `max_over + 3.0` trigger ceiling.
 /// - Clean/low-loss (`last_loss_permille < LOW_LOSS_CLUMP_SLACK_MAX_PERMILLE`) with
-///   `pkt_subframes >= 4` framing (e.g. `opus_160k sf=4`), or `pkt_subframes == 2`
+///   `pkt_subframes >= 4` framing (e.g. `opus_160k sf=4`), or `pkt_subframes >= 2`
 ///   strictly in the deep-cushion regime (`target_buf >= DEEP_CUSHION_TRIM_THRESHOLD_SUBFRAMES`,
 ///   120 ms): widens `trigger_extra` by `+pkt.max(4.0)` subframes while keeping
 ///   `keep_margin` at `max_over` so transient Wi-Fi AP clump flushes are absorbed
 ///   without firing premature `BacklogTrim` skips (trim-starve loops) or leaving
-///   permanent post-trim latency behind.
-/// - Otherwise (`25..150‰`, `pkt_subframes == 1`, `pkt_subframes == 2` below the deep
+///   permanent post-trim latency behind. Including `sf=3` keeps trigger ceilings
+///   monotonic across `sf=1..=4`.
+/// - Otherwise (`25..150‰`, `pkt_subframes <= 1`, `pkt_subframes` in `2..=3` below the deep
 ///   threshold, or high-loss below deep threshold): preserves exact legacy
 ///   `(max_over, 3.0)` hysteresis.
 #[inline]
@@ -1365,7 +1367,7 @@ pub fn post_stall_trim_slack_for_loss(
         (keep_margin, trigger_extra)
     } else if last_loss_permille < LOW_LOSS_CLUMP_SLACK_MAX_PERMILLE
         && (pkt_subframes >= 4
-            || (pkt_subframes == 2 && target_buf >= DEEP_CUSHION_TRIM_THRESHOLD_SUBFRAMES))
+            || (pkt_subframes >= 2 && target_buf >= DEEP_CUSHION_TRIM_THRESHOLD_SUBFRAMES))
     {
         (max_over, 3.0 + pkt.max(4.0))
     } else {
@@ -2892,6 +2894,45 @@ mod w8_4_tests {
             0,
         ));
         assert_eq!(net_stall, 6.0);
+
+        // Same +11 sf flush (total=71.0 sf) MUST trim under mid-loss (25‰) and high-loss (150‰).
+        let mut next_play_mid = 100u16;
+        let mut net_mid = 11.0f32;
+        assert!(trim_post_stall_backlog_with_hal_and_loss(
+            171,
+            &mut next_play_mid,
+            &mut net_mid,
+            60.0,
+            60.0,
+            2,
+            0.8,
+            25,
+        ));
+        assert_eq!(net_mid, 6.0);
+
+        let mut next_play_high = 100u16;
+        let mut net_high = 11.0f32;
+        assert!(trim_post_stall_backlog_with_hal_and_loss(
+            171,
+            &mut next_play_high,
+            &mut net_high,
+            60.0,
+            60.0,
+            2,
+            0.8,
+            150,
+        ));
+        assert_eq!(net_high, 2.0);
+
+        // Deep-cushion low-loss trigger ceilings must be monotonic across sf=1..=4.
+        let ceil = |sf: u8| {
+            let (m, e) = post_stall_trim_slack_for_loss(48.0, sf, 0.8, 0);
+            m + e
+        };
+        assert_eq!(ceil(1), 9.0);
+        assert_eq!(ceil(2), 13.0);
+        assert_eq!(ceil(3), 15.0);
+        assert_eq!(ceil(4), 17.0);
     }
 
     #[test]
@@ -3211,7 +3252,7 @@ mod kani_exp_audio_peak {
             assert!(keep_margin == max_over);
             if low_loss
                 && (pkt_subframes >= 4
-                    || (pkt_subframes == 2 && target_buf >= DEEP_CUSHION_TRIM_THRESHOLD_SUBFRAMES))
+                    || (pkt_subframes >= 2 && target_buf >= DEEP_CUSHION_TRIM_THRESHOLD_SUBFRAMES))
             {
                 assert!(trigger_extra == 3.0 + pkt.max(4.0));
             } else {
@@ -3243,8 +3284,16 @@ mod kani_exp_audio_peak {
             "low-loss sf=2 deep cushion clump slack"
         );
         kani::cover!(
+            low_loss && pkt_subframes == 3 && target_buf >= DEEP_CUSHION_TRIM_THRESHOLD_SUBFRAMES,
+            "low-loss sf=3 deep cushion clump slack"
+        );
+        kani::cover!(
             !low_loss && !high_loss && pkt_subframes >= 4,
             "mid-loss 25..150‰ legacy sf>=4 ceiling"
+        );
+        kani::cover!(
+            !low_loss && !high_loss && pkt_subframes == 2,
+            "mid-loss 25..150‰ legacy sf=2 ceiling"
         );
         kani::cover!(
             high_loss && target_buf >= DEEP_CUSHION_TRIM_THRESHOLD_SUBFRAMES,

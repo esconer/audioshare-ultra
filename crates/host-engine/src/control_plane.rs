@@ -650,8 +650,8 @@ pub(crate) fn update_smart_auto_governor_with_jitter(
 pub(crate) const SMART_AUTO_4SF_CLEAN_RELEASE_PERMILLE: u16 = 15;
 pub(crate) const SMART_AUTO_4SF_CLEAN_RELEASE_WINDOWS: u8 = 12;
 pub(crate) const SMART_AUTO_4SF_CLEAN_RELEASE_MAX_JITTER_US: u16 = 8_000;
-/// Worst active client p95 jitter threshold (15 ms) and consecutive feedback
-/// window count (4 windows = ~2.0 s at 500 ms cadence) required to arm
+/// Worst active client p95 jitter threshold (45 ms) and consecutive feedback
+/// window count (6 windows = ~3.0 s at 500 ms cadence) required to arm
 /// `jitter_armed` (`Opus sf=4`) during sustained clumpy low-loss Wi-Fi.
 /// Strictly above clean Wi-Fi jitter (1-5 ms) and above
 /// [`SMART_AUTO_LOSSLESS_PROBE_MAX_JITTER_US`] (12 ms).
@@ -694,7 +694,7 @@ impl HighLossWindowGate {
     /// - High loss (`> 120‰`) arms `self.armed` after 2 consecutive windows
     ///   (or 1 window at `>= 450‰`).
     /// - Sustained severe AP-clump jitter (`>= 45_000 us`) arms `self.jitter_armed` after
-    ///   4 consecutive windows even when raw loss stays near 0%.
+    ///   6 consecutive windows even when raw loss stays near 0%.
     /// - The 6 s fast clean release (`sf=4 -> sf=2`) requires both
     ///   `raw_loss_permille <= 15‰` and `jitter_p95_us < 8_000` (8 ms) so
     ///   clumpy Wi-Fi APs do not flap `sf=4 <-> sf=2` every 6 s.
@@ -2958,6 +2958,75 @@ mod smart_auto_boundary_tests {
         );
         assert_eq!(gov.value, 30);
         assert_eq!(probe.dwell_since, None);
+    }
+
+    #[test]
+    fn smart_auto_jitter_exact_boundaries_and_all_usb_reset() {
+        let t0 = Instant::now();
+        let mut gov = LossGovernor::new(t0);
+        let mut probe = SmartAutoProbeGate::new();
+        gov.value = SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE + 10;
+        gov.hold_until = t0;
+
+        // Probe gate boundary: 11_999 us allows dwell; 12_000 us blocks dwell.
+        let (f_below, _) = probe.release_floor_with_jitter(0, 11_999, &gov, t0);
+        assert!(probe.dwell_since.is_some());
+        assert_eq!(f_below, SMART_AUTO_PROBE_HOLD_FLOOR_PERMILLE);
+        let (f_at, _) = probe.release_floor_with_jitter(0, 12_000, &gov, t0);
+        assert!(probe.dwell_since.is_none());
+        assert_eq!(f_at, SMART_AUTO_PROBE_HOLD_FLOOR_PERMILLE);
+
+        // HighLossWindowGate boundary: 44_999 us never arms even at 0% loss.
+        let mut gate = HighLossWindowGate::new();
+        for w in 0..8u64 {
+            gate.observe_with_jitter(0, 0, 44_999, t0 + Duration::from_millis(w * 500));
+        }
+        assert!(!gate.is_jitter_armed());
+
+        // 45_000 us arms after exactly 6 windows even when raw_loss == 0 and gov == 0.
+        let base = t0 + Duration::from_secs(10);
+        for w in 0..5u64 {
+            gate.observe_with_jitter(0, 0, 45_000, base + Duration::from_millis(w * 500));
+            assert!(!gate.is_jitter_armed(), "must not arm before window 6 (w={w})");
+        }
+        gate.observe_with_jitter(0, 0, 45_000, base + Duration::from_millis(5 * 500));
+        assert!(gate.is_jitter_armed(), "must arm on window 6 at 45_000 us and 0% loss");
+
+        // Release boundary: 8_000 us keeps clean counter at 0; 7_999 us counts up and disarms at 12.
+        let rel = base + Duration::from_secs(10);
+        for w in 0..15u64 {
+            gate.observe_with_jitter(0, 0, 8_000, rel + Duration::from_millis(w * 500));
+        }
+        assert!(gate.is_jitter_armed(), "8_000 us must hold jitter_armed");
+        assert_eq!(gate.consecutive_clean_windows, 0);
+
+        let clr = rel + Duration::from_secs(10);
+        for w in 0..11u64 {
+            gate.observe_with_jitter(0, 0, 7_999, clr + Duration::from_millis(w * 500));
+            assert!(gate.is_jitter_armed(), "must stay armed before clean window 12 (w={w})");
+        }
+        gate.observe_with_jitter(0, 0, 7_999, clr + Duration::from_millis(11 * 500));
+        assert!(!gate.is_jitter_armed(), "must disarm on clean window 12 at 7_999 us");
+
+        // u16::MAX jitter saturates cleanly and arms; reset_governors_on_all_usb_transition clears it.
+        let hi = clr + Duration::from_secs(10);
+        for w in 0..6u64 {
+            gate.observe_with_jitter(0, 0, u16::MAX, hi + Duration::from_millis(w * 500));
+        }
+        assert!(gate.is_jitter_armed());
+        let mut bt_gate = BtCoex10msGate::new();
+        let tel = HostTelemetry::new();
+        reset_governors_on_all_usb_transition(
+            0,
+            hi + Duration::from_secs(5),
+            &mut gov,
+            &mut gate,
+            &mut bt_gate,
+            &mut probe,
+            &tel,
+        );
+        assert!(!gate.is_jitter_armed());
+        assert_eq!(gate.consecutive_jitter_windows, 0);
     }
 }
 

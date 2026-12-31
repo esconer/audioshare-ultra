@@ -1608,12 +1608,14 @@ impl HostTxState {
             self.bt_coex_10ms_gate.reset();
             false
         };
+        let raw_gaming_lock =
+            config.stream_preset.enables_gaming_lock() || (config.subframes_per_pkt == 1 && is_usb);
         let (mut base_mode, mut cand_sf, mut cand_kbps) = select_tx_profile(
             profile,
             config.subframes_per_pkt,
             selected_kbps,
             self.loss_governor.value(),
-            config.subframes_per_pkt == 1 && is_usb,
+            raw_gaming_lock,
             bt_active,
             !is_usb,
             is_usb,
@@ -1623,17 +1625,15 @@ impl HostTxState {
             cand_sf = 4;
             cand_kbps = selected_kbps.clamp(SMART_AUTO_OPUS_FLOOR_KBPS, 224);
         }
-        let raw_gaming_lock =
-            config.stream_preset.enables_gaming_lock() || (config.subframes_per_pkt == 1 && is_usb);
         if profile == QualityProfile::SmartAuto
             && !is_usb
             && !(raw_gaming_lock && !bt_active)
             && self.high_loss_gate.is_jitter_armed()
-            && base_mode == CodecMode::CompressedLowDelay
             && cand_sf < 4
         {
+            base_mode = CodecMode::CompressedLowDelay;
             cand_sf = 4;
-            cand_kbps = cand_kbps.clamp(SMART_AUTO_OPUS_FLOOR_KBPS, 224);
+            cand_kbps = selected_kbps.clamp(SMART_AUTO_OPUS_FLOOR_KBPS, 224);
         }
         if profile == QualityProfile::SmartAuto
             && cand_sf == 4
