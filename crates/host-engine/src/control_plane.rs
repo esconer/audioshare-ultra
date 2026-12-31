@@ -363,6 +363,13 @@ pub(crate) struct SmartAutoProbeGateGeneric<T> {
 
 pub(crate) type SmartAutoProbeGate = SmartAutoProbeGateGeneric<Instant>;
 
+/// Worst active client p95 jitter threshold (12 ms) at or above which
+/// `SmartAutoProbeGate` clears/pauses its clean dwell timer so Smart Auto does
+/// not unlock `StudioLosslessLpc` in the middle of sustained AP clumping.
+/// Strictly above typical clean Wi-Fi jitter (1-5 ms) and above
+/// [`SMART_AUTO_4SF_CLEAN_RELEASE_MAX_JITTER_US`] (8 ms).
+pub(crate) const SMART_AUTO_LOSSLESS_PROBE_MAX_JITTER_US: u16 = 12_000;
+
 impl<T: GovernorClock> SmartAutoProbeGateGeneric<T> {
     pub(crate) fn new() -> Self {
         Self {
@@ -390,10 +397,24 @@ impl<T: GovernorClock> SmartAutoProbeGateGeneric<T> {
     }
 
     /// Compute `release_floor` for [`LossGovernor::update_with_floor`] and
-    /// return `(release_floor, lockout_expired)`.
+    /// return `(release_floor, lockout_expired)` (assuming low jitter).
+    #[cfg(any(test, feature = "sim-internals"))]
     pub(crate) fn release_floor(
         &mut self,
         raw_loss_permille: u16,
+        governor: &LossGovernorGeneric<T>,
+        now: T,
+    ) -> (u16, bool) {
+        self.release_floor_with_jitter(raw_loss_permille, 0, governor, now)
+    }
+
+    /// Compute `release_floor` for [`LossGovernor::update_with_floor`] and
+    /// return `(release_floor, lockout_expired)`, clearing/pausing probe dwell
+    /// whenever `jitter_p95_us >= SMART_AUTO_LOSSLESS_PROBE_MAX_JITTER_US`.
+    pub(crate) fn release_floor_with_jitter(
+        &mut self,
+        raw_loss_permille: u16,
+        jitter_p95_us: u16,
         governor: &LossGovernorGeneric<T>,
         now: T,
     ) -> (u16, bool) {
@@ -404,7 +425,7 @@ impl<T: GovernorClock> SmartAutoProbeGateGeneric<T> {
                 lockout_expired = true;
             }
         }
-        self.sync_dwell(raw_loss_permille, governor, now);
+        self.sync_dwell_with_jitter(raw_loss_permille, jitter_p95_us, governor, now);
         if self.lockout_until.is_some() {
             return (SMART_AUTO_PROBE_HOLD_FLOOR_PERMILLE, lockout_expired);
         }
@@ -428,16 +449,30 @@ impl<T: GovernorClock> SmartAutoProbeGateGeneric<T> {
         (floor, lockout_expired)
     }
 
-    /// Arm or clear `dwell_since` based on current governor state.
+    /// Arm or clear `dwell_since` based on current governor state (assuming low jitter).
+    #[cfg(feature = "sim-internals")]
     pub(crate) fn sync_dwell(
         &mut self,
         raw_loss_permille: u16,
         governor: &LossGovernorGeneric<T>,
         now: T,
     ) {
+        self.sync_dwell_with_jitter(raw_loss_permille, 0, governor, now);
+    }
+
+    /// Arm or clear `dwell_since` based on current governor state and worst
+    /// active client `jitter_p95_us`.
+    pub(crate) fn sync_dwell_with_jitter(
+        &mut self,
+        raw_loss_permille: u16,
+        jitter_p95_us: u16,
+        governor: &LossGovernorGeneric<T>,
+        now: T,
+    ) {
         if governor.value <= SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE
             || raw_loss_permille > SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE
             || governor.value > SMART_AUTO_HIGH_LOSS_THRESHOLD_PERMILLE
+            || jitter_p95_us >= SMART_AUTO_LOSSLESS_PROBE_MAX_JITTER_US
             || now < governor.hold_until
         {
             self.dwell_since = None;
@@ -544,8 +579,29 @@ pub(crate) fn reset_probe_gate(probe_gate: &mut SmartAutoProbeGate, reason: &str
     }
 }
 
+#[cfg(any(test, feature = "sim-internals"))]
 pub(crate) fn update_smart_auto_governor(
     raw_worst: u16,
+    profile: QualityProfile,
+    all_usb: bool,
+    loss_governor: &mut LossGovernor,
+    probe_gate: &mut SmartAutoProbeGate,
+    now: Instant,
+) {
+    update_smart_auto_governor_with_jitter(
+        raw_worst,
+        0,
+        profile,
+        all_usb,
+        loss_governor,
+        probe_gate,
+        now,
+    );
+}
+
+pub(crate) fn update_smart_auto_governor_with_jitter(
+    raw_worst: u16,
+    jitter_p95_us: u16,
     profile: QualityProfile,
     all_usb: bool,
     loss_governor: &mut LossGovernor,
@@ -560,12 +616,13 @@ pub(crate) fn update_smart_auto_governor(
         loss_governor.update_with_floor(raw_worst, 0, now);
         return;
     }
-    let (release_floor, lockout_expired) = probe_gate.release_floor(raw_worst, loss_governor, now);
+    let (release_floor, lockout_expired) =
+        probe_gate.release_floor_with_jitter(raw_worst, jitter_p95_us, loss_governor, now);
     if lockout_expired {
         audioshare_protocol::diagnostics::info("host-tx", "lossless_lockout=cleared reason=expired");
     }
     loss_governor.update_with_floor(raw_worst, release_floor, now);
-    probe_gate.sync_dwell(raw_worst, loss_governor, now);
+    probe_gate.sync_dwell_with_jitter(raw_worst, jitter_p95_us, loss_governor, now);
 }
 
 /// Consecutive-high-loss-window gate for Smart Auto's 2 sf -> 4 sf escalation.
@@ -578,10 +635,14 @@ pub(crate) fn update_smart_auto_governor(
 /// threshold. Reports from several clients inside one window are collapsed via
 /// a wall-clock gate, so a 5-client session cannot arm it in one tick.
 ///
+/// Sustained high p95 jitter with low packet loss (e.g. rhythmic Wi-Fi AP
+/// clumping) also arms 4-subframe framing via `jitter_armed` after
+/// [`SMART_AUTO_HIGH_JITTER_4SF_ESCALATION_WINDOWS`] consecutive feedback
+/// windows at or above [`SMART_AUTO_HIGH_JITTER_4SF_THRESHOLD_US`].
+///
 /// Once armed, the gate stays armed while the governor's paced estimate still
-/// reports high loss (its 12-90 s hold), so framing does not flap back to 5 ms
-/// during the hold. It disarms only after the estimate falls below the
-/// high-loss tier.
+/// reports high loss (its 12-90 s hold) or while jitter remains elevated, so
+/// framing does not flap back to 5 ms prematurely.
 /// Clean feedback threshold (`<= 15‰`) and consecutive window count (`12` = 6.0 s)
 /// to step Smart Auto framing back from `Opus sf=4` to `Opus sf=2` after a roam
 /// or storm recovery without waiting for `LossGovernor`'s 12 s hold + crawl,
@@ -589,12 +650,21 @@ pub(crate) fn update_smart_auto_governor(
 pub(crate) const SMART_AUTO_4SF_CLEAN_RELEASE_PERMILLE: u16 = 15;
 pub(crate) const SMART_AUTO_4SF_CLEAN_RELEASE_WINDOWS: u8 = 12;
 pub(crate) const SMART_AUTO_4SF_CLEAN_RELEASE_MAX_JITTER_US: u16 = 8_000;
+/// Worst active client p95 jitter threshold (15 ms) and consecutive feedback
+/// window count (4 windows = ~2.0 s at 500 ms cadence) required to arm
+/// `jitter_armed` (`Opus sf=4`) during sustained clumpy low-loss Wi-Fi.
+/// Strictly above clean Wi-Fi jitter (1-5 ms) and above
+/// [`SMART_AUTO_LOSSLESS_PROBE_MAX_JITTER_US`] (12 ms).
+pub(crate) const SMART_AUTO_HIGH_JITTER_4SF_THRESHOLD_US: u16 = 15_000;
+pub(crate) const SMART_AUTO_HIGH_JITTER_4SF_ESCALATION_WINDOWS: u8 = 4;
 
 #[derive(Debug)]
 pub(crate) struct HighLossWindowGate {
     pub(crate) consecutive_windows: u8,
+    pub(crate) consecutive_jitter_windows: u8,
     pub(crate) consecutive_clean_windows: u8,
     pub(crate) armed: bool,
+    pub(crate) jitter_armed: bool,
     pub(crate) last_observed_at: Option<Instant>,
 }
 
@@ -602,8 +672,10 @@ impl HighLossWindowGate {
     pub(crate) fn new() -> Self {
         Self {
             consecutive_windows: 0,
+            consecutive_jitter_windows: 0,
             consecutive_clean_windows: 0,
             armed: false,
+            jitter_armed: false,
             last_observed_at: None,
         }
     }
@@ -619,10 +691,13 @@ impl HighLossWindowGate {
     /// estimate, and the worst active client's 95th-percentile jitter in
     /// microseconds. Returns whether 4-subframe framing is permitted.
     ///
-    /// The 6 s fast clean release (`sf=4 -> sf=2` while the governor is still
-    /// holding high loss) requires both `raw_loss_permille <= 15‰` and
-    /// `jitter_p95_us < 8_000` (8 ms) so clumpy Wi-Fi APs do not flap
-    /// `sf=4 <-> sf=2` every 6 s.
+    /// - High loss (`> 120‰`) arms `self.armed` after 2 consecutive windows
+    ///   (or 1 window at `>= 450‰`).
+    /// - Sustained high jitter (`>= 15_000 us`) arms `self.jitter_armed` after
+    ///   4 consecutive windows even when raw loss stays near 0%.
+    /// - The 6 s fast clean release (`sf=4 -> sf=2`) requires both
+    ///   `raw_loss_permille <= 15‰` and `jitter_p95_us < 8_000` (8 ms) so
+    ///   clumpy Wi-Fi APs do not flap `sf=4 <-> sf=2` every 6 s.
     pub(crate) fn observe_with_jitter(
         &mut self,
         raw_loss_permille: u16,
@@ -636,7 +711,7 @@ impl HighLossWindowGate {
             .unwrap_or(false)
         {
             // Same feedback window: a second client's report must not count.
-            return self.armed;
+            return self.allows_four_subframes();
         }
         self.last_observed_at = Some(now);
         if raw_loss_permille > SMART_AUTO_HIGH_LOSS_THRESHOLD_PERMILLE {
@@ -660,8 +735,21 @@ impl HighLossWindowGate {
                 self.consecutive_clean_windows = 0;
             }
         }
+        if jitter_p95_us >= SMART_AUTO_HIGH_JITTER_4SF_THRESHOLD_US {
+            self.consecutive_jitter_windows = self
+                .consecutive_jitter_windows
+                .saturating_add(1)
+                .min(SMART_AUTO_HIGH_JITTER_4SF_ESCALATION_WINDOWS);
+            self.consecutive_clean_windows = 0;
+        } else {
+            self.consecutive_jitter_windows = 0;
+        }
         if self.consecutive_windows >= SMART_AUTO_HIGH_LOSS_ESCALATION_WINDOWS {
             self.armed = true;
+            self.consecutive_clean_windows = 0;
+        }
+        if self.consecutive_jitter_windows >= SMART_AUTO_HIGH_JITTER_4SF_ESCALATION_WINDOWS {
+            self.jitter_armed = true;
             self.consecutive_clean_windows = 0;
         }
         if governed_loss_permille <= SMART_AUTO_HIGH_LOSS_THRESHOLD_PERMILLE
@@ -670,22 +758,36 @@ impl HighLossWindowGate {
         {
             self.armed = false;
         }
-        self.armed
+        if self.jitter_armed
+            && self.consecutive_clean_windows >= SMART_AUTO_4SF_CLEAN_RELEASE_WINDOWS
+        {
+            self.jitter_armed = false;
+        }
+        self.allows_four_subframes()
     }
 
-    /// Disarm once the paced governor decays below the high-loss tier without
-    /// counting stale per-client loss reports as a fresh consecutive window.
+    /// Disarm the loss-armed path once the paced governor decays below the
+    /// high-loss tier without counting stale per-client loss reports as a fresh
+    /// consecutive window. Does NOT wipe `jitter_armed` (or its clean-release
+    /// counter) when low loss coincides with sustained high jitter.
     pub(crate) fn sync_governor(&mut self, governed_loss_permille: u16) {
         if governed_loss_permille <= SMART_AUTO_HIGH_LOSS_THRESHOLD_PERMILLE {
             self.armed = false;
             self.consecutive_windows = 0;
-            self.consecutive_clean_windows = 0;
+            if !self.jitter_armed {
+                self.consecutive_clean_windows = 0;
+            }
         }
     }
 
     #[inline]
     pub(crate) fn allows_four_subframes(&self) -> bool {
-        self.armed
+        self.armed || self.jitter_armed
+    }
+
+    #[inline]
+    pub(crate) fn is_jitter_armed(&self) -> bool {
+        self.jitter_armed
     }
 }
 
@@ -2643,6 +2745,211 @@ mod smart_auto_boundary_tests {
         // 90,000 ms uninterrupted sub-threshold resets hold back to 12 s.
         gov.update(0, r4 + Duration::from_millis(90_000));
         assert_eq!(gov.hold_secs, 12);
+    }
+
+    #[test]
+    fn high_loss_gate_sustained_high_jitter_arms_and_disarms_cleanly() {
+        let t0 = Instant::now();
+        let mut gate = HighLossWindowGate::new();
+
+        // 3 consecutive windows at 18 ms p95 jitter with 0% loss must NOT arm yet.
+        for i in 0..3u64 {
+            let t = t0 + Duration::from_millis(i * 500);
+            assert!(
+                !gate.observe_with_jitter(0, 0, 18_000, t),
+                "must not arm on jitter window {}",
+                i + 1
+            );
+            assert!(!gate.is_jitter_armed());
+        }
+
+        // Duplicate report inside the same 350 ms window must NOT count as window 4.
+        assert!(!gate.observe_with_jitter(0, 0, 18_000, t0 + Duration::from_millis(1_100)));
+        assert!(!gate.is_jitter_armed());
+
+        // 4th distinct consecutive window at >= 15 ms p95 jitter arms jitter_armed (sf=4)
+        // even though raw and governed loss stay at 0%.
+        assert!(gate.observe_with_jitter(0, 0, 18_000, t0 + Duration::from_millis(1_500)));
+        assert!(gate.is_jitter_armed());
+        assert!(gate.allows_four_subframes());
+
+        // sync_governor with low loss MUST NOT wipe jitter_armed.
+        gate.sync_governor(0);
+        assert!(gate.is_jitter_armed());
+        assert!(gate.allows_four_subframes());
+
+        // Moderate jitter (10 ms >= 8 ms clean-release ceiling) keeps jitter_armed held.
+        for i in 1..=14u64 {
+            let t = t0 + Duration::from_millis(1_500 + i * 500);
+            assert!(gate.observe_with_jitter(0, 0, 10_000, t));
+            assert!(gate.is_jitter_armed());
+        }
+
+        // First 11 clean windows (< 8 ms jitter, <= 15‰ loss) still hold jitter_armed.
+        let t_clean = t0 + Duration::from_millis(1_500 + 14 * 500);
+        for i in 1..=11u64 {
+            let t = t_clean + Duration::from_millis(i * 500);
+            assert!(gate.observe_with_jitter(0, 0, 4_000, t));
+            assert!(gate.is_jitter_armed());
+        }
+
+        // sync_governor(0) during clean release MUST NOT reset clean-release progress.
+        gate.sync_governor(0);
+        assert!(gate.is_jitter_armed());
+
+        // 12th clean window disarms jitter_armed cleanly back to sf=2.
+        assert!(!gate.observe_with_jitter(0, 0, 4_000, t_clean + Duration::from_millis(12 * 500)));
+        assert!(!gate.is_jitter_armed());
+        assert!(!gate.allows_four_subframes());
+    }
+
+    #[test]
+    fn high_loss_gate_single_window_jitter_spike_does_not_arm() {
+        let t0 = Instant::now();
+        let mut gate = HighLossWindowGate::new();
+
+        // Single severe jitter spike (e.g. 250 ms Wi-Fi scan) must NOT arm 4 sf.
+        assert!(!gate.observe_with_jitter(0, 0, 35_000, t0));
+        assert!(!gate.is_jitter_armed());
+        assert!(!gate.allows_four_subframes());
+
+        // Followed by clean jitter resets the counter.
+        assert!(!gate.observe_with_jitter(0, 0, 3_000, t0 + Duration::from_millis(500)));
+        assert_eq!(gate.consecutive_jitter_windows, 0);
+        assert!(!gate.is_jitter_armed());
+    }
+
+    #[test]
+    fn clean_wifi_jitter_never_arms_4sf_or_blocks_probe_dwell() {
+        let t0 = Instant::now();
+        let mut gate = HighLossWindowGate::new();
+        for i in 0..30u64 {
+            let jitter_us = 2_000 + ((i % 4) as u16) * 1_000; // 2..=5 ms
+            assert!(!gate.observe_with_jitter(0, 0, jitter_us, t0 + Duration::from_millis(i * 500)));
+        }
+        assert!(!gate.is_jitter_armed());
+        assert!(!gate.allows_four_subframes());
+
+        // Clean jitter (4 ms < 12 ms) must not delay SmartAutoProbeGate dwell.
+        let mut gov = LossGovernor::new(t0);
+        let mut probe = SmartAutoProbeGate::new();
+        gov.value = SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE + 10;
+        gov.hold_until = t0;
+
+        let (floor0, _) = probe.release_floor_with_jitter(0, 4_000, &gov, t0);
+        assert_eq!(floor0, SMART_AUTO_PROBE_HOLD_FLOOR_PERMILLE);
+        assert_eq!(probe.dwell_since, Some(t0));
+
+        let (floor_ready, _) =
+            probe.release_floor_with_jitter(0, 4_000, &gov, t0 + SMART_AUTO_PROBE_DWELL);
+        assert_eq!(floor_ready, 0);
+    }
+
+    #[test]
+    fn elevated_jitter_blocks_probe_gate_lossless_unlock_until_cleared() {
+        let t0 = Instant::now();
+        let mut gov = LossGovernor::new(t0);
+        let mut probe = SmartAutoProbeGate::new();
+        gov.value = SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE + 10;
+        gov.hold_until = t0;
+
+        // Clean dwell starts normally at t0.
+        update_smart_auto_governor_with_jitter(
+            0,
+            4_000,
+            QualityProfile::SmartAuto,
+            false,
+            &mut gov,
+            &mut probe,
+            t0,
+        );
+        assert_eq!(probe.dwell_since, Some(t0));
+
+        // 10 s into dwell, p95 jitter jumps to 14 ms (>= 12 ms) -> clears dwell.
+        let t_clump = t0 + Duration::from_secs(10);
+        update_smart_auto_governor_with_jitter(
+            0,
+            14_000,
+            QualityProfile::SmartAuto,
+            false,
+            &mut gov,
+            &mut probe,
+            t_clump,
+        );
+        assert_eq!(probe.dwell_since, None);
+
+        // Even after 20 s of 0% loss, staying at >= 12 ms jitter keeps Lossless locked.
+        let t_still_clumpy = t0 + Duration::from_secs(20);
+        update_smart_auto_governor_with_jitter(
+            0,
+            12_000,
+            QualityProfile::SmartAuto,
+            false,
+            &mut gov,
+            &mut probe,
+            t_still_clumpy,
+        );
+        assert_eq!(probe.dwell_since, None);
+        assert!(gov.value > SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE);
+
+        // Once jitter clears below 12 ms, dwell restarts fresh from t_clear.
+        let t_clear = t0 + Duration::from_secs(25);
+        update_smart_auto_governor_with_jitter(
+            0,
+            5_000,
+            QualityProfile::SmartAuto,
+            false,
+            &mut gov,
+            &mut probe,
+            t_clear,
+        );
+        assert_eq!(probe.dwell_since, Some(t_clear));
+
+        // After a full clean SMART_AUTO_PROBE_DWELL from t_clear, release_floor opens.
+        let (floor, _) = probe.release_floor_with_jitter(
+            0,
+            5_000,
+            &gov,
+            t_clear + SMART_AUTO_PROBE_DWELL,
+        );
+        assert_eq!(floor, 0);
+    }
+
+    #[test]
+    fn usb_bypasses_probe_gate_even_with_high_jitter() {
+        let t0 = Instant::now();
+        let mut gov = LossGovernor::new(t0);
+        let mut probe = SmartAutoProbeGate::new();
+        gov.value = SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE + 10;
+        gov.hold_until = t0;
+        probe.fast_collapses = 2;
+        probe.lockout_until = Some(t0 + SMART_AUTO_LOSSLESS_LOCKOUT);
+
+        update_smart_auto_governor_with_jitter(
+            0,
+            30_000,
+            QualityProfile::SmartAuto,
+            true,
+            &mut gov,
+            &mut probe,
+            t0,
+        );
+        assert_eq!(probe.lockout_until, None);
+        assert_eq!(probe.dwell_since, None);
+        assert_eq!(probe.fast_collapses, 0);
+
+        // LossGovernor paces down immediately without any probe-gate floor or jitter hold.
+        update_smart_auto_governor_with_jitter(
+            0,
+            30_000,
+            QualityProfile::SmartAuto,
+            true,
+            &mut gov,
+            &mut probe,
+            t0 + SMART_AUTO_RELEASE_INTERVAL,
+        );
+        assert_eq!(gov.value, 30);
+        assert_eq!(probe.dwell_since, None);
     }
 }
 

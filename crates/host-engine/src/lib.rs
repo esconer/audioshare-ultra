@@ -2439,8 +2439,11 @@ impl HostEngine {
                         let all_clients_muted = cached_targets.is_empty()
                             && telemetry.active_clients_count.load(Ordering::Relaxed) > 0;
                         if !was_dtx_active && !all_clients_muted {
-                            update_smart_auto_governor(
+                            let max_jitter_p95_us =
+                                telemetry.max_client_jitter_p95_us.load(Ordering::Relaxed);
+                            update_smart_auto_governor_with_jitter(
                                 raw_worst,
+                                max_jitter_p95_us,
                                 fb_profile,
                                 cached_all_usb,
                                 &mut loss_governor,
@@ -2449,9 +2452,8 @@ impl HostEngine {
                             );
                             // Raw report drives the consecutive-window counter;
                             // the paced estimate keeps it armed through the hold,
-                            // and elevated p95 jitter blocks the 6 s fast release.
-                            let max_jitter_p95_us =
-                                telemetry.max_client_jitter_p95_us.load(Ordering::Relaxed);
+                            // and elevated p95 jitter both escalates sustained
+                            // clumpy links to sf=4 and blocks the 6 s fast release.
                             high_loss_gate.observe_with_jitter(
                                 raw_worst,
                                 loss_governor.value,
@@ -2841,8 +2843,11 @@ impl HostEngine {
                         let all_clients_muted = cached_targets.is_empty()
                             && telemetry.active_clients_count.load(Ordering::Relaxed) > 0;
                         if !was_dtx_active && !all_clients_muted {
-                            update_smart_auto_governor(
+                            let max_jitter_p95_us =
+                                telemetry.max_client_jitter_p95_us.load(Ordering::Relaxed);
+                            update_smart_auto_governor_with_jitter(
                                 raw_worst,
+                                max_jitter_p95_us,
                                 sweep_profile,
                                 cached_all_usb,
                                 &mut loss_governor,
@@ -2935,6 +2940,21 @@ impl HostEngine {
                 dynamic_codec_mode = CodecMode::CompressedLowDelay;
                 subframes_per_pkt = 4;
                 tx_bitrate_kbps = selected_kbps.clamp(SMART_AUTO_OPUS_FLOOR_KBPS, 224);
+            }
+            // Sustained high-jitter low-loss Wi-Fi escalation: step Smart Auto
+            // from Opus sf=2 (5 ms / 200 pps) to sf=4 (10 ms / 100 pps) while
+            // `high_loss_gate.is_jitter_armed()` is active on non-USB,
+            // non-gaming-locked Wi-Fi.
+            if profile == QualityProfile::SmartAuto
+                && !cached_all_usb
+                && any_wifi
+                && !(raw_gaming_lock && !bt_active)
+                && high_loss_gate.is_jitter_armed()
+                && dynamic_codec_mode == CodecMode::CompressedLowDelay
+                && subframes_per_pkt < 4
+            {
+                subframes_per_pkt = 4;
+                tx_bitrate_kbps = tx_bitrate_kbps.clamp(SMART_AUTO_OPUS_FLOOR_KBPS, 224);
             }
             // Hysteresis lives in session state, not in the pure 8-arg
             // `select_tx_profile` helper used by unit tests: a single lossy
