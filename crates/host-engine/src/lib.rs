@@ -4663,6 +4663,11 @@ pub mod sim_internals {
         pub fn allows_four_subframes(&self) -> bool {
             self.0.allows_four_subframes()
         }
+
+        #[inline]
+        pub fn is_jitter_armed(&self) -> bool {
+            self.0.is_jitter_armed()
+        }
     }
 
     #[derive(Debug, Default)]
@@ -4729,6 +4734,27 @@ pub mod sim_internals {
     ) {
         super::update_smart_auto_governor(
             raw_worst,
+            profile,
+            all_usb,
+            &mut loss_governor.0,
+            &mut probe_gate.0,
+            now,
+        );
+    }
+
+    /// Update `LossGovernor` and `SmartAutoProbeGate` together with active client p95 jitter.
+    pub fn update_smart_auto_governor_with_jitter(
+        raw_worst: u16,
+        jitter_p95_us: u16,
+        profile: QualityProfile,
+        all_usb: bool,
+        loss_governor: &mut LossGovernor,
+        probe_gate: &mut SmartAutoProbeGate,
+        now: Instant,
+    ) {
+        super::update_smart_auto_governor_with_jitter(
+            raw_worst,
+            jitter_p95_us,
             profile,
             all_usb,
             &mut loss_governor.0,

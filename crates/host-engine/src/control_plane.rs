@@ -655,8 +655,8 @@ pub(crate) const SMART_AUTO_4SF_CLEAN_RELEASE_MAX_JITTER_US: u16 = 8_000;
 /// `jitter_armed` (`Opus sf=4`) during sustained clumpy low-loss Wi-Fi.
 /// Strictly above clean Wi-Fi jitter (1-5 ms) and above
 /// [`SMART_AUTO_LOSSLESS_PROBE_MAX_JITTER_US`] (12 ms).
-pub(crate) const SMART_AUTO_HIGH_JITTER_4SF_THRESHOLD_US: u16 = 15_000;
-pub(crate) const SMART_AUTO_HIGH_JITTER_4SF_ESCALATION_WINDOWS: u8 = 4;
+pub(crate) const SMART_AUTO_HIGH_JITTER_4SF_THRESHOLD_US: u16 = 45_000;
+pub(crate) const SMART_AUTO_HIGH_JITTER_4SF_ESCALATION_WINDOWS: u8 = 6;
 
 #[derive(Debug)]
 pub(crate) struct HighLossWindowGate {
@@ -693,7 +693,7 @@ impl HighLossWindowGate {
     ///
     /// - High loss (`> 120‰`) arms `self.armed` after 2 consecutive windows
     ///   (or 1 window at `>= 450‰`).
-    /// - Sustained high jitter (`>= 15_000 us`) arms `self.jitter_armed` after
+    /// - Sustained severe AP-clump jitter (`>= 45_000 us`) arms `self.jitter_armed` after
     ///   4 consecutive windows even when raw loss stays near 0%.
     /// - The 6 s fast clean release (`sf=4 -> sf=2`) requires both
     ///   `raw_loss_permille <= 15‰` and `jitter_p95_us < 8_000` (8 ms) so
@@ -2752,24 +2752,32 @@ mod smart_auto_boundary_tests {
         let t0 = Instant::now();
         let mut gate = HighLossWindowGate::new();
 
-        // 3 consecutive windows at 18 ms p95 jitter with 0% loss must NOT arm yet.
-        for i in 0..3u64 {
+        // Moderate home Wi-Fi jitter (25 ms < 45 ms threshold) must NEVER arm 4 sf.
+        for i in 0..10u64 {
             let t = t0 + Duration::from_millis(i * 500);
+            assert!(!gate.observe_with_jitter(0, 0, 25_000, t));
+            assert!(!gate.is_jitter_armed());
+        }
+
+        let t_clump = t0 + Duration::from_millis(10 * 500);
+        // 5 consecutive windows at 50 ms p95 jitter with 0% loss must NOT arm yet.
+        for i in 0..5u64 {
+            let t = t_clump + Duration::from_millis(i * 500);
             assert!(
-                !gate.observe_with_jitter(0, 0, 18_000, t),
+                !gate.observe_with_jitter(0, 0, 50_000, t),
                 "must not arm on jitter window {}",
                 i + 1
             );
             assert!(!gate.is_jitter_armed());
         }
 
-        // Duplicate report inside the same 350 ms window must NOT count as window 4.
-        assert!(!gate.observe_with_jitter(0, 0, 18_000, t0 + Duration::from_millis(1_100)));
+        // Duplicate report inside the same 350 ms window must NOT count as window 6.
+        assert!(!gate.observe_with_jitter(0, 0, 50_000, t_clump + Duration::from_millis(2_100)));
         assert!(!gate.is_jitter_armed());
 
-        // 4th distinct consecutive window at >= 15 ms p95 jitter arms jitter_armed (sf=4)
+        // 6th distinct consecutive window at >= 45 ms p95 jitter arms jitter_armed (sf=4)
         // even though raw and governed loss stay at 0%.
-        assert!(gate.observe_with_jitter(0, 0, 18_000, t0 + Duration::from_millis(1_500)));
+        assert!(gate.observe_with_jitter(0, 0, 50_000, t_clump + Duration::from_millis(2_500)));
         assert!(gate.is_jitter_armed());
         assert!(gate.allows_four_subframes());
 
@@ -2780,13 +2788,13 @@ mod smart_auto_boundary_tests {
 
         // Moderate jitter (10 ms >= 8 ms clean-release ceiling) keeps jitter_armed held.
         for i in 1..=14u64 {
-            let t = t0 + Duration::from_millis(1_500 + i * 500);
+            let t = t_clump + Duration::from_millis(2_500 + i * 500);
             assert!(gate.observe_with_jitter(0, 0, 10_000, t));
             assert!(gate.is_jitter_armed());
         }
 
         // First 11 clean windows (< 8 ms jitter, <= 15‰ loss) still hold jitter_armed.
-        let t_clean = t0 + Duration::from_millis(1_500 + 14 * 500);
+        let t_clean = t_clump + Duration::from_millis(2_500 + 14 * 500);
         for i in 1..=11u64 {
             let t = t_clean + Duration::from_millis(i * 500);
             assert!(gate.observe_with_jitter(0, 0, 4_000, t));
@@ -2809,7 +2817,7 @@ mod smart_auto_boundary_tests {
         let mut gate = HighLossWindowGate::new();
 
         // Single severe jitter spike (e.g. 250 ms Wi-Fi scan) must NOT arm 4 sf.
-        assert!(!gate.observe_with_jitter(0, 0, 35_000, t0));
+        assert!(!gate.observe_with_jitter(0, 0, 55_000, t0));
         assert!(!gate.is_jitter_armed());
         assert!(!gate.allows_four_subframes());
 

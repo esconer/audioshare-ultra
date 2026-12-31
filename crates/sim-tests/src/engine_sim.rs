@@ -16,7 +16,7 @@ use audioshare_host_engine::sim_internals::{
     datagram_fits, dtx_heartbeat_due, encode_fec_subframe, encode_lossless_pcm24_subframe,
     encode_lossless_subframe, encode_vbr_subframe, is_subframe_audio_active,
     opus_red_strides_for_link_with_bt, pack_fec_history, plan_datagram_with_fec, select_tx_profile,
-    split_packet_fec, update_smart_auto_governor, warm_opus_lookahead, BtCoex10msGate, CleanLinkPromoter, CodecMode, DatagramPlan, HighLossWindowGate,
+    split_packet_fec, update_smart_auto_governor_with_jitter, warm_opus_lookahead, BtCoex10msGate, CleanLinkPromoter, CodecMode, DatagramPlan, HighLossWindowGate,
     LossGovernor, NoiseShapedQuantizer, OpusRedHistory, OpusStreamEncoder, QualityProfile,
     SmartAutoProbeGate, ADPCM_FEC_BYTES, MAX_LOSSLESS_PCM24_BYTES, MAX_LOSSLESS_SUBFRAME_BYTES,
     OPUS_WARM_IDLE_COOLDOWN, SMART_AUTO_OPUS_FLOOR_KBPS, SMART_DTX_SILENT_SUBFRAMES, TAG_OPUS_RED,
@@ -1623,6 +1623,18 @@ impl HostTxState {
             cand_sf = 4;
             cand_kbps = selected_kbps.clamp(SMART_AUTO_OPUS_FLOOR_KBPS, 224);
         }
+        let raw_gaming_lock =
+            config.stream_preset.enables_gaming_lock() || (config.subframes_per_pkt == 1 && is_usb);
+        if profile == QualityProfile::SmartAuto
+            && !is_usb
+            && !(raw_gaming_lock && !bt_active)
+            && self.high_loss_gate.is_jitter_armed()
+            && base_mode == CodecMode::CompressedLowDelay
+            && cand_sf < 4
+        {
+            cand_sf = 4;
+            cand_kbps = cand_kbps.clamp(SMART_AUTO_OPUS_FLOOR_KBPS, 224);
+        }
         if profile == QualityProfile::SmartAuto
             && cand_sf == 4
             && !bt_coex_10ms_active
@@ -2599,7 +2611,9 @@ pub fn run_sim(config: &SimConfig) -> SimOutcome {
                     host.feedback_permille = 0;
                     host.true_loss_permille = 0;
                     host.late_drop_permille = 0;
-                    update_smart_auto_governor(
+                    host.jitter_p95_us = 0;
+                    update_smart_auto_governor_with_jitter(
+                        0,
                         0,
                         config.codec.as_profile(),
                         is_usb,
@@ -3190,16 +3204,21 @@ pub fn run_sim(config: &SimConfig) -> SimOutcome {
             host.jitter_p95_us = fb.jitter_p95_us;
             host.owd_gradient_ms_x10 = fb.owd_gradient_ms_x10;
             host.last_feedback_rx_ms = t_ms;
-            update_smart_auto_governor(
+            update_smart_auto_governor_with_jitter(
                 effective_loss,
+                host.jitter_p95_us,
                 config.codec.as_profile(),
                 is_usb,
                 &mut host.loss_governor,
                 &mut host.probe_gate,
                 now,
             );
-            host.high_loss_gate
-                .observe(effective_loss, host.loss_governor.value(), now);
+            host.high_loss_gate.observe_with_jitter(
+                effective_loss,
+                host.loss_governor.value(),
+                host.jitter_p95_us,
+                now,
+            );
             host.high_loss_gate.sync_governor(host.loss_governor.value());
         }
 
