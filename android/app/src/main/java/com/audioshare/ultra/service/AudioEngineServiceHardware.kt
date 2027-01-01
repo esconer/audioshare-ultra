@@ -263,6 +263,11 @@ internal fun AudioEngineService.hasActiveWifiAudioSession(): Boolean =
 internal fun AudioEngineService.hasFailoverEligibleUsbSession(): Boolean =
     isStreaming && currentIsUsb
 
+internal fun shouldTrackLinkPropertiesChange(
+    handle: Long,
+    lastActiveNetworkHandle: Long
+): Boolean = (handle == lastActiveNetworkHandle) || (lastActiveNetworkHandle == -1L)
+
 
 internal fun AudioEngineService.startNetworkMonitoring() {
     if (networkCallback != null) return
@@ -315,10 +320,10 @@ internal fun AudioEngineService.startNetworkMonitoring() {
                 val handle = networkHandleOf(network)
                 val currentAddresses = extractNonLoopbackLinkAddresses(linkProperties)
                 val previousAddresses = lastNetworkLinkAddresses
-                val isTrackedNetwork = (handle == lastActiveNetworkHandle) || previousAddresses.isNotEmpty()
-                if (currentAddresses.isNotEmpty() && previousAddresses != currentAddresses) {
+                val isTrackedNetwork = shouldTrackLinkPropertiesChange(handle, lastActiveNetworkHandle)
+                if (isTrackedNetwork && currentAddresses.isNotEmpty() && previousAddresses != currentAddresses) {
                     lastNetworkLinkAddresses = currentAddresses
-                    if (isTrackedNetwork && previousAddresses.isNotEmpty()) {
+                    if (previousAddresses.isNotEmpty()) {
                         val nowMs = SystemClock.elapsedRealtime()
                         if (!serviceDestroyed &&
                             (nowMs - lastLinkChangeRebindElapsedMs) >= 1000L &&
@@ -344,7 +349,7 @@ internal fun AudioEngineService.startNetworkMonitoring() {
                         }
                     }
                 }
-                if (lastActiveNetworkHandle == -1L) {
+                if (lastActiveNetworkHandle == -1L && currentAddresses.isNotEmpty()) {
                     lastActiveNetworkHandle = handle
                 }
             }
@@ -352,10 +357,11 @@ internal fun AudioEngineService.startNetworkMonitoring() {
             override fun onLost(network: Network) {
                 val handle = networkHandleOf(network)
                 if (handle == lastActiveNetworkHandle) {
+                    lastActiveNetworkHandle = -1L
                     lastNetworkLinkAddresses = emptySet()
-                }
-                runCatching {
-                    nativeLogEvent(1, "net-roam", "Active network lost during stream")
+                    runCatching {
+                        nativeLogEvent(1, "net-roam", "Active network lost during stream")
+                    }
                 }
             }
         }
@@ -385,7 +391,7 @@ internal fun AudioEngineService.reportBluetoothRoute(forceSync: Boolean = false)
     var matchedDevice: AudioDeviceInfo? = null
     val (fallbackBtDelayMs, routeMode) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         var matched: Pair<Int, String> = 0 to "None"
-        for (device in am.getAudioDevicesForAttributes(MEDIA_MUSIC_ATTRS)) {
+        for (device in AudioEngineService.getMediaOutputDevices(am)) {
             val candidate = when (device.type) {
                 AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> 145 to "A2DP"
                 AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> 60 to "SCO"

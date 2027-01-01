@@ -881,10 +881,9 @@ pub mod android_native {
                 return;
             }
         };
-        let guard = GLOBAL_PHONE_MIC_TX.read().unwrap_or_else(|e| e.into_inner());
-        let Some(ref tx) = *guard else { return };
         let mut buf = [0.0f32; SUBFRAME_STEREO_SAMPLES];
         let mut offset = 0usize;
+        let mut pushed_any = false;
         while offset < total_len {
             let chunk = (total_len - offset).min(SUBFRAME_STEREO_SAMPLES);
             if env
@@ -894,10 +893,18 @@ pub mod android_native {
                 let _ = env.exception_clear();
                 return;
             }
+            let guard = GLOBAL_PHONE_MIC_TX.read().unwrap_or_else(|e| e.into_inner());
+            let Some(ref tx) = *guard else { return };
             tx.mic_input_ring.push_samples(&buf[..chunk]);
+            pushed_any = true;
             offset += chunk;
         }
-        tx.unpark_tx_if_ready();
+        if pushed_any {
+            let guard = GLOBAL_PHONE_MIC_TX.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref tx) = *guard {
+                tx.unpark_tx_if_ready();
+            }
+        }
     }
 
     #[no_mangle]

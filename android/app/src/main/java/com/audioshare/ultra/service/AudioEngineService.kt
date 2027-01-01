@@ -240,6 +240,9 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 .getOrDefault(emptyList())
         }
 
+        internal fun shouldRelaxIdleDtxWifi(silenceSec: Long, serverDtxSilent: Long): Boolean =
+            silenceSec >= 15L && serverDtxSilent != 0L
+
         fun classifyOutputRoute(
             deviceTypes: List<Int>,
             apiLevel: Int,
@@ -804,12 +807,20 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                     val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
                     pm != null && !pm.isDeviceIdleMode
                 }
-                else -> false
+                else -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    action == PowerManager.ACTION_DEVICE_LIGHT_IDLE_MODE_CHANGED
+                ) {
+                    val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+                    pm != null && !pm.isDeviceLightIdleMode
+                } else {
+                    false
+                }
             }
             if (!shouldRebind) return
             val nowMs = SystemClock.elapsedRealtime()
             if (nowMs - lastWakeRebindElapsedMs < 1500L) return
             lastWakeRebindElapsedMs = nowMs
+            updateIdleDtxPowerState(false)
             runCatching {
                 nativeLogEvent(1, "net-roam", "Wake/Doze exit ($action) — triggering socket rebind")
                 nativeTriggerSocketRebind()
@@ -956,12 +967,13 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                     updateProtocolMismatchFromTelemetry(telemetry)
                 }
                 val silenceSec = telemetry?.getOrElse(6) { 0L } ?: 0L
+                val serverDtxSilent = telemetry?.getOrElse(7) { 0L } ?: 0L
                 if (silenceSec >= 300L) {
                     updateIdleDtxPowerState(false)
                     ensureForegroundBeforeStop()
                     stopStreamAndService()
                     return
-                } else if (silenceSec >= 15L) {
+                } else if (shouldRelaxIdleDtxWifi(silenceSec, serverDtxSilent)) {
                     updateIdleDtxPowerState(true)
                 } else {
                     updateIdleDtxPowerState(false)
@@ -1057,6 +1069,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 nativeSetGainDb(-96.0f)
                 reportBluetoothRoute()
                 startForegroundNotification(currentHostAddr, currentIsUsb)
+                QuickConnectWidgetProvider.requestWidgetUpdate(this@AudioEngineService)
             }
         }
     }
@@ -1485,6 +1498,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                     }
                 }
                 if (foregroundStarted) startForegroundNotification(currentHostAddr, currentIsUsb)
+                QuickConnectWidgetProvider.requestWidgetUpdate(this)
             }
             if (!isStreaming && !isClientConnecting && !isPartyCasting && !projectionActive && !micCaptureActive) {
                 stopSelf()
@@ -1659,6 +1673,9 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 val wakeFilter = IntentFilter().apply {
                     addAction(Intent.ACTION_SCREEN_ON)
                     addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        addAction(PowerManager.ACTION_DEVICE_LIGHT_IDLE_MODE_CHANGED)
+                    }
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     registerReceiver(
@@ -1882,6 +1899,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 if (foregroundStarted) {
                     startForegroundNotification(currentHostAddr, currentIsUsb)
                 }
+                QuickConnectWidgetProvider.requestWidgetUpdate(this)
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
                 focusAttenuated = true
@@ -1966,7 +1984,9 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         }
         stopMetadataPoll()
         audioManager = null
-        stopNetworkMonitoring()
+        if (!hasActiveWifiAudioSession()) {
+            stopNetworkMonitoring()
+        }
         if (screenWakeReceiverRegistered) {
             try {
                 unregisterReceiver(screenWakeReceiver)

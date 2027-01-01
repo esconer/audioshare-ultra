@@ -439,9 +439,6 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
                 protocolMismatchDismissed = false
             )
         }
-        AudioEngineService.resetProtocolMismatchState()
-        resetTelemetry()
-
         val intent = Intent(context, AudioEngineService::class.java).apply {
             putExtra("HOST_ADDR", targetAddr)
             putExtra("IS_USB", true)
@@ -466,6 +463,16 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
                 )
             }
             return false
+        }
+        AudioEngineService.resetProtocolMismatchState()
+        val keepPartyOrMicTelemetry = state.castPhoneInternalAudio ||
+            state.sharePhoneMic ||
+            AudioEngineService.isPartyCasting ||
+            AudioEngineService.isPhoneMicActive
+        if (keepPartyOrMicTelemetry) {
+            resetClientTelemetry()
+        } else {
+            resetTelemetry()
         }
         prefs.edit().putString("last_host_addr", targetAddr).apply()
         if (cleanPin.isNotEmpty()) {

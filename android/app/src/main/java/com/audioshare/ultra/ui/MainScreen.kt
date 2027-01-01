@@ -442,7 +442,15 @@ private fun MainScreenContent(
             )
         }
         AudioEngineService.resetProtocolMismatchState()
-        vm.resetTelemetry()
+        val keepPartyOrMicTelemetry = snapBefore.castPhoneInternalAudio ||
+            snapBefore.sharePhoneMic ||
+            AudioEngineService.isPartyCasting ||
+            AudioEngineService.isPhoneMicActive
+        if (keepPartyOrMicTelemetry) {
+            vm.resetClientTelemetry()
+        } else {
+            vm.resetTelemetry()
+        }
         prefs.edit().putString("last_host_addr", addr).apply()
         HostPinStore.savePin(prefs, addr, cleanPin)
         QuickConnectWidgetProvider.requestWidgetUpdate(context)
@@ -494,11 +502,15 @@ private fun MainScreenContent(
         scope.launch {
             val res = WakeOnLanHelper.sendMagicPacket(wolHost.mac, wolHost.lastIp)
             if (res.isSuccess) {
-                snackbarHostState.showSnackbar("Sent Wake-on-LAN magic packet to ${wolHost.name} (${wolHost.mac})")
                 if (wolHost.lastIp.isNotBlank()) {
-                    val targetPin = HostPinStore.getPin(prefs, wolHost.lastIp)
-                    vm.update { it.copy(hostAddress = wolHost.lastIp, pinCode = targetPin) }
+                    val cur = vm.uiState.value
+                    if (!cur.isStreaming && !cur.awaitingConnectResult) {
+                        val resolvedAddr = resolveWolTargetAddress(cur.hostAddress, wolHost.lastIp)
+                        val targetPin = HostPinStore.getPin(prefs, resolvedAddr)
+                        vm.update { it.copy(hostAddress = resolvedAddr, pinCode = targetPin) }
+                    }
                 }
+                snackbarHostState.showSnackbar("Sent Wake-on-LAN magic packet to ${wolHost.name} (${wolHost.mac})")
             } else {
                 snackbarHostState.showSnackbar("Failed to send WoL packet: ${res.exceptionOrNull()?.message ?: "network error"}")
             }
@@ -2416,3 +2428,29 @@ private fun LivePartyQrDialog(
         onCopied = onCopied
     )
 }
+
+internal fun resolveWolTargetAddress(currentHostAddr: String, wolIp: String): String {
+    val cleanWol = wolIp.trim()
+    val cleanCur = currentHostAddr.trim()
+    if (cleanWol.isEmpty()) return cleanCur
+    val curHost = if (cleanCur.startsWith("[")) {
+        cleanCur.substringAfter("[").substringBefore("]")
+    } else if (cleanCur.count { it == ':' } == 1) {
+        cleanCur.substringBeforeLast(":")
+    } else {
+        cleanCur
+    }
+    val curPort = if (cleanCur.startsWith("[") && cleanCur.contains("]:")) {
+        cleanCur.substringAfterLast("]:").takeIf { it.isNotEmpty() && it.all(Char::isDigit) }
+    } else if (!cleanCur.startsWith("[") && cleanCur.count { it == ':' } == 1) {
+        cleanCur.substringAfterLast(":").takeIf { it.isNotEmpty() && it.all(Char::isDigit) }
+    } else {
+        null
+    }
+    return if (curHost == cleanWol && curPort != null) {
+        cleanCur
+    } else {
+        cleanWol
+    }
+}
+
