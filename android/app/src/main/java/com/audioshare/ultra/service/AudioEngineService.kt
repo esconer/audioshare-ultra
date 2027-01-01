@@ -1974,7 +1974,10 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
      * Stopping an FGS that never reached startForeground() violates the
      * foreground-service contract, so publish a minimal notification first.
      */
-    private fun releaseClientPlaybackResources(keepMicMonitoring: Boolean = false) {
+    private fun releaseClientPlaybackResources(
+        keepMicMonitoring: Boolean = false,
+        forceStopNetworkMonitoring: Boolean = false
+    ) {
         focusRequest?.let { audioManager?.abandonAudioFocusRequest(it) }
         focusRequest = null
         lostAudioFocus = false
@@ -1984,7 +1987,9 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         }
         stopMetadataPoll()
         audioManager = null
-        if (!hasActiveWifiAudioSession()) {
+        val keepWifiMonitoring = !forceStopNetworkMonitoring &&
+            (isPartyCasting || (isPhoneMicActive && !micIsUsb))
+        if (!keepWifiMonitoring) {
             stopNetworkMonitoring()
         }
         if (screenWakeReceiverRegistered) {
@@ -2032,7 +2037,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         partyMediaHandler.removeCallbacks(partyMediaPollRunnable)
         applyLocalPartySpeakerMute(false)
         caster?.stopCastingAsync()
-        releaseClientPlaybackResources()
+        releaseClientPlaybackResources(forceStopNetworkMonitoring = true)
         // Process-wide single-thread executor + generation guard ensures a
         // rapid Service destroy/recreate can NEVER let Instance #1's async
         // teardown kill Instance #2's freshly started Rust engine.

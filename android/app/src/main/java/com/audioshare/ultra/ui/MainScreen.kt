@@ -441,19 +441,6 @@ private fun MainScreenContent(
                 protocolMismatchDismissed = false
             )
         }
-        AudioEngineService.resetProtocolMismatchState()
-        val keepPartyOrMicTelemetry = snapBefore.castPhoneInternalAudio ||
-            snapBefore.sharePhoneMic ||
-            AudioEngineService.isPartyCasting ||
-            AudioEngineService.isPhoneMicActive
-        if (keepPartyOrMicTelemetry) {
-            vm.resetClientTelemetry()
-        } else {
-            vm.resetTelemetry()
-        }
-        prefs.edit().putString("last_host_addr", addr).apply()
-        HostPinStore.savePin(prefs, addr, cleanPin)
-        QuickConnectWidgetProvider.requestWidgetUpdate(context)
         val intent = Intent(context, AudioEngineService::class.java).apply {
             putExtra("HOST_ADDR", addr)
             if (isUsb != null) putExtra("IS_USB", isUsb)
@@ -475,6 +462,19 @@ private fun MainScreenContent(
             }
             return
         }
+        AudioEngineService.resetProtocolMismatchState()
+        val keepPartyOrMicTelemetry = snapBefore.castPhoneInternalAudio ||
+            snapBefore.sharePhoneMic ||
+            AudioEngineService.isPartyCasting ||
+            AudioEngineService.isPhoneMicActive
+        if (keepPartyOrMicTelemetry) {
+            vm.resetClientTelemetry()
+        } else {
+            vm.resetTelemetry()
+        }
+        prefs.edit().putString("last_host_addr", addr).apply()
+        HostPinStore.savePin(prefs, addr, cleanPin)
+        QuickConnectWidgetProvider.requestWidgetUpdate(context)
         if (snapBefore.sharePhoneMic && !snapBefore.castPhoneInternalAudio) {
             val micIntent = Intent(context, AudioEngineService::class.java).apply {
                 action = AudioEngineService.ACTION_START_PHONE_MIC
