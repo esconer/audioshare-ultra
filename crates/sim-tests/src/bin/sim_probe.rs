@@ -462,7 +462,7 @@ fn main() {
                 bt_coex: cfg.bt_coex,
                 encrypted: cfg.encrypted,
                 capture_wavs: cfg.capture_wavs,
-                gaming: false,
+                gaming: cfg.stream_preset.enables_gaming_lock(),
             },
         );
         (

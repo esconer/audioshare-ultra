@@ -1602,8 +1602,12 @@ impl HostTxState {
             _ => 320,
         };
         let bt_coex_10ms_active = if profile == QualityProfile::SmartAuto && !is_usb {
-            self.bt_coex_10ms_gate
-                .update(bt_active, self.loss_governor.value(), now)
+            self.bt_coex_10ms_gate.update_with_dtx(
+                bt_active,
+                self.loss_governor.value(),
+                self.smart_dtx_active,
+                now,
+            )
         } else {
             self.bt_coex_10ms_gate.reset();
             false
@@ -2114,7 +2118,7 @@ pub(crate) fn refill_rx_fifo(
         base_target,
         base_fifo_subframes,
         now,
-        false,
+        true,
     );
     let _ = rx.core.maybe_become_prebuffer_ready(
         hal_burst_sf,

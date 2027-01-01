@@ -260,17 +260,22 @@ jobs:
           # Optional Authenticode signing when a PFX code-signing certificate secret is configured
           if ($env:WINDOWS_CERT_BASE64) {
             $certPath = Join-Path $env:RUNNER_TEMP "codesign.pfx"
-            [IO.File]::WriteAllBytes($certPath, [Convert]::FromBase64String($env:WINDOWS_CERT_BASE64))
-            $signtool = Get-ChildItem -Path "C:\Program Files (x86)\Windows Kits\10\bin" -Filter "signtool.exe" -Recurse |
-              Where-Object { $_.FullName -match "\\x64\\" } |
-              Sort-Object FullName -Descending |
-              Select-Object -First 1 -ExpandProperty FullName
-            if (-not $signtool) { throw "signtool.exe not found in Windows Kits" }
-            foreach ($bin in @($guiBin, $cliBin)) {
-              & $signtool sign /f $certPath /p $env:WINDOWS_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $bin
-              if ($LASTEXITCODE -ne 0) { throw "signtool failed for $bin" }
+            try {
+              [IO.File]::WriteAllBytes($certPath, [Convert]::FromBase64String($env:WINDOWS_CERT_BASE64))
+              $signtool = Get-ChildItem -Path "C:\Program Files (x86)\Windows Kits\10\bin" -Filter "signtool.exe" -Recurse |
+                Where-Object { $_.FullName -match "\\x64\\" } |
+                Sort-Object FullName -Descending |
+                Select-Object -First 1 -ExpandProperty FullName
+              if (-not $signtool) { throw "signtool.exe not found in Windows Kits" }
+              foreach ($bin in @($guiBin, $cliBin)) {
+                & $signtool sign /f $certPath /p $env:WINDOWS_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $bin
+                if ($LASTEXITCODE -ne 0) { throw "signtool failed for $bin" }
+              }
+            } finally {
+              if (Test-Path $certPath) {
+                Remove-Item -Force $certPath
+              }
             }
-            Remove-Item -Force $certPath
           }
 
           New-Item -ItemType Directory -Force -Path dist-win | Out-Null
@@ -304,9 +309,9 @@ jobs:
 
       - name: Accept Android SDK Licenses
         run: |
-          SDKMANAGER=$(find $ANDROID_HOME/cmdline-tools -name sdkmanager -type f | head -n 1)
-          yes | $SDKMANAGER --licenses || true
-          $SDKMANAGER "platforms;android-37.0" "build-tools;36.0.0" || true
+          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | head -n 1)
+          yes | "$SDKMANAGER" --licenses || true
+          "$SDKMANAGER" "platforms;android-37.0" "build-tools;36.0.0"
 
       - name: Install Rust Android Targets
         uses: dtolnay/rust-toolchain@stable
@@ -521,7 +526,7 @@ jobs:
             ! -name 'SHA256SUMS.txt.*' \
             ! -name '*.sigstore.json' \
             ! -name '*.asc' \
-            -printf '%f\n' | sort | xargs -r sha256sum > SHA256SUMS.txt
+            -printf '%f\0' | sort -z | xargs -0 -r sha256sum > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
           # Optional GPG signature on SHA256SUMS.txt and latest.json

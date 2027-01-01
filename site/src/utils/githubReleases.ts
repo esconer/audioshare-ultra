@@ -351,6 +351,23 @@ export function partitionReleases(releases: ReleaseRecord[]): PartitionedRelease
   };
 }
 
+const SAFE_ASSET_FILENAME_RE = /^[A-Za-z0-9._+-]+$/;
+
+export function isSafeAssetFilename(name: string): boolean {
+  return (
+    name.length > 0 &&
+    name.length <= 200 &&
+    name !== "." &&
+    name !== ".." &&
+    !name.includes("..") &&
+    SAFE_ASSET_FILENAME_RE.test(name)
+  );
+}
+
+export function posixShellQuote(value: string): string {
+  return `'${value.replaceAll("'", () => "'\"'\"'")}'`;
+}
+
 export function matchPlatformAssets(release: ReleaseRecord | null): MatchedReleaseAssets {
   const bySlot: Record<string, HydratedAsset> = {};
   if (!release) {
@@ -359,7 +376,9 @@ export function matchPlatformAssets(release: ReleaseRecord | null): MatchedRelea
 
   for (const plat of Object.values(PLATFORM_DOWNLOADS) as Array<(typeof PLATFORM_DOWNLOADS)[OSId]>) {
     for (const art of plat.artifacts) {
-      const found = release.assets.find((a) => art.matcher(a.name));
+      const found = release.assets.find(
+        (a) => isSafeAssetFilename(a.name) && art.matcher(a.name)
+      );
       if (found) {
         bySlot[art.slot] = {
           url: found.url,
@@ -376,6 +395,66 @@ export function matchPlatformAssets(release: ReleaseRecord | null): MatchedRelea
     bySlot,
     sha256SumsUrl: shaAsset?.url ?? null,
   };
+}
+
+export function resolvePlatformCommands(
+  commands: Array<{ id: string; label: string; cmd: string }>,
+  matched: MatchedReleaseAssets,
+  hasProvenance: boolean
+): Array<{ id: string; label: string; cmd: string }> {
+  const bySlot = matched.bySlot;
+  const shaUrl = matched.sha256SumsUrl;
+  const out: Array<{ id: string; label: string; cmd: string }> = [];
+
+  for (const c of commands) {
+    if (c.id === "cmd-win-verify") {
+      const winGui = bySlot["win-gui"];
+      if (!winGui || !isSafeAssetFilename(winGui.name)) continue;
+      out.push({
+        ...c,
+        cmd: c.cmd.replaceAll("audioshare-ultra-gui-windows-x86_64.exe", () => winGui.name),
+      });
+    } else if (c.id === "cmd-win-slsa") {
+      const winGui = bySlot["win-gui"];
+      if (!winGui || !hasProvenance || !isSafeAssetFilename(winGui.name)) continue;
+      out.push({
+        ...c,
+        cmd: c.cmd.replaceAll("audioshare-ultra-gui-windows-x86_64.exe", () => winGui.name),
+      });
+    } else if (c.id === "cmd-linux-deb") {
+      const deb = bySlot["linux-deb"];
+      if (!deb || !isSafeAssetFilename(deb.name)) continue;
+      const quoted = posixShellQuote(`./${deb.name}`);
+      out.push({
+        ...c,
+        cmd: c.cmd.replaceAll("./audioshare-ultra_*_amd64.deb", () => quoted),
+      });
+    } else if (c.id === "cmd-linux-appimage") {
+      const appImg = bySlot["linux-appimage"];
+      if (!appImg || !isSafeAssetFilename(appImg.name)) continue;
+      const quoted = posixShellQuote(appImg.name);
+      const quotedExec = posixShellQuote(`./${appImg.name}`);
+      out.push({
+        ...c,
+        cmd: c.cmd
+          .replaceAll("./audioshare-ultra-gui-*-x86_64.AppImage", () => quotedExec)
+          .replaceAll("audioshare-ultra-gui-*-x86_64.AppImage", () => quoted),
+      });
+    } else if (c.id === "cmd-android-adb") {
+      const apk = bySlot["android-apk"];
+      if (!apk || !isSafeAssetFilename(apk.name)) continue;
+      out.push({
+        ...c,
+        cmd: c.cmd.replaceAll("audioshare-ultra-android.apk", () => apk.name),
+      });
+    } else if (c.id === "cmd-android-sha") {
+      if (!shaUrl) continue;
+      out.push(c);
+    } else {
+      out.push(c);
+    }
+  }
+  return out;
 }
 
 interface CachedPayload {

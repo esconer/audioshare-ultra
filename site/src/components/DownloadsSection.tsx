@@ -5,6 +5,7 @@ import {
   matchPlatformAssets,
   RELEASES_LATEST_URL,
   RELEASES_PAGE_URL,
+  resolvePlatformCommands,
   resolveReleaseArtifactsForOS,
   type PartitionedReleases,
   type ReleaseRecord,
@@ -75,57 +76,9 @@ export function DownloadsSection(props: DownloadsSectionProps) {
     return rel === null || rel.assets.length === 0;
   });
 
-  const resolvedCommands = createMemo(() => {
-    const bySlot = matchedAssets().bySlot;
-    const shaUrl = matchedAssets().sha256SumsUrl;
-    const prov = hasProvenance();
-    const out: Array<{ id: string; label: string; cmd: string }> = [];
-
-    for (const c of activePlatform().commands) {
-      if (c.id === "cmd-win-verify") {
-        const winGui = bySlot["win-gui"];
-        if (!winGui) continue;
-        out.push({
-          ...c,
-          cmd: c.cmd.replaceAll("audioshare-ultra-gui-windows-x86_64.exe", winGui.name),
-        });
-      } else if (c.id === "cmd-win-slsa") {
-        const winGui = bySlot["win-gui"];
-        if (!winGui || !prov) continue;
-        out.push({
-          ...c,
-          cmd: c.cmd.replaceAll("audioshare-ultra-gui-windows-x86_64.exe", winGui.name),
-        });
-      } else if (c.id === "cmd-linux-deb") {
-        const deb = bySlot["linux-deb"];
-        if (!deb) continue;
-        out.push({
-          ...c,
-          cmd: c.cmd.replaceAll("audioshare-ultra_*_amd64.deb", deb.name),
-        });
-      } else if (c.id === "cmd-linux-appimage") {
-        const appImg = bySlot["linux-appimage"];
-        if (!appImg) continue;
-        out.push({
-          ...c,
-          cmd: c.cmd.replaceAll("audioshare-ultra-gui-*-x86_64.AppImage", appImg.name),
-        });
-      } else if (c.id === "cmd-android-adb") {
-        const apk = bySlot["android-apk"];
-        if (!apk) continue;
-        out.push({
-          ...c,
-          cmd: c.cmd.replaceAll("audioshare-ultra-android.apk", apk.name),
-        });
-      } else if (c.id === "cmd-android-sha") {
-        if (!shaUrl) continue;
-        out.push(c);
-      } else {
-        out.push(c);
-      }
-    }
-    return out;
-  });
+  const resolvedCommands = createMemo(() =>
+    resolvePlatformCommands(activePlatform().commands, matchedAssets(), hasProvenance())
+  );
 
   const releaseTag = createMemo(() => activeRelease()?.tagName ?? "LATEST");
   const releasePageUrl = createMemo(() => activeRelease()?.htmlUrl ?? RELEASES_LATEST_URL);

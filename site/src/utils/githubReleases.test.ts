@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import {
   compareReleasesDesc,
   formatReleaseDate,
+  isSafeAssetFilename,
   loadReleasesHybrid,
   lookupSha256,
   matchPlatformAssets,
@@ -9,10 +10,13 @@ import {
   normalizeGitHubRelease,
   parseSha256Sums,
   partitionReleases,
+  posixShellQuote,
+  resolvePlatformCommands,
   resolveReleaseArtifactsForOS,
   type ReleaseRecord,
   type ReleasesSnapshot,
 } from "./githubReleases";
+import { PLATFORM_DOWNLOADS } from "../data/content";
 
 function mkRelease(overrides: Partial<ReleaseRecord>): ReleaseRecord {
   return {
@@ -528,3 +532,100 @@ describe("loadReleasesHybrid cache security & freshness (#4, #13)", () => {
     }
   });
 });
+
+describe("asset filename validation and safe shell command resolution", () => {
+  it("accepts only safe release asset filenames", () => {
+    expect(isSafeAssetFilename("audioshare-ultra_1.2.3+build1_amd64.deb")).toBe(true);
+    expect(isSafeAssetFilename("audioshare-ultra-gui-v1.2.3-x86_64.AppImage")).toBe(true);
+    expect(isSafeAssetFilename("audioshare-ultra-gui-windows-x86_64.exe")).toBe(true);
+    expect(isSafeAssetFilename("")).toBe(false);
+    expect(isSafeAssetFilename("../evil.deb")).toBe(false);
+    expect(isSafeAssetFilename("foo..bar.deb")).toBe(false);
+    expect(isSafeAssetFilename("audioshare-ultra_1.2$(id)_amd64.deb")).toBe(false);
+    expect(isSafeAssetFilename("audioshare-ultra_1.2;rm -rf /_amd64.deb")).toBe(false);
+    expect(isSafeAssetFilename("audioshare-ultra_1.2$&foo_amd64.deb")).toBe(false);
+    expect(isSafeAssetFilename("audioshare-ultra_1.2\nfoo_amd64.deb")).toBe(false);
+    expect(isSafeAssetFilename("dir/audioshare-ultra_1.2_amd64.deb")).toBe(false);
+  });
+
+  it("quotes POSIX shell strings safely", () => {
+    expect(posixShellQuote("./audioshare-ultra_1.2.3_amd64.deb")).toBe(
+      "'./audioshare-ultra_1.2.3_amd64.deb'"
+    );
+    expect(posixShellQuote("a'b")).toBe("'a'\"'\"'b'");
+  });
+
+  it("rejects unsafe asset names in matchPlatformAssets and resolvePlatformCommands", () => {
+    const release = mkRelease({
+      assets: [
+        {
+          name: "audioshare-ultra_1.2$(id)_amd64.deb",
+          url: "https://github.com/esconer/audioshare-ultra/releases/download/v1.2.0/evil.deb",
+          size: 100,
+          sizeLabel: "100 B",
+        },
+        {
+          name: "audioshare-ultra-gui-1.2.0;id-x86_64.AppImage",
+          url: "https://github.com/esconer/audioshare-ultra/releases/download/v1.2.0/evil.AppImage",
+          size: 100,
+          sizeLabel: "100 B",
+        },
+      ],
+    });
+    const matched = matchPlatformAssets(release);
+    expect(matched.bySlot["linux-deb"]).toBeUndefined();
+    expect(matched.bySlot["linux-appimage"]).toBeUndefined();
+    const cmds = resolvePlatformCommands(PLATFORM_DOWNLOADS.linux.commands, matched, false);
+    expect(cmds).toEqual([]);
+  });
+
+  it("quotes safe Linux shell commands and skips unsafe names passed directly", () => {
+    const release = mkRelease({
+      assets: [
+        {
+          name: "audioshare-ultra_1.2.3_amd64.deb",
+          url: "https://github.com/esconer/audioshare-ultra/releases/download/v1.2.3/audioshare-ultra_1.2.3_amd64.deb",
+          size: 100,
+          sizeLabel: "100 B",
+        },
+        {
+          name: "audioshare-ultra-gui-1.2.3-x86_64.AppImage",
+          url: "https://github.com/esconer/audioshare-ultra/releases/download/v1.2.3/audioshare-ultra-gui-1.2.3-x86_64.AppImage",
+          size: 100,
+          sizeLabel: "100 B",
+        },
+      ],
+    });
+    const matched = matchPlatformAssets(release);
+    const cmds = resolvePlatformCommands(PLATFORM_DOWNLOADS.linux.commands, matched, false);
+    expect(cmds).toEqual([
+      {
+        id: "cmd-linux-deb",
+        label: "Install .deb Package",
+        cmd: "sudo apt install './audioshare-ultra_1.2.3_amd64.deb'",
+      },
+      {
+        id: "cmd-linux-appimage",
+        label: "Run Portable AppImage",
+        cmd: "chmod +x 'audioshare-ultra-gui-1.2.3-x86_64.AppImage' && './audioshare-ultra-gui-1.2.3-x86_64.AppImage'",
+      },
+    ]);
+
+    const injected = resolvePlatformCommands(
+      PLATFORM_DOWNLOADS.linux.commands,
+      {
+        bySlot: {
+          "linux-deb": {
+            name: "audioshare-ultra_1.2$&id_amd64.deb",
+            url: "https://github.com/esconer/audioshare-ultra/releases/download/v1.2.3/x.deb",
+            size: "1 KB",
+          },
+        },
+        sha256SumsUrl: null,
+      },
+      false
+    );
+    expect(injected).toEqual([]);
+  });
+});
+
