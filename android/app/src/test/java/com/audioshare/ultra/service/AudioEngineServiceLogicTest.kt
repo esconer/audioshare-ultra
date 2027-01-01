@@ -7,16 +7,16 @@ import org.junit.Test
 class AudioEngineServiceLogicTest {
     @Test
     fun shouldRelaxIdleDtxWifi_rejectsPacketLossBlackout() {
-        assertFalse(AudioEngineService.shouldRelaxIdleDtxWifi(silenceSec = 0L, serverDtxSilent = 0L))
-        assertFalse(AudioEngineService.shouldRelaxIdleDtxWifi(silenceSec = 15L, serverDtxSilent = 0L))
-        assertFalse(AudioEngineService.shouldRelaxIdleDtxWifi(silenceSec = 120L, serverDtxSilent = 0L))
+        assertFalse(shouldRelaxIdleDtxWifi(silenceSec = 0L, serverDtxSilent = 0L))
+        assertFalse(shouldRelaxIdleDtxWifi(silenceSec = 15L, serverDtxSilent = 0L))
+        assertFalse(shouldRelaxIdleDtxWifi(silenceSec = 120L, serverDtxSilent = 0L))
     }
 
     @Test
     fun shouldRelaxIdleDtxWifi_allowsConfirmedHostDtxSilenceAfterThreshold() {
-        assertFalse(AudioEngineService.shouldRelaxIdleDtxWifi(silenceSec = 14L, serverDtxSilent = 1L))
-        assertTrue(AudioEngineService.shouldRelaxIdleDtxWifi(silenceSec = 15L, serverDtxSilent = 1L))
-        assertTrue(AudioEngineService.shouldRelaxIdleDtxWifi(silenceSec = 90L, serverDtxSilent = 1L))
+        assertFalse(shouldRelaxIdleDtxWifi(silenceSec = 14L, serverDtxSilent = 1L))
+        assertTrue(shouldRelaxIdleDtxWifi(silenceSec = 15L, serverDtxSilent = 1L))
+        assertTrue(shouldRelaxIdleDtxWifi(silenceSec = 90L, serverDtxSilent = 1L))
     }
 
     @Test

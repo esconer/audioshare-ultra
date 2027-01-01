@@ -240,9 +240,6 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 .getOrDefault(emptyList())
         }
 
-        internal fun shouldRelaxIdleDtxWifi(silenceSec: Long, serverDtxSilent: Long): Boolean =
-            silenceSec >= 15L && serverDtxSilent != 0L
-
         fun classifyOutputRoute(
             deviceTypes: List<Int>,
             apiLevel: Int,
@@ -2111,3 +2108,6 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
 
     override fun onBind(intent: Intent?): IBinder? = null
 }
+
+internal fun shouldRelaxIdleDtxWifi(silenceSec: Long, serverDtxSilent: Long): Boolean =
+    silenceSec >= 15L && serverDtxSilent != 0L
