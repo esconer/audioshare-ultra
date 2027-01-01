@@ -2152,19 +2152,14 @@ impl ClientEngine {
                 let raw_hw_delay_ms = fallback_output_delay_ms(
                     telemetry.downstream_hw_delay_ms.load(Ordering::Relaxed),
                 );
-                let base_target_for_fb = (if gaming_lock_now {
-                    gaming_base_target_subframes(
-                        rx.last_pkt_subframe_count,
-                        rx.jitter_estimate_us,
-                    )
-                } else {
-                    rx.adaptive_wifi_subframes
-                })
-                .max(
-                    last_hal_burst_sf
-                        + hal_burst_margin_for_mode(last_hal_burst_sf, rx.usb_link, gaming_lock_now),
+                let hal_margin_for_fb =
+                    hal_burst_margin_for_mode(last_hal_burst_sf, rx.usb_link, gaming_lock_now);
+                let (_, base_fifo_for_fb) = rx.compute_base_target(
+                    gaming_lock_now,
+                    last_hal_burst_sf,
+                    hal_margin_for_fb,
+                    pass_now,
                 );
-                let base_fifo_for_fb = fifo_target_subframes(base_target_for_fb);
                 let effective_hw_delay_ms = effective_unaligned_delay_ms(
                     base_fifo_for_fb,
                     raw_hw_delay_ms.max(bt_delay_ms),

@@ -361,6 +361,41 @@ pub(crate) fn select_primary_bundle_payload<'a>(
     }
 }
 
+/// Maximum plausible LAN/Wi-Fi RTT sample accepted from echoed `tx_timestamp_us`
+/// (250 ms). Higher deltas come from stale echoes after DTX silence or stalls.
+pub(crate) const MAX_PLAUSIBLE_CLIENT_RTT_US: u32 = 250_000;
+
+/// Smooth per-client RTT (µs) with a 1/4 EMA, rejecting zero or implausibly
+/// stale samples (> 250 ms) while subtracting half a packet interval of mean
+/// client dwell time.
+#[inline]
+pub(crate) fn update_client_rtt_ema_us(
+    prev_ema_us: u32,
+    raw_rtt_us: u32,
+    tx_packet_interval_us: u32,
+) -> u32 {
+    if raw_rtt_us == 0 || raw_rtt_us > MAX_PLAUSIBLE_CLIENT_RTT_US {
+        return prev_ema_us;
+    }
+    let adjusted = raw_rtt_us.saturating_sub(tx_packet_interval_us / 2).max(1);
+    if prev_ema_us == 0 {
+        adjusted
+    } else {
+        ((u64::from(prev_ema_us) * 3 + u64::from(adjusted)) / 4) as u32
+    }
+}
+
+/// Smooth host capture-ring backlog (µs) with a 1/16 EMA so OS capture-callback
+/// sawtooth oscillations do not reset lip-sync hysteresis hold timers.
+#[inline]
+pub(crate) fn update_capture_buffer_ema_us(prev_ema_us: u32, sample_us: u32) -> u32 {
+    if prev_ema_us == 0 {
+        sample_us
+    } else {
+        ((u64::from(prev_ema_us) * 15 + u64::from(sample_us)) / 16) as u32
+    }
+}
+
 /// Disable Winsock's legacy `SIO_UDP_CONNRESET` behavior on Windows so an
 /// ICMP Port Unreachable from a momentarily restarting peer cannot make
 /// `recv()`/`recv_from()` return `WSAECONNRESET` (10054).
@@ -723,6 +758,8 @@ impl HostEngine {
                 (config.subframes_per_packet.clamp(1, 4) as u32) * 2500,
             ),
             capture_buffer_us: AtomicU32::new(0),
+            capture_buffer_ema_us: AtomicU32::new(0),
+            max_client_rtt_us: AtomicU32::new(0),
             rejected_handshakes: AtomicU64::new(0),
             capture_cb_max_gap_ms: AtomicU16::new(0),
             capture_cb_gaps_over_20ms: AtomicU64::new(0),
@@ -1369,6 +1406,10 @@ impl HostEngine {
         self.cinema_sync_active.load(Ordering::Acquire)
     }
 
+    pub fn cinema_sync_active_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cinema_sync_active)
+    }
+
     pub fn stop(&mut self) {
         self.running.store(false, Ordering::Release);
         self.web_listener.stop();
@@ -1630,6 +1671,8 @@ impl HostEngine {
         // joining a session that already has another active receiver.
         let mut join_override_grace: HashMap<IpAddr, Instant> = HashMap::new();
         let mut client_last_feedback_seq: HashMap<SocketAddr, u32> = HashMap::new();
+        let mut client_rtt_us: HashMap<SocketAddr, u32> = HashMap::new();
+        let mut capture_buf_ema_us: u32 = 0;
         let mut client_seen_cap_salts: HashMap<SocketAddr, std::collections::VecDeque<[u8; 16]>> =
             HashMap::new();
         let mut consumed_byes: std::collections::VecDeque<(
@@ -1699,6 +1742,8 @@ impl HostEngine {
                 active_key_pair = active_key_cache.clone().map(SessionKeyPair::from_base);
                 key_version_seen = current_key_version;
                 client_last_feedback_seq.clear();
+                client_rtt_us.clear();
+                telemetry.max_client_rtt_us.store(0, Ordering::Relaxed);
                 client_seen_cap_salts.clear();
                 consumed_byes.clear();
             }
@@ -2069,6 +2114,7 @@ impl HostEngine {
                     let evicted_stale = Self::evict_same_ip_stale_ports(&mut map, src_addr);
                     for stale in &evicted_stale {
                         client_last_feedback_seq.remove(stale);
+                        client_rtt_us.remove(stale);
                         client_seen_cap_salts.remove(stale);
                     }
                     if !Self::can_admit_client(&map, src_addr) {
@@ -2289,6 +2335,7 @@ impl HostEngine {
                             let evicted_stale = Self::evict_same_ip_stale_ports(&mut map, src_addr);
                             for stale in &evicted_stale {
                                 client_last_feedback_seq.remove(stale);
+                        client_rtt_us.remove(stale);
                                 client_seen_cap_salts.remove(stale);
                             }
                             if !Self::can_admit_client(&map, src_addr) {
@@ -2347,6 +2394,25 @@ impl HostEngine {
                             );
                             client_last_feedback_seq.insert(src_addr, fb.feedback_seq);
                         }
+
+                        if fb.echo_tx_timestamp_us != 0
+                            && !telemetry.dtx_silent_mode.load(Ordering::Relaxed)
+                        {
+                            let now_tx_us = start_instant.elapsed().as_micros() as u32;
+                            let raw_rtt_us = now_tx_us.wrapping_sub(fb.echo_tx_timestamp_us);
+                            let pkt_us = telemetry.tx_packet_interval_us.load(Ordering::Relaxed);
+                            let rtt_slot = client_rtt_us.entry(src_addr).or_insert(0);
+                            *rtt_slot = update_client_rtt_ema_us(*rtt_slot, raw_rtt_us, pkt_us);
+                        }
+                        let max_rtt_us = map
+                            .values()
+                            .filter(|c| !c.muted)
+                            .filter_map(|c| client_rtt_us.get(&c.addr).copied())
+                            .max()
+                            .unwrap_or(0);
+                        telemetry
+                            .max_client_rtt_us
+                            .store(max_rtt_us, Ordering::Relaxed);
 
                         // Gate per-peer `gaming_lock` mutations on the same
                         // muted / join_override_grace / `feedback_seq > 2` guards
@@ -2729,6 +2795,7 @@ impl HostEngine {
                     }
                     if map.remove(&src_addr).is_some() {
                         client_last_feedback_seq.remove(&src_addr);
+                        client_rtt_us.remove(&src_addr);
                         client_seen_cap_salts.remove(&src_addr);
                         telemetry
                             .active_clients_count
@@ -2803,6 +2870,16 @@ impl HostEngine {
                     let before = map.len();
                     map.retain(|_, client| client.last_seen.elapsed() < Duration::from_secs(10));
                     client_last_feedback_seq.retain(|addr, _| map.contains_key(addr));
+                    client_rtt_us.retain(|addr, _| map.contains_key(addr));
+                    let max_rtt_us = map
+                        .values()
+                        .filter(|c| !c.muted)
+                        .filter_map(|c| client_rtt_us.get(&c.addr).copied())
+                        .max()
+                        .unwrap_or(0);
+                    telemetry
+                        .max_client_rtt_us
+                        .store(max_rtt_us, Ordering::Relaxed);
                     client_seen_cap_salts.retain(|addr, _| map.contains_key(addr));
                     if map.len() != before {
                         let expired = before - map.len();
@@ -3160,10 +3237,14 @@ impl HostEngine {
 
             // Capture backlog at send time (0 in synthetic test-tone mode).
             let captured_subframes = ring.available_samples() / SUBFRAME_STEREO_SAMPLES;
-            telemetry.capture_buffer_us.store(
-                (captured_subframes as u32).saturating_mul(2500),
-                Ordering::Relaxed,
-            );
+            let raw_cap_us = (captured_subframes as u32).saturating_mul(2500);
+            telemetry
+                .capture_buffer_us
+                .store(raw_cap_us, Ordering::Relaxed);
+            capture_buf_ema_us = update_capture_buffer_ema_us(capture_buf_ema_us, raw_cap_us);
+            telemetry
+                .capture_buffer_ema_us
+                .store(capture_buf_ema_us, Ordering::Relaxed);
 
             // 3. Collect Subframes
             let mut primary_cursor = 0usize;

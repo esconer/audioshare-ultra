@@ -259,6 +259,11 @@ impl LipsyncSyncController {
         self.published_latency_ms
     }
 
+    #[inline]
+    pub const fn target_latency_ms(&self) -> u16 {
+        self.target_latency_ms
+    }
+
     /// Advance the controller with a new latency snapshot at monotonic time `now_ms`.
     ///
     /// Rules:

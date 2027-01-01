@@ -546,6 +546,11 @@ pub struct HostTelemetry {
     pub tx_packet_interval_us: AtomicU32,
     /// Captured audio waiting in the host ring at send time, in microseconds.
     pub capture_buffer_us: AtomicU32,
+    /// Smoothed EMA of `capture_buffer_us` for jitter-free lip-sync reporting.
+    pub capture_buffer_ema_us: AtomicU32,
+    /// Worst active unmuted client smoothed RTT in microseconds measured from
+    /// echoed `tx_timestamp_us` in `ClientFeedbackPacket` (`0` if unavailable).
+    pub max_client_rtt_us: AtomicU32,
     /// Count of rejected client handshakes (bad PIN/tag or legacy 0.2.x magic).
     pub rejected_handshakes: AtomicU64,
     /// Max observed gap (ms) between consecutive capture callback heartbeats.
@@ -628,6 +633,8 @@ impl Default for HostTelemetry {
             tx_subframes_per_packet: AtomicU8::new(1),
             tx_packet_interval_us: AtomicU32::new(2500),
             capture_buffer_us: AtomicU32::new(0),
+            capture_buffer_ema_us: AtomicU32::new(0),
+            max_client_rtt_us: AtomicU32::new(0),
             rejected_handshakes: AtomicU64::new(0),
             capture_cb_max_gap_ms: AtomicU16::new(0),
             capture_cb_gaps_over_20ms: AtomicU64::new(0),

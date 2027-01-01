@@ -7214,3 +7214,34 @@ fn hello_from_stale_client_resets_feedback_telemetry() {
     assert_eq!(stale.owd_gradient_ms_x10, 0);
 }
 
+
+#[test]
+fn test_client_rtt_and_capture_buffer_ema_helpers() {
+    use crate::{update_capture_buffer_ema_us, update_client_rtt_ema_us, MAX_PLAUSIBLE_CLIENT_RTT_US};
+
+    // Zero or implausibly stale (> 250 ms) RTT samples are ignored.
+    assert_eq!(update_client_rtt_ema_us(12_000, 0, 5_000), 12_000);
+    assert_eq!(
+        update_client_rtt_ema_us(12_000, MAX_PLAUSIBLE_CLIENT_RTT_US + 1, 5_000),
+        12_000
+    );
+
+    // First valid sample seeds EMA after subtracting half a packet interval of dwell time.
+    let seeded = update_client_rtt_ema_us(0, 18_500, 5_000);
+    assert_eq!(seeded, 16_000);
+
+    // Subsequent samples smooth with 1/4 EMA.
+    let next = update_client_rtt_ema_us(seeded, 26_500, 5_000); // adjusted = 24_000 -> (48k + 24k)/4 = 18_000
+    assert_eq!(next, 18_000);
+
+    // Capture buffer EMA smooths a 0..20 ms OS callback sawtooth instead of swinging full-scale.
+    let mut ema = 0u32;
+    for i in 0..32 {
+        let sample = if i % 2 == 0 { 20_000 } else { 0 };
+        ema = update_capture_buffer_ema_us(ema, sample);
+    }
+    assert!(
+        (8_000..=12_000).contains(&ema),
+        "expected smoothed sawtooth around 10 ms, got {ema} us"
+    );
+}

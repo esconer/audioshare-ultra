@@ -11,7 +11,10 @@ use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use audioshare_host_engine::lipsync_sync::{LipsyncSnapshot, MAX_LIPSYNC_LATENCY_MS};
+use audioshare_host_engine::lipsync_sync::{
+    recommended_buffer_floor_ms_adaptive, AtomicLipsyncState, LipsyncSnapshot,
+    LipsyncSyncController, CINEMA_BUFFER_FLOOR_MS, MAX_LIPSYNC_LATENCY_MS,
+};
 use audioshare_host_engine::{
     HostTelemetry, MANUAL_LIPSYNC_TRIM_MAX_MS, MANUAL_LIPSYNC_TRIM_MIN_MS,
 };
@@ -45,6 +48,17 @@ pub(crate) const fn should_suppress_pipewire_lipsync(cinematic_mode: bool) -> bo
     cinematic_mode
 }
 
+/// Tighter Cinematic Mode hysteresis (6 ms deadband, 1000 ms hold) backed by
+/// smoothed capture/RTT telemetry so small real drifts converge instead of
+/// sticking inside a 12 ms deadband.
+pub(crate) const CINEMA_LIPSYNC_DEADBAND_MS: u16 = 6;
+pub(crate) const CINEMA_LIPSYNC_HOLD_MS: u64 = 1000;
+/// Minimum intermediate slew step (ms) sent to VLC over HTTP; final converged
+/// targets and `0 ms` resets always transmit immediately.
+pub(crate) const VLC_MIN_SLEW_STEP_MS: i32 = 5;
+/// Background Cinematic Mode ticker cadence (10 Hz), independent of GUI focus/minimize.
+const CINEMA_TICKER_INTERVAL: Duration = Duration::from_millis(100);
+
 /// Build a [`LipsyncSnapshot`] from live [`HostTelemetry`] using the true measured
 /// end-to-end pipeline delay (capture + packetization + codec + actual downstream/BT + trim).
 ///
@@ -65,10 +79,24 @@ pub(crate) fn build_lipsync_snapshot(
         .max_client_downstream_delay_ms
         .load(Ordering::Relaxed);
     let bt_active = bt_delay_ms > 0;
-    let scan_shield_active = raw_downstream_ms >= 120;
+    // Measure non-BT downstream delay before detecting Wi-Fi scan shield so
+    // Bluetooth A2DP latency (145-220 ms) never permanently latches
+    // `scan_shield_active = true`.
+    let downstream_non_bt = raw_downstream_ms.saturating_sub(bt_delay_ms);
+    let scan_shield_active = downstream_non_bt >= 120;
 
-    let packet_ms = (telemetry.tx_packet_interval_us.load(Ordering::Relaxed) / 1000) as u16;
-    let cap_ms = ((telemetry.capture_buffer_us.load(Ordering::Relaxed) / 1000) as u16).min(30);
+    let packet_ms = ((telemetry.tx_packet_interval_us.load(Ordering::Relaxed) + 500) / 1000) as u16;
+    // Prefer the smoothed capture-ring EMA when available so OS capture
+    // callback sawtooth jitter does not reset lip-sync hysteresis hold timers.
+    let cap_us = {
+        let ema = telemetry.capture_buffer_ema_us.load(Ordering::Relaxed);
+        if ema > 0 {
+            ema
+        } else {
+            telemetry.capture_buffer_us.load(Ordering::Relaxed)
+        }
+    };
+    let cap_ms = (((cap_us + 500) / 1000) as u16).min(30);
     let codec_ms = if telemetry.active_codec_mode.load(Ordering::Relaxed)
         == audioshare_protocol::wire::CodecMode::OpusRld as u8
     {
@@ -76,13 +104,17 @@ pub(crate) fn build_lipsync_snapshot(
     } else {
         0
     };
+    let net_rtt_half_ms =
+        (((telemetry.max_client_rtt_us.load(Ordering::Relaxed) + 1000) / 2000) as u16).min(125);
 
     // Report measured non-BT downstream delay plus the 10 ms baseline FIFO margin
     // (without any unbacked Cinema floor clamp) so clean Wi-Fi stays synced and
     // negative manual_lipsync_trim_ms adjustments are preserved.
-    let downstream_non_bt = raw_downstream_ms.saturating_sub(bt_delay_ms);
     let jitter_ms = downstream_non_bt.saturating_add(10);
-    let rtt_half_ms = packet_ms.saturating_add(cap_ms).saturating_add(codec_ms);
+    let rtt_half_ms = packet_ms
+        .saturating_add(cap_ms)
+        .saturating_add(codec_ms)
+        .saturating_add(net_rtt_half_ms);
     let hw_output_ms = bt_delay_ms;
 
     let trim = manual_trim_ms.clamp(MANUAL_LIPSYNC_TRIM_MIN_MS, MANUAL_LIPSYNC_TRIM_MAX_MS);
@@ -446,6 +478,92 @@ fn send_vlc_audiodelay_http(port: u16, password: &str, delay_ms: i32) -> bool {
     delim_ok && (prefix == b"HTTP/1.1 200" || prefix == b"HTTP/1.0 200")
 }
 
+/// Parse VLC's `<audiodelay>...</audiodelay>` value (seconds) into signed milliseconds.
+pub(crate) fn parse_vlc_status_audiodelay_ms(xml: &str) -> Option<i32> {
+    let start_tag = "<audiodelay>";
+    let end_tag = "</audiodelay>";
+    let start = xml.find(start_tag)? + start_tag.len();
+    let rest = &xml[start..];
+    let end = rest.find(end_tag)?;
+    let secs: f64 = rest[..end].trim().parse().ok()?;
+    if !secs.is_finite() {
+        return None;
+    }
+    Some((secs * 1000.0).round().clamp(-10_000.0, 10_000.0) as i32)
+}
+
+/// Read-only VLC HTTP status probe (`GET /requests/status.xml` without
+/// `command=audiodelay`) so the 2-second keep-alive never disrupts VLC's audio
+/// clock when the applied delay already matches.
+fn query_vlc_audiodelay_ms_http(port: u16, password: &str) -> Option<Option<i32>> {
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let mut stream = TcpStream::connect_timeout(&addr, VLC_CONNECT_TIMEOUT).ok()?;
+    let _ = stream.set_read_timeout(Some(VLC_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(VLC_IO_TIMEOUT));
+
+    let effective_pass = effective_vlc_password(password);
+    let creds = format!(":{effective_pass}");
+    let auth_header = format!("Authorization: Basic {}\r\n", base64_encode(creds.as_bytes()));
+    let req = format!(
+        "GET /requests/status.xml HTTP/1.1\r\n\
+         Host: 127.0.0.1:{port}\r\n\
+         {auth_header}\
+         Connection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).ok()?;
+
+    let mut resp = Vec::with_capacity(2048);
+    let mut chunk = [0u8; 1024];
+    let deadline = std::time::Instant::now() + VLC_IO_TIMEOUT;
+    while resp.len() < 8192 {
+        let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let take = n.min(8192 - resp.len());
+                resp.extend_from_slice(&chunk[..take]);
+                if resp.windows(13).any(|w| w == b"</audiodelay>") {
+                    break;
+                }
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    if resp.len() < 12 {
+        return None;
+    }
+    let prefix = &resp[..12];
+    let delim_ok = resp.len() == 12 || matches!(resp[12], b' ' | b'\r' | b'\n');
+    if !(delim_ok && (prefix == b"HTTP/1.1 200" || prefix == b"HTTP/1.0 200")) {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&resp);
+    Some(parse_vlc_status_audiodelay_ms(&text))
+}
+
+#[derive(Clone)]
+pub(crate) struct VlcDelayHandle {
+    tx: mpsc::Sender<VlcMsg>,
+    connected: Arc<AtomicBool>,
+}
+
+impl VlcDelayHandle {
+    pub(crate) fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn send_delay_ms(&self, delay_ms: i32) {
+        let _ = self.tx.send(VlcMsg::SetDelay(delay_ms));
+    }
+}
+
 enum VlcMsg {
     SetDelay(i32),
     UpdatePassword(String),
@@ -501,10 +619,26 @@ impl VlcHttpBridge {
                         break;
                     }
                     match rx.recv_timeout(Duration::from_millis(2000)) {
-                        Ok(VlcMsg::SetDelay(ms)) => {
-                            if shutting_down_bg.load(Ordering::Acquire) {
+                        Ok(VlcMsg::SetDelay(mut ms)) => {
+                            // Coalesce any queued slew updates so VLC only receives the latest delay.
+                            let mut shutdown_now = false;
+                            while let Ok(next) = rx.try_recv() {
+                                match next {
+                                    VlcMsg::SetDelay(newer) => ms = newer,
+                                    VlcMsg::UpdatePassword(p) => current_pass = p,
+                                    VlcMsg::Shutdown => {
+                                        shutdown_now = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if shutdown_now || shutting_down_bg.load(Ordering::Acquire) {
                                 // Skip stale queued non-zero updates during shutdown.
-                                continue;
+                                if applied_nonzero {
+                                    let _ = send_vlc_audiodelay_http(port, &current_pass, 0);
+                                }
+                                connected_bg.store(false, Ordering::Relaxed);
+                                break;
                             }
                             current_delay = Some(ms);
                             let ok = send_vlc_audiodelay_http(port, &current_pass, ms);
@@ -534,16 +668,36 @@ impl VlcHttpBridge {
                             break;
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {
-                            // Periodic keep-alive & re-apply so restarting VLC while streaming
-                            // automatically restores the active lip-sync offset.
+                            // Non-disruptive keep-alive: when already connected, probe status.xml
+                            // read-only and re-send `command=audiodelay` only if VLC restarted or
+                            // drifted (> 3 ms), avoiding 2-second clock resyncs during playback.
                             if shutting_down_bg.load(Ordering::Acquire) {
                                 continue;
                             }
                             if let Some(ms) = current_delay {
-                                let ok = send_vlc_audiodelay_http(port, &current_pass, ms);
-                                connected_bg.store(ok, Ordering::Relaxed);
-                                if ok {
-                                    applied_nonzero = ms != 0;
+                                if connected_bg.load(Ordering::Relaxed) {
+                                    match query_vlc_audiodelay_ms_http(port, &current_pass) {
+                                        None => {
+                                            connected_bg.store(false, Ordering::Relaxed);
+                                        }
+                                        Some(Some(vlc_ms)) if (vlc_ms - ms).abs() <= 3 => {
+                                            // Already in sync — do not disturb VLC's audio clock.
+                                        }
+                                        Some(_) => {
+                                            let ok =
+                                                send_vlc_audiodelay_http(port, &current_pass, ms);
+                                            connected_bg.store(ok, Ordering::Relaxed);
+                                            if ok {
+                                                applied_nonzero = ms != 0;
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    let ok = send_vlc_audiodelay_http(port, &current_pass, ms);
+                                    connected_bg.store(ok, Ordering::Relaxed);
+                                    if ok {
+                                        applied_nonzero = ms != 0;
+                                    }
                                 }
                             }
                         }
@@ -595,6 +749,32 @@ impl VlcHttpBridge {
         self.connected.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn delay_handle(&self) -> VlcDelayHandle {
+        VlcDelayHandle {
+            tx: self.tx.clone(),
+            connected: Arc::clone(&self.connected),
+        }
+    }
+
+    /// Push a delay update to VLC, suppressing tiny `< 5 ms` intermediate slew
+    /// steps while always transmitting `0 ms` resets and final converged targets.
+    #[allow(dead_code)]
+    pub(crate) fn set_delay_ms_throttled(&mut self, delay_ms: i32, is_final: bool) {
+        if self.last_sent_ms == Some(delay_ms) {
+            return;
+        }
+        if !is_final
+            && delay_ms != 0
+            && self
+                .last_sent_ms
+                .is_some_and(|prev| (delay_ms - prev).abs() < VLC_MIN_SLEW_STEP_MS)
+        {
+            return;
+        }
+        self.last_sent_ms = Some(delay_ms);
+        let _ = self.tx.send(VlcMsg::SetDelay(delay_ms));
+    }
+
     /// Signal shutdown (skipping any stale queued `SetDelay` messages) and wait
     /// up to `VLC_SHUTDOWN_WAIT` for the worker to send `audiodelay=0.000` and exit.
     pub(crate) fn shutdown_blocking(&mut self) {
@@ -629,6 +809,144 @@ impl Drop for VlcHttpBridge {
         self.shutting_down.store(true, Ordering::Release);
         let _ = self.tx.send(VlcMsg::Shutdown);
         #[cfg(test)]
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Rate-limited slew budget accumulator (~120 ms/s across arbitrary tick cadences).
+pub(crate) fn lipsync_slew_max_step_ms(prev_ms: Option<u64>, now_ms: u64, accum_us: &mut u64) -> u16 {
+    let dt_ms = prev_ms
+        .map(|p| now_ms.saturating_sub(p))
+        .unwrap_or(16)
+        .min(1000);
+    if dt_ms == 0 {
+        return 0;
+    }
+    *accum_us = accum_us.saturating_add(dt_ms.saturating_mul(120));
+    let step = (*accum_us / 1000).min(60);
+    *accum_us = if step == 60 {
+        0
+    } else {
+        *accum_us - step * 1000
+    };
+    step as u16
+}
+
+/// Dedicated 10 Hz background ticker for Cinematic Mode lip-sync so VLC/mpv
+/// updates continue smoothly even when the AudioShare GUI window is unfocused,
+/// minimized to tray, or occluded behind fullscreen video playback.
+pub(crate) struct CinemaSyncTicker {
+    stop: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl CinemaSyncTicker {
+    pub(crate) fn spawn(
+        telemetry: Arc<HostTelemetry>,
+        lipsync_state: Arc<AtomicLipsyncState>,
+        host_cinema_sync_active: Arc<AtomicBool>,
+        vlc_handle: Option<VlcDelayHandle>,
+    ) -> Self {
+        let stop = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let stop_bg = Arc::clone(&stop);
+
+        let handle = thread::Builder::new()
+            .name("audioshare-cinema-ticker".to_string())
+            .spawn(move || {
+                let mut controller =
+                    LipsyncSyncController::new(CINEMA_LIPSYNC_DEADBAND_MS, CINEMA_LIPSYNC_HOLD_MS);
+                let mut last_update_ms: Option<u64> = None;
+                let mut slew_accum_us: u64 = 0;
+                let mut last_vlc_sent_ms: Option<i32> = None;
+
+                loop {
+                    let client_count = telemetry.active_clients_count.load(Ordering::Relaxed);
+                    let trim_ms = telemetry.manual_lipsync_trim_ms.load(Ordering::Relaxed);
+                    let streaming = client_count > 0;
+
+                    let mpv_active = lipsync_state.cinema_sync_active();
+                    let vlc_active = vlc_handle
+                        .as_ref()
+                        .is_some_and(VlcDelayHandle::is_connected);
+                    let cinema_live = mpv_active || vlc_active;
+
+                    let raw_snap = build_lipsync_snapshot(&telemetry, client_count, trim_ms, streaming);
+                    let now_ms = lipsync_state.elapsed_ms();
+                    let max_step_ms =
+                        lipsync_slew_max_step_ms(last_update_ms, now_ms, &mut slew_accum_us);
+                    last_update_ms = Some(now_ms);
+                    let smoothed_ms = controller.update_smooth(raw_snap, now_ms, max_step_ms);
+                    let is_final = smoothed_ms == controller.target_latency_ms();
+                    let published = LipsyncSnapshot {
+                        total_latency_ms: smoothed_ms,
+                        ..raw_snap
+                    };
+                    lipsync_state.publish(published);
+
+                    if let Some(ref vlc) = vlc_handle {
+                        let delay_ms = published.recommended_audio_delay_ms();
+                        let should_send = match last_vlc_sent_ms {
+                            None => true,
+                            Some(prev) if prev == delay_ms => false,
+                            Some(_) if delay_ms == 0 || is_final => true,
+                            Some(prev) => (delay_ms - prev).abs() >= VLC_MIN_SLEW_STEP_MS,
+                        };
+                        if should_send {
+                            last_vlc_sent_ms = Some(delay_ms);
+                            vlc.send_delay_ms(delay_ms);
+                        }
+                    }
+
+                    if host_cinema_sync_active.load(Ordering::Acquire) != cinema_live {
+                        let client_jitter_p95_ms =
+                            (((telemetry.max_client_jitter_p95_us.load(Ordering::Relaxed) as u32)
+                                + 500)
+                                / 1000) as u16;
+                        let adaptive_floor_ms = recommended_buffer_floor_ms_adaptive(
+                            CINEMA_BUFFER_FLOOR_MS,
+                            client_jitter_p95_ms,
+                            cinema_live,
+                        );
+                        audioshare_protocol::diagnostics::info(
+                            "cinema-sync",
+                            format!(
+                                "active={} adaptive_floor_ms={} client_jitter_p95_ms={} smoothed_ms={}",
+                                cinema_live, adaptive_floor_ms, client_jitter_p95_ms, smoothed_ms
+                            ),
+                        );
+                        host_cinema_sync_active.store(cinema_live, Ordering::Release);
+                    }
+
+                    let (lock, cvar) = &*stop_bg;
+                    let Ok(guard) = lock.lock() else {
+                        break;
+                    };
+                    if *guard {
+                        break;
+                    }
+                    let Ok((guard, _)) = cvar.wait_timeout(guard, CINEMA_TICKER_INTERVAL) else {
+                        break;
+                    };
+                    if *guard {
+                        break;
+                    }
+                }
+            })
+            .ok();
+
+        Self { stop, handle }
+    }
+}
+
+impl Drop for CinemaSyncTicker {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.stop;
+        if let Ok(mut stopped) = lock.lock() {
+            *stopped = true;
+            cvar.notify_all();
+        }
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -799,5 +1117,126 @@ mod tests {
         assert_eq!(reqs.len(), 3, "expected 401 + updated-pass 200 + drop reset 200");
         assert!(reqs[1].contains("Authorization: Basic OnZsYw=="));
         assert!(reqs[2].contains("command=audiodelay&val=0.000"));
+    }
+
+    #[test]
+    fn test_build_lipsync_snapshot_includes_rtt_ema_and_non_bt_scan_shield() {
+        let tel = HostTelemetry::default();
+        tel.tx_packet_interval_us.store(2_500, Ordering::Relaxed); // rounds to 3 ms
+        tel.capture_buffer_us.store(20_000, Ordering::Relaxed); // raw spike
+        tel.capture_buffer_ema_us.store(10_000, Ordering::Relaxed); // smoothed 10 ms
+        tel.max_client_rtt_us.store(16_000, Ordering::Relaxed); // RTT/2 = 8 ms
+        tel.max_client_bt_delay_ms.store(180, Ordering::Relaxed);
+        tel.max_client_downstream_delay_ms
+            .store(195, Ordering::Relaxed); // 15 ms non-BT FIFO
+
+        let bt = build_lipsync_snapshot(&tel, 1, 0, true);
+        assert!(bt.bt_active);
+        assert!(
+            !bt.scan_shield_active,
+            "BT delay alone must not latch scan_shield_active"
+        );
+        assert_eq!(bt.jitter_ms, 25); // 15 non-BT + 10 base
+        assert_eq!(bt.rtt_half_ms, 3 + 10 + 8); // rounded pkt + EMA cap + RTT/2
+        assert_eq!(bt.hw_output_ms, 180);
+        assert_eq!(bt.total_latency_ms, 226);
+
+        // When non-BT FIFO actually crosses 120 ms on BT, scan_shield_active arms.
+        tel.max_client_downstream_delay_ms
+            .store(305, Ordering::Relaxed); // 125 ms non-BT
+        let bt_shield = build_lipsync_snapshot(&tel, 1, 0, true);
+        assert!(bt_shield.scan_shield_active);
+    }
+
+    #[test]
+    fn test_parse_vlc_status_audiodelay_ms() {
+        let xml = "<root><volume>256</volume><audiodelay>-0.145</audiodelay></root>";
+        assert_eq!(parse_vlc_status_audiodelay_ms(xml), Some(-145));
+        assert_eq!(
+            parse_vlc_status_audiodelay_ms("<root><audiodelay>0</audiodelay></root>"),
+            Some(0)
+        );
+        assert_eq!(
+            parse_vlc_status_audiodelay_ms("<root><audiodelay>NaN</audiodelay></root>"),
+            None
+        );
+        assert_eq!(parse_vlc_status_audiodelay_ms("<root/>"), None);
+    }
+
+    #[test]
+    fn test_vlc_bridge_coalesces_queued_slew_updates() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+
+        let captured = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured_srv = Arc::clone(&captured);
+        let srv = thread::spawn(move || {
+            // Delay the very first response slightly so subsequent queued SetDelay
+            // messages accumulate in the channel and get coalesced into one request.
+            let _ = listener.set_nonblocking(false);
+            for idx in 0..3 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 512];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    captured_srv.lock().unwrap().push(req);
+                    if idx == 0 {
+                        thread::sleep(Duration::from_millis(40));
+                    }
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK");
+                }
+            }
+        });
+
+        {
+            let mut bridge = VlcHttpBridge::spawn(port, "audioshare".to_string());
+            bridge.set_delay_ms(-50);
+            thread::sleep(Duration::from_millis(10));
+            // Burst 20 intermediate 1 ms slew steps while the first request is in flight.
+            for ms in (-70..-50).rev() {
+                bridge.set_delay_ms(ms);
+            }
+            for _ in 0..40 {
+                if captured.lock().unwrap().len() >= 2 {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        srv.join().expect("server thread");
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 3, "expected initial + 1 coalesced + drop-reset");
+        assert!(reqs[1].contains("command=audiodelay&val=-0.070"));
+        assert!(reqs[2].contains("command=audiodelay&val=0.000"));
+    }
+
+    #[test]
+    fn test_cinema_sync_ticker_updates_state_in_background() {
+        let tel = Arc::new(HostTelemetry::default());
+        tel.active_clients_count.store(1, Ordering::Relaxed);
+        tel.max_client_downstream_delay_ms
+            .store(20, Ordering::Relaxed);
+        tel.max_client_rtt_us.store(10_000, Ordering::Relaxed);
+        let state = Arc::new(AtomicLipsyncState::new());
+        let active = Arc::new(AtomicBool::new(false));
+
+        let _ticker = CinemaSyncTicker::spawn(
+            Arc::clone(&tel),
+            Arc::clone(&state),
+            Arc::clone(&active),
+            None,
+        );
+
+        let mut observed = LipsyncSnapshot::default();
+        for _ in 0..30 {
+            observed = state.load();
+            if observed.streaming && observed.total_latency_ms > 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(observed.streaming);
+        assert_eq!(observed.total_latency_ms, 38); // 20+10 jitter + 3 pkt + 5 rtt/2
     }
 }
