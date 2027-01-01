@@ -6,7 +6,7 @@
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -548,10 +548,13 @@ fn query_vlc_audiodelay_ms_http(port: u16, password: &str) -> Option<Option<i32>
     Some(parse_vlc_status_audiodelay_ms(&text))
 }
 
+const VLC_DELAY_UNSET: i32 = i32::MIN;
+
 #[derive(Clone)]
 pub(crate) struct VlcDelayHandle {
     tx: mpsc::Sender<VlcMsg>,
     connected: Arc<AtomicBool>,
+    last_sent_ms: Arc<AtomicI32>,
 }
 
 impl VlcDelayHandle {
@@ -560,6 +563,7 @@ impl VlcDelayHandle {
     }
 
     pub(crate) fn send_delay_ms(&self, delay_ms: i32) {
+        self.last_sent_ms.store(delay_ms, Ordering::Relaxed);
         let _ = self.tx.send(VlcMsg::SetDelay(delay_ms));
     }
 }
@@ -584,7 +588,7 @@ pub(crate) struct VlcHttpBridge {
     handle: Option<JoinHandle<()>>,
     #[cfg(not(test))]
     _handle: Option<JoinHandle<()>>,
-    last_sent_ms: Option<i32>,
+    last_sent_ms: Arc<AtomicI32>,
 }
 
 impl VlcHttpBridge {
@@ -728,16 +732,15 @@ impl VlcHttpBridge {
             handle,
             #[cfg(not(test))]
             _handle: handle,
-            last_sent_ms: None,
+            last_sent_ms: Arc::new(AtomicI32::new(VLC_DELAY_UNSET)),
         }
     }
 
     /// Push a new delay (in ms) only when it changes.
     pub(crate) fn set_delay_ms(&mut self, delay_ms: i32) {
-        if self.last_sent_ms == Some(delay_ms) {
+        if self.last_sent_ms.swap(delay_ms, Ordering::Relaxed) == delay_ms {
             return;
         }
-        self.last_sent_ms = Some(delay_ms);
         let _ = self.tx.send(VlcMsg::SetDelay(delay_ms));
     }
 
@@ -753,6 +756,7 @@ impl VlcHttpBridge {
         VlcDelayHandle {
             tx: self.tx.clone(),
             connected: Arc::clone(&self.connected),
+            last_sent_ms: Arc::clone(&self.last_sent_ms),
         }
     }
 
@@ -760,18 +764,18 @@ impl VlcHttpBridge {
     /// steps while always transmitting `0 ms` resets and final converged targets.
     #[allow(dead_code)]
     pub(crate) fn set_delay_ms_throttled(&mut self, delay_ms: i32, is_final: bool) {
-        if self.last_sent_ms == Some(delay_ms) {
+        let prev = self.last_sent_ms.load(Ordering::Relaxed);
+        if prev == delay_ms {
             return;
         }
         if !is_final
             && delay_ms != 0
-            && self
-                .last_sent_ms
-                .is_some_and(|prev| (delay_ms - prev).abs() < VLC_MIN_SLEW_STEP_MS)
+            && prev != VLC_DELAY_UNSET
+            && (delay_ms - prev).abs() < VLC_MIN_SLEW_STEP_MS
         {
             return;
         }
-        self.last_sent_ms = Some(delay_ms);
+        self.last_sent_ms.store(delay_ms, Ordering::Relaxed);
         let _ = self.tx.send(VlcMsg::SetDelay(delay_ms));
     }
 
@@ -1238,5 +1242,70 @@ mod tests {
         }
         assert!(observed.streaming);
         assert_eq!(observed.total_latency_ms, 38); // 20+10 jitter + 3 pkt + 5 rtt/2
+    }
+
+    #[test]
+    fn test_vlc_bridge_reset_to_zero_succeeds_after_delay_handle_updates() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+
+        let captured = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured_srv = Arc::clone(&captured);
+        let srv = thread::spawn(move || {
+            for _ in 0..4 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 512];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    captured_srv
+                        .lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&buf[..n]).to_string());
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK");
+                }
+            }
+        });
+
+        {
+            let mut bridge = VlcHttpBridge::spawn(port, "audioshare".to_string());
+            let handle = bridge.delay_handle();
+            // Session 1: ticker sends -180, then host stops and calls set_delay_ms(0).
+            handle.send_delay_ms(-180);
+            for _ in 0..40 {
+                if !captured.lock().unwrap().is_empty() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            bridge.set_delay_ms(0);
+            for _ in 0..40 {
+                if captured.lock().unwrap().len() >= 2 {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            // Session 2: ticker sends -200 via handle; bridge.set_delay_ms(0) MUST still send 0.
+            handle.send_delay_ms(-200);
+            for _ in 0..40 {
+                if captured.lock().unwrap().len() >= 3 {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            bridge.set_delay_ms(0);
+            for _ in 0..40 {
+                if captured.lock().unwrap().len() >= 4 {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        srv.join().expect("server thread");
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 4);
+        assert!(reqs[0].contains("command=audiodelay&val=-0.180"));
+        assert!(reqs[1].contains("command=audiodelay&val=0.000"));
+        assert!(reqs[2].contains("command=audiodelay&val=-0.200"));
+        assert!(reqs[3].contains("command=audiodelay&val=0.000"));
     }
 }

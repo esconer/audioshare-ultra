@@ -2335,7 +2335,7 @@ impl HostEngine {
                             let evicted_stale = Self::evict_same_ip_stale_ports(&mut map, src_addr);
                             for stale in &evicted_stale {
                                 client_last_feedback_seq.remove(stale);
-                        client_rtt_us.remove(stale);
+                                client_rtt_us.remove(stale);
                                 client_seen_cap_salts.remove(stale);
                             }
                             if !Self::can_admit_client(&map, src_addr) {
@@ -2797,6 +2797,15 @@ impl HostEngine {
                         client_last_feedback_seq.remove(&src_addr);
                         client_rtt_us.remove(&src_addr);
                         client_seen_cap_salts.remove(&src_addr);
+                        let max_rtt_us = map
+                            .values()
+                            .filter(|c| !c.muted)
+                            .filter_map(|c| client_rtt_us.get(&c.addr).copied())
+                            .max()
+                            .unwrap_or(0);
+                        telemetry
+                            .max_client_rtt_us
+                            .store(max_rtt_us, Ordering::Relaxed);
                         telemetry
                             .active_clients_count
                             .store(map.len().min(u8::MAX as usize) as u8, Ordering::Relaxed);

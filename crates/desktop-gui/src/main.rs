@@ -898,6 +898,7 @@ impl AudioShareApp {
                     ));
                     self.adb_watcher = Some(AdbUsbWatcher::start(DEFAULT_PORT));
                     self.host_engine = Some(engine);
+                    self.sync_cinema_lipsync_services();
                     self.prev_bytes_sent = 0;
                     self.prev_pkts_sent = 0;
                     self.last_rate_calc = Instant::now();
