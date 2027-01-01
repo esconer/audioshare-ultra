@@ -517,6 +517,16 @@ impl<T: GovernorClock> SmartAutoProbeGateGeneric<T> {
         worst_loss_permille: u16,
         now: T,
     ) -> bool {
+        self.observe_tx_mode_with_jitter(codec_mode, worst_loss_permille, false, now)
+    }
+
+    pub(crate) fn observe_tx_mode_with_jitter(
+        &mut self,
+        codec_mode: CodecMode,
+        worst_loss_permille: u16,
+        jitter_forced_exit: bool,
+        now: T,
+    ) -> bool {
         if let Some(prev) = self.last_tick {
             if now < prev {
                 return false;
@@ -541,7 +551,9 @@ impl<T: GovernorClock> SmartAutoProbeGateGeneric<T> {
             self.was_lossless = false;
             let entered_at = self.last_entered_lossless.take();
             // Guard against normal BT-earbud switching where loss stays <= 45‰.
-            if worst_loss_permille > SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE {
+            // Off-BT jitter-forced Lossless exits (`jitter_forced_exit == true`)
+            // still count as a collapse so 0%-loss high-jitter links cannot churn.
+            if worst_loss_permille > SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE || jitter_forced_exit {
                 let is_fast = entered_at
                     .map(|t| now.saturating_duration_since(t) < SMART_AUTO_FAST_COLLAPSE_WINDOW)
                     .unwrap_or(false);
@@ -3027,6 +3039,59 @@ mod smart_auto_boundary_tests {
         );
         assert!(!gate.is_jitter_armed());
         assert_eq!(gate.consecutive_jitter_windows, 0);
+    }
+
+    #[test]
+    fn test_he03_jitter_forced_exit_engages_lockout_and_preserves_bt_guard() {
+        let base = Instant::now();
+        // BT-earbud switch (0% loss, jitter_forced_exit = false) must NOT trip fast-collapse lockout (P-03).
+        let mut bt_gate = SmartAutoProbeGate::new();
+        assert!(!bt_gate.observe_tx_mode_with_jitter(CodecMode::StudioLosslessLpc, 0, false, base));
+        assert!(!bt_gate.observe_tx_mode_with_jitter(
+            CodecMode::CompressedLowDelay,
+            0,
+            false,
+            base + Duration::from_secs(3),
+        ));
+        assert!(!bt_gate.observe_tx_mode_with_jitter(
+            CodecMode::StudioLosslessLpc,
+            0,
+            false,
+            base + Duration::from_secs(6),
+        ));
+        assert!(!bt_gate.observe_tx_mode_with_jitter(
+            CodecMode::CompressedLowDelay,
+            0,
+            false,
+            base + Duration::from_secs(9),
+        ));
+        assert_eq!(bt_gate.fast_collapses, 0);
+        assert!(bt_gate.lockout_until.is_none());
+
+        // Off-BT jitter-forced exit (0% loss, jitter_forced_exit = true) MUST count fast collapses and lock out.
+        let mut jitter_gate = SmartAutoProbeGate::new();
+        assert!(!jitter_gate.observe_tx_mode_with_jitter(CodecMode::StudioLosslessLpc, 0, false, base));
+        assert!(!jitter_gate.observe_tx_mode_with_jitter(
+            CodecMode::CompressedLowDelay,
+            0,
+            true,
+            base + Duration::from_secs(3),
+        ));
+        assert_eq!(jitter_gate.fast_collapses, 1);
+        assert!(!jitter_gate.observe_tx_mode_with_jitter(
+            CodecMode::StudioLosslessLpc,
+            0,
+            false,
+            base + Duration::from_secs(6),
+        ));
+        assert!(jitter_gate.observe_tx_mode_with_jitter(
+            CodecMode::CompressedLowDelay,
+            0,
+            true,
+            base + Duration::from_secs(9),
+        ));
+        assert_eq!(jitter_gate.fast_collapses, 2);
+        assert!(jitter_gate.lockout_until.is_some());
     }
 }
 

@@ -34,7 +34,8 @@ use audioshare_protocol::{SAMPLE_RATE, SUBFRAME_STEREO_SAMPLES};
 use super::clock_sync::{
     arm_clean_recovery_trim_on_target_drop, base_wifi_ceiling, clock_anchor_floor_subframes,
     clock_loop_observation, decay_adaptive_cushion_synced, decay_expired_scan_shield,
-    disarm_non_bt_scan_shield_on_clean_windows, effective_link_ceiling, effective_usb_ceiling,
+    disarm_bt_scan_shield_on_clean_windows, disarm_non_bt_scan_shield_on_clean_windows,
+    effective_link_ceiling, effective_usb_ceiling,
     fifo_target_subframes, record_scan_shield_burst,
     gaming_base_target_subframes, hal_burst_margin_for_link,
     in_flight_wait_for_cushion, is_contiguous_clump_continuation, is_link_jittering,
@@ -855,6 +856,9 @@ impl RxCore {
         self.clear_pll_freeze();
         self.medium_blackout_relock_until = None;
         self.pre_blackout_scan_shield_active = false;
+        self.scan_shield_until = None;
+        self.scan_shield_subframes = 0.0;
+        self.scan_shield_clean_windows = 0;
         self.backwards_resync_candidate = None;
         self.consecutive_fec_heals = 0;
         self.owd_tracker.reset();
@@ -2197,14 +2201,19 @@ impl RxCore {
             } else {
                 self.scan_shield_clean_windows = 0;
             }
-            if !repeat_burst_hold_active
-                && disarm_non_bt_scan_shield_on_clean_windows(
+            let disarmed = !repeat_burst_hold_active
+                && (disarm_non_bt_scan_shield_on_clean_windows(
                     bt_active,
                     self.scan_shield_clean_windows,
                     &mut self.scan_shield_until,
                     &mut self.scan_shield_subframes,
-                )
-            {
+                ) || disarm_bt_scan_shield_on_clean_windows(
+                    bt_active,
+                    self.scan_shield_clean_windows,
+                    &mut self.scan_shield_until,
+                    &mut self.scan_shield_subframes,
+                ));
+            if disarmed {
                 self.scan_shield_clean_windows = 0;
                 self.clean_recovery_trim_until = Some(now + Duration::from_millis(400));
             }
@@ -3449,5 +3458,45 @@ mod kani_pll_freeze_proofs {
         assert!(m.until_ms.is_none());
         assert!(m.tier_ms == 0);
         assert!(m.last_usb_ms.is_none());
+    }
+
+    #[test]
+    fn test_cb04_reset_on_resync_clears_scan_shield() {
+        let t0 = Instant::now();
+        let mut rx = RxCore::new(RxCoreConfig::production(4.0, false), 48_000, t0);
+        rx.scan_shield_until = Some(t0 + Duration::from_secs(20));
+        rx.scan_shield_subframes = 48.0;
+        rx.scan_shield_clean_windows = 5;
+
+        rx.reset_on_resync_internal(42, false);
+
+        assert!(rx.scan_shield_until.is_none());
+        assert_eq!(rx.scan_shield_subframes, 0.0);
+        assert_eq!(rx.scan_shield_clean_windows, 0);
+    }
+
+    #[test]
+    fn test_cb01_bt_scan_shield_disarms_after_extended_clean_windows() {
+        let t0 = Instant::now();
+        let mut rx = RxCore::new(RxCoreConfig::production(4.0, false), 48_000, t0);
+        rx.prebuffer_ready = true;
+        rx.cushion_hold_until = t0;
+        rx.scan_shield_until = Some(t0 + Duration::from_secs(25));
+        rx.scan_shield_subframes = 64.0;
+
+        // Must stay shielded through 12 clean windows (BT TDD clump protection).
+        for i in 1..=12u32 {
+            let _ = rx.close_feedback_window(t0 + Duration::from_millis(500 * i as u64), true);
+        }
+        assert!(rx.scan_shield_until.is_some());
+        assert!(rx.scan_shield_subframes > 0.0);
+
+        // Must disarm cleanly by 24 clean windows (12.0 s) on BT.
+        for i in 13..=24u32 {
+            let _ = rx.close_feedback_window(t0 + Duration::from_millis(500 * i as u64), true);
+        }
+        assert!(rx.scan_shield_until.is_none());
+        assert_eq!(rx.scan_shield_subframes, 0.0);
+        assert_eq!(rx.scan_shield_clean_windows, 0);
     }
 }

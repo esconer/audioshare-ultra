@@ -2866,18 +2866,34 @@ const FIFO_MASK: usize = FIFO_CAPACITY - 1;
 #[repr(align(64))]
 struct CachePadded<T>(T);
 
+struct ActiveFlagGuard<'a>(&'a AtomicBool);
+
+impl Drop for ActiveFlagGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 pub struct BurstDecouplerRing {
     write_idx: CachePadded<AtomicUsize>,
     read_idx: CachePadded<AtomicUsize>,
     needs_recovery_fade: CachePadded<AtomicBool>,
     discard_until: CachePadded<AtomicUsize>,
     discard_pending: CachePadded<AtomicBool>,
+    producer_active: CachePadded<AtomicBool>,
+    consumer_active: CachePadded<AtomicBool>,
     // Heap-boxed to avoid a 256 KB stack frame during `new()` on Android threads.
     buf: Box<[UnsafeCell<f32>]>,
     #[cfg(target_arch = "x86_64")]
     has_avx512f: bool,
 }
 
+// SAFETY: `producer_active` and `consumer_active` enforce runtime single-producer /
+// single-consumer exclusivity across `&self` calls (`push_samples`, `pop_exact_or_dither`,
+// and `clear_when_quiescent`). At most one producer writes disjoint slots before
+// publishing `write_idx` with `Release`, and at most one consumer reads published
+// slots after loading `write_idx` with `Acquire`.
 unsafe impl Sync for BurstDecouplerRing {}
 
 impl BurstDecouplerRing {
@@ -2892,6 +2908,8 @@ impl BurstDecouplerRing {
             needs_recovery_fade: CachePadded(AtomicBool::new(false)),
             discard_until: CachePadded(AtomicUsize::new(0)),
             discard_pending: CachePadded(AtomicBool::new(false)),
+            producer_active: CachePadded(AtomicBool::new(false)),
+            consumer_active: CachePadded(AtomicBool::new(false)),
             buf,
             #[cfg(target_arch = "x86_64")]
             has_avx512f: std::arch::is_x86_feature_detected!("avx512f"),
@@ -2925,11 +2943,21 @@ impl BurstDecouplerRing {
     }
 
     /// Discard all buffered samples when the output consumer stream is stopped
-    /// (quiescent). Callers MUST only invoke this after dropping/closing the
-    /// audio output stream and before starting the replacement stream so no
-    /// concurrent consumer touches `read_idx`.
+    /// (quiescent). If a consumer is currently active inside
+    /// `pop_exact_or_dither`, falls back to `request_clear()` so `read_idx` is
+    /// never written concurrently from two threads.
     #[inline]
     pub fn clear_when_quiescent(&self) {
+        if self
+            .consumer_active
+            .0
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            self.request_clear();
+            return;
+        }
+        let _guard = ActiveFlagGuard(&self.consumer_active.0);
         let w = self.write_idx.0.load(Ordering::Acquire);
         self.read_idx.0.store(w, Ordering::Release);
         self.needs_recovery_fade.0.store(false, Ordering::Relaxed);
@@ -2952,6 +2980,15 @@ impl BurstDecouplerRing {
 
     #[inline]
     pub fn push_samples(&self, samples: &[f32]) -> usize {
+        if self
+            .producer_active
+            .0
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return 0;
+        }
+        let _guard = ActiveFlagGuard(&self.producer_active.0);
         let w = self.write_idx.0.load(Ordering::Relaxed);
         let r = self.read_idx.0.load(Ordering::Acquire);
         let free = FIFO_CAPACITY.saturating_sub(w.wrapping_sub(r));
@@ -3009,6 +3046,16 @@ impl BurstDecouplerRing {
     /// Pull exact `out.len()` samples required by Android AAudio hardware burst (e.g., 96, 128, or 192 stereo frames)
     #[inline]
     pub fn pop_exact_or_dither(&self, out: &mut [f32], dither_rng: &mut u32) -> bool {
+        if self
+            .consumer_active
+            .0
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            out.fill(0.0);
+            return false;
+        }
+        let _guard = ActiveFlagGuard(&self.consumer_active.0);
         let mut r = self.read_idx.0.load(Ordering::Relaxed);
         let w = if self.discard_pending.0.load(Ordering::Acquire) && self.discard_pending.0.swap(false, Ordering::AcqRel) {
             let target = self.discard_until.0.load(Ordering::Acquire);
@@ -5679,6 +5726,42 @@ mod tests {
         let off_r = std::mem::offset_of!(BurstDecouplerRing, read_idx);
         assert_ne!(off_w / 64, off_r / 64, "write/read indices share a cache line");
         let _ = ring;
+    }
+
+    #[test]
+    fn test_proto02_burst_ring_concurrent_guards_are_sound() {
+        use std::sync::Arc;
+        use std::thread;
+        let ring = Arc::new(BurstDecouplerRing::new());
+        let mut handles = Vec::new();
+        for tid in 0..2 {
+            let r = Arc::clone(&ring);
+            handles.push(thread::spawn(move || {
+                let samples = [if tid == 0 { 0.25f32 } else { -0.25f32 }; 64];
+                for _ in 0..500 {
+                    let _ = r.push_samples(&samples);
+                }
+            }));
+        }
+        for _ in 0..2 {
+            let r = Arc::clone(&ring);
+            handles.push(thread::spawn(move || {
+                let mut out = [0.0f32; 64];
+                let mut rng = 1u32;
+                for i in 0..500 {
+                    let _ = r.pop_exact_or_dither(&mut out, &mut rng);
+                    for &s in &out {
+                        assert!(s.is_finite());
+                    }
+                    if i % 100 == 0 {
+                        r.clear_when_quiescent();
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("thread must not panic");
+        }
     }
 
     #[test]

@@ -524,7 +524,9 @@ impl AdbTcpClientBridge {
                         })
                         .ok();
 
-                    {
+                    if in_handle.is_none() || out_handle.is_none() {
+                        session_alive.store(false, Ordering::Release);
+                    } else {
                         let (lock, cvar) = &*wake_sup;
                         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                         while session_alive.load(Ordering::Acquire)
@@ -565,6 +567,7 @@ impl AdbTcpClientBridge {
             })
             .ok();
 
+        supervisor_handle.as_ref()?;
         Some(Self {
             running,
             link_lost,

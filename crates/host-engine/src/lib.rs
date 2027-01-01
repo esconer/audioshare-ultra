@@ -2055,6 +2055,17 @@ impl HostEngine {
                             continue;
                         }
                     }
+                    let preserved_bt_delay_ms = if src_addr.ip().is_loopback() {
+                        0
+                    } else {
+                        map.iter()
+                            .filter(|(addr, _)| {
+                                addr.ip() == src_addr.ip() && addr.port() != src_addr.port()
+                            })
+                            .map(|(_, c)| c.bluetooth_delay_ms)
+                            .max()
+                            .unwrap_or(0)
+                    };
                     let evicted_stale = Self::evict_same_ip_stale_ports(&mut map, src_addr);
                     for stale in &evicted_stale {
                         client_last_feedback_seq.remove(stale);
@@ -2097,7 +2108,7 @@ impl HostEngine {
                             late_drop_permille: 0,
                             jitter_p95_us: 0,
                             owd_gradient_ms_x10: 0,
-                            bluetooth_delay_ms: 0,
+                            bluetooth_delay_ms: preserved_bt_delay_ms,
                             hardware_delay_ms: 0,
                             client_volume: 100,
                             gaming_lock: false,
@@ -2968,6 +2979,13 @@ impl HostEngine {
             // (from either StudioLosslessLpc or Opus sf=2) to Opus sf=4 (10 ms / 100 pps)
             // while `high_loss_gate.is_jitter_armed()` is active on non-USB,
             // non-gaming-locked Wi-Fi.
+            let jitter_forced_lossless_exit = profile == QualityProfile::SmartAuto
+                && !cached_all_usb
+                && any_wifi
+                && !(raw_gaming_lock && !bt_active)
+                && !bt_active
+                && high_loss_gate.is_jitter_armed()
+                && subframes_per_pkt < 4;
             if profile == QualityProfile::SmartAuto
                 && !cached_all_usb
                 && any_wifi
@@ -3620,9 +3638,10 @@ impl HostEngine {
                 if has_connected_clients {
                     if !has_targets || is_dtx_active {
                         probe_gate.observe_dtx_silence(tick_now);
-                    } else if probe_gate.observe_tx_mode(
+                    } else if probe_gate.observe_tx_mode_with_jitter(
                         dynamic_codec_mode,
                         worst_loss_permille,
+                        jitter_forced_lossless_exit,
                         tick_now,
                     ) {
                         audioshare_protocol::diagnostics::info(

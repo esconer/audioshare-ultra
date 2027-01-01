@@ -197,27 +197,17 @@ fn cleanup_linux_virtual_mic_setup(
     sink_mod: Option<String>,
 ) {
     if let Some(prev) = prev_src {
-        let cur = crate::discovery_and_os::pactl_command()
-            .arg("get-default-source")
-            .output()
-            .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        let cur = crate::discovery_and_os::pactl_stdout_trimmed(&["get-default-source"])
             .unwrap_or_default();
         if cur.is_empty() || cur == "AudioShare_Phone_Mic" {
-            let _ = crate::discovery_and_os::pactl_command()
-                .args(["set-default-source", &prev])
-                .output();
+            let _ = crate::discovery_and_os::pactl_run(&["set-default-source", &prev]);
         }
     }
     if let Some(id) = src_mod {
-        let _ = crate::discovery_and_os::pactl_command()
-            .args(["unload-module", &id])
-            .output();
+        let _ = crate::discovery_and_os::pactl_run(&["unload-module", &id]);
     }
     if let Some(id) = sink_mod {
-        let _ = crate::discovery_and_os::pactl_command()
-            .args(["unload-module", &id])
-            .output();
+        let _ = crate::discovery_and_os::pactl_run(&["unload-module", &id]);
     }
 }
 
@@ -2179,9 +2169,10 @@ impl PhoneMicReceiver {
                 // Do not overwrite `AudioShare_Ultra.monitor` if Linux per-app
                 // capture is currently isolating an application.
                 if prev_src.as_deref() != Some("AudioShare_Ultra.monitor") {
-                    let _ = crate::discovery_and_os::pactl_command()
-                        .args(["set-default-source", "AudioShare_Phone_Mic"])
-                        .output();
+                    let _ = crate::discovery_and_os::pactl_run(&[
+                        "set-default-source",
+                        "AudioShare_Phone_Mic",
+                    ]);
                 }
                 (sink_id, remap_id, prev_src)
             } else {
@@ -3473,25 +3464,11 @@ impl PhoneMicReceiver {
         #[cfg(target_os = "linux")]
         {
             // RX thread already stopped and dropped `linux_output` before join().
-            if let Some(prev_src) = self.prev_default_source.take() {
-                let current_src = crate::discovery_and_os::pactl_command()
-                    .arg("get-default-source")
-                    .output()
-                    .ok()
-                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                    .unwrap_or_default();
-                if current_src.is_empty() || current_src == "AudioShare_Phone_Mic" {
-                    let _ = crate::discovery_and_os::pactl_command()
-                        .args(["set-default-source", &prev_src])
-                        .output();
-                }
-            }
-            if let Some(id) = self.pactl_mic_source_module_id.take() {
-                let _ = crate::discovery_and_os::pactl_command().args(["unload-module", &id]).output();
-            }
-            if let Some(id) = self.pactl_mic_module_id.take() {
-                let _ = crate::discovery_and_os::pactl_command().args(["unload-module", &id]).output();
-            }
+            cleanup_linux_virtual_mic_setup(
+                self.prev_default_source.take(),
+                self.pactl_mic_source_module_id.take(),
+                self.pactl_mic_module_id.take(),
+            );
         }
     }
 }

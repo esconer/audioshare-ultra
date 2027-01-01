@@ -147,20 +147,23 @@ where
 {
     let candidate_target = staged_handoff_target.unwrap_or(*config_server_addr);
     let new_socket = bind_fn(candidate_target)?;
-    // Send a best-effort BYE on the departing socket before committing the
-    // replacement socket/target so the host immediately evicts the old peer
-    // instead of keeping a ghost Wi-Fi client alive across a USB handoff.
-    // Skip BYE only when departing from a USB ADB loopback bridge (dead tunnel).
-    if let Some(old_sock) = departing_socket {
-        if !(*usb_link && effective_server_addr.ip().is_loopback()) {
-            if let Some(key) = active_key {
-                let mut auth_bye = [0u8; 8 + 4 + audioshare_protocol::crypto::AEAD_TAG_LEN];
-                auth_bye[..8].copy_from_slice(CONTROL_MAGIC_BYE);
-                auth_bye[8..12].copy_from_slice(&bye_seq.to_be_bytes());
-                auth_bye[12..].copy_from_slice(&key.sign_bye(bye_seq));
-                let _ = old_sock.send_to(&auth_bye, *effective_server_addr);
-            } else {
-                let _ = old_sock.send_to(CONTROL_MAGIC_BYE, *effective_server_addr);
+    // Send a best-effort BYE on the departing socket only when handing off to a
+    // different target (e.g. Wi-Fi <-> USB). Same-target Wi-Fi rebinds rely on
+    // `HostEngine::evict_same_ip_stale_ports` to replace the old port without
+    // evicting the client or resetting host governors.
+    // Skip BYE when departing from a USB ADB loopback bridge (dead tunnel).
+    if staged_handoff_target.is_some() {
+        if let Some(old_sock) = departing_socket {
+            if !(*usb_link && effective_server_addr.ip().is_loopback()) {
+                if let Some(key) = active_key {
+                    let mut auth_bye = [0u8; 8 + 4 + audioshare_protocol::crypto::AEAD_TAG_LEN];
+                    auth_bye[..8].copy_from_slice(CONTROL_MAGIC_BYE);
+                    auth_bye[8..12].copy_from_slice(&bye_seq.to_be_bytes());
+                    auth_bye[12..].copy_from_slice(&key.sign_bye(bye_seq));
+                    let _ = old_sock.send_to(&auth_bye, *effective_server_addr);
+                } else {
+                    let _ = old_sock.send_to(CONTROL_MAGIC_BYE, *effective_server_addr);
+                }
             }
         }
     }
@@ -790,6 +793,47 @@ mod r2_t01_tests {
             rx.adaptive_wifi_subframes < 12.0,
             "first post-handoff USB packet must not re-pin cushion to 12.0 sf, got {}",
             rx.adaptive_wifi_subframes
+        );
+    }
+
+    #[test]
+    fn test_ce_rebind_02_same_target_wifi_rebind_does_not_send_bye() {
+        let host_sock = UdpSocket::bind("127.0.0.1:0").expect("bind host");
+        host_sock
+            .set_read_timeout(Some(Duration::from_millis(80)))
+            .unwrap();
+        let host_addr = host_sock.local_addr().unwrap();
+        let old_sock = UdpSocket::bind("127.0.0.1:0").expect("bind old");
+
+        let mut cfg_addr = host_addr;
+        let mut eff_addr = host_addr;
+        let active_addr = Mutex::new(host_addr);
+        let mut usb_link = false;
+        let mut cfg_floor = 6.0f32;
+        let mut init_floor = 6.0f32;
+        let mut cur_target = 6.0f32;
+
+        execute_udp_rebind(
+            Some(&old_sock),
+            None,
+            &mut cfg_addr,
+            &mut eff_addr,
+            &active_addr,
+            &mut usb_link,
+            &mut cfg_floor,
+            2,
+            &mut init_floor,
+            &mut cur_target,
+            None,
+            1,
+            |_| Ok(()),
+        )
+        .expect("rebind succeeds");
+
+        let mut buf = [0u8; 64];
+        assert!(
+            host_sock.recv_from(&mut buf).is_err(),
+            "same-target Wi-Fi rebind (staged_handoff_target=None) must not send ASULBYE1"
         );
     }
 }

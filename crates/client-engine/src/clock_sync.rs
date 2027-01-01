@@ -1924,6 +1924,33 @@ pub fn disarm_non_bt_scan_shield_on_clean_windows(
     }
 }
 
+/// Consecutive `0‰` clean 500 ms feedback windows (12.0 s) required to disarm a
+/// Bluetooth coexistence `scan_shield` early once TDD clump bursts have stopped.
+/// Longer than the 6-window (3.0 s) non-BT threshold to preserve BT clump protection.
+pub const SCAN_SHIELD_BT_CLEAN_DISARM_WINDOWS: u16 = 24;
+
+/// Disarm a Bluetooth `scan_shield` cleanly once `clean_windows` consecutive
+/// `0‰` feedback windows have elapsed with zero empty ticks and an expired
+/// cushion hold.
+#[inline]
+pub fn disarm_bt_scan_shield_on_clean_windows(
+    bt_active: bool,
+    clean_windows: u16,
+    shield_until: &mut Option<Instant>,
+    shield_subframes: &mut f32,
+) -> bool {
+    if !bt_active || clean_windows < SCAN_SHIELD_BT_CLEAN_DISARM_WINDOWS {
+        return false;
+    }
+    if shield_until.is_some() || *shield_subframes > 0.0 {
+        *shield_until = None;
+        *shield_subframes = 0.0;
+        true
+    } else {
+        false
+    }
+}
+
 /// Decay step per 500 ms feedback window once `SCAN_SHIELD_HOLD` expires during
 /// active audio (`0.20 sf / 500 ms = 0.40 sf/s = 1.0 ms/s`). Staying below the
 /// resampler's inaudible `+1100 ppm` excess-cushion drain rate (`0.44 sf/s`)

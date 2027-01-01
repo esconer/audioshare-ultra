@@ -1751,6 +1751,7 @@ impl ClientEngine {
                                 }
                             }
                         }
+                        last_packet_instant = Instant::now();
                     }
                 }};
             }
