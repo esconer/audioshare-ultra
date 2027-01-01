@@ -152,6 +152,12 @@ pub fn android_trigger_socket_rebind() {
     with_client(ClientEngine::request_socket_rebind);
 }
 
+/// Request a wake/Doze-exit socket freshness check on the active `ClientEngine`.
+/// Only rebinds if inbound traffic is actually stale (`>= 500 ms` non-DTX silence).
+pub fn android_trigger_wake_socket_rebind() {
+    with_client(ClientEngine::request_wake_socket_rebind);
+}
+
 pub fn android_start_stream(
     host_ip_port: &str,
     is_usb: bool,
@@ -824,6 +830,14 @@ pub mod android_native {
         _class: JClass,
     ) {
         android_trigger_socket_rebind();
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_audioshare_ultra_service_AudioEngineService_nativeTriggerWakeSocketRebind(
+        _env: JNIEnv,
+        _class: JClass,
+    ) {
+        android_trigger_wake_socket_rebind();
     }
 
     #[no_mangle]

@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use audioshare_client_engine::{ClientConfig, ClientEngine, ClientStartupOptions};
 use audioshare_host_engine::app_routing::{list_active_audio_apps, AudioAppEntry};
 use audioshare_host_engine::lipsync_sync::{
-    AtomicLipsyncState, LipsyncSnapshot, LipsyncSyncController, LipsyncSyncServer,
+    AtomicLipsyncState, LipsyncSnapshot, LipsyncSyncServer,
     DEFAULT_LIPSYNC_SYNC_PORT,
 };
 use audioshare_host_engine::bt_optimization::{
@@ -391,9 +391,6 @@ struct AudioShareApp {
     /// Cached check of whether `mpv-audioshare-sync.lua` is installed.
     mpv_script_installed_cache: bool,
     lipsync_state: Arc<AtomicLipsyncState>,
-    lipsync_controller: LipsyncSyncController,
-    last_lipsync_update_ms: Option<u64>,
-    lipsync_slew_accum_us: u64,
     lipsync_server: Option<LipsyncSyncServer>,
     vlc_bridge: Option<cinema_sync::VlcHttpBridge>,
     cinema_ticker: Option<cinema_sync::CinemaSyncTicker>,
@@ -580,12 +577,6 @@ impl AudioShareApp {
             show_hotspot_pass: false,
             mpv_script_installed_cache: cinema_sync::is_mpv_script_installed(),
             lipsync_state: Arc::new(AtomicLipsyncState::new()),
-            lipsync_controller: LipsyncSyncController::new(
-                cinema_sync::CINEMA_LIPSYNC_DEADBAND_MS,
-                cinema_sync::CINEMA_LIPSYNC_HOLD_MS,
-            ),
-            last_lipsync_update_ms: None,
-            lipsync_slew_accum_us: 0,
             lipsync_server: None,
             vlc_bridge: None,
             cinema_ticker: None,
@@ -1237,11 +1228,7 @@ impl AudioShareApp {
     /// Reset published lip-sync delay to 0 ms (called on host stop or Cinema off).
     pub(crate) fn reset_cinema_lipsync_output(&mut self) {
         self.cinema_ticker = None;
-        let now_ms = self.lipsync_state.elapsed_ms();
         let stopped = LipsyncSnapshot::default();
-        self.lipsync_controller.update(stopped, now_ms);
-        self.last_lipsync_update_ms = None;
-        self.lipsync_slew_accum_us = 0;
         self.lipsync_state.publish(stopped);
         if let Some(ref mut vlc) = self.vlc_bridge {
             vlc.set_delay_ms(0);
@@ -1282,7 +1269,6 @@ impl AudioShareApp {
             } else if self.vlc_bridge.is_some() {
                 self.cinema_ticker = None;
                 self.vlc_bridge = None;
-                vlc_changed = true;
             }
             if vlc_changed {
                 self.cinema_ticker = None;
@@ -1911,9 +1897,11 @@ impl eframe::App for AudioShareApp {
                         vlc_handle,
                     ));
                 }
-            } else if host.cinema_sync_active() {
+            } else {
                 self.cinema_ticker = None;
-                host.set_cinema_sync_active(false);
+                if host.cinema_sync_active() {
+                    host.set_cinema_sync_active(false);
+                }
             }
 
             if let Some(ref mut guard) = self.os_guard {

@@ -742,6 +742,20 @@ pub struct ClientEngine {
     rx_handle: Option<std::thread::JoinHandle<()>>,
 }
 
+/// Returns `true` when a screen-wake / Doze-exit event should replace the UDP
+/// socket: only if zero packets have arrived yet or non-DTX inbound traffic has
+/// been silent for at least 500 ms. Keeping the live socket on active streams
+/// prevents `ACTION_SCREEN_ON` from causing a 1–3 s ephemeral-port blackout.
+#[inline]
+pub(crate) fn should_rebind_on_wake(
+    since_last_packet: Duration,
+    dtx_silent_now: bool,
+    packets_received: u64,
+) -> bool {
+    packets_received == 0
+        || (!dtx_silent_now && since_last_packet >= Duration::from_millis(500))
+}
+
 impl ClientEngine {
     pub fn connect(config: ClientConfig) -> Result<Self, String> {
         Self::connect_with_pin(config, None)
@@ -803,6 +817,7 @@ impl ClientEngine {
             latency_preset: AtomicU8::new(options.latency_preset.as_u8()),
             host_synced_state_packed: AtomicU64::new(0),
             force_rebind_seq: AtomicU32::new(0),
+            wake_rebind_seq: AtomicU32::new(0),
             enable_dolby_effects: AtomicBool::new(config.dolby_effects),
             reclaim_exclusive_mmap: AtomicBool::new(false),
             downstream_bt_delay_ms: AtomicU16::new(initial_bt_delay_ms),
@@ -1093,6 +1108,11 @@ impl ClientEngine {
     /// Trigger an immediate (<50 ms) UDP socket rebind (e.g. on Wi-Fi roam/wake).
     pub fn request_socket_rebind(&self) {
         self.telemetry.request_socket_rebind();
+    }
+
+    /// Request a wake/Doze-exit socket freshness check (rebinds only if RX is stale).
+    pub fn request_wake_socket_rebind(&self) {
+        self.telemetry.request_wake_socket_rebind();
     }
 
     /// Plan a Wi-Fi LAN -> USB-C fast-rebind handoff target.
@@ -1547,6 +1567,8 @@ impl ClientEngine {
         let mut blackout_rebind_backoff = RebindBackoff::default_blackout();
         let mut last_blackout_cap_probe: Option<Instant> = None;
         let mut observed_rebind_seq: u32 = 0;
+        let mut observed_wake_rebind_seq: u32 = 0;
+        let mut rebind_fast_retry_until: Option<Instant> = None;
         let mut staged_handoff_retry: Option<StagedHandoffRetry> = None;
         let mut usb_failover_exhausted = false;
         let mut cmd_state = RxFeedbackCommandState::new(&startup_options);
@@ -1778,6 +1800,7 @@ impl ClientEngine {
                         }
                         if drained_from_server {
                             last_packet_instant = Instant::now();
+                            rebind_fast_retry_until = None;
                         }
                     }
                 }};
@@ -2033,8 +2056,29 @@ impl ClientEngine {
             // prolonged non-DTX silence blackout (>= 3 s), retry
             // handshake/feedback every 150 ms so Wi-Fi roams and host wakes
             // lock on promptly; once streaming, keep the steady 500 ms cadence.
+            let dtx_silent_now = telemetry.server_dtx_silent.load(Ordering::Relaxed);
+            let since_last_packet = pass_now.saturating_duration_since(last_packet_instant);
+            let pkts_rx_now = telemetry.packets_received.load(Ordering::Relaxed);
             let current_rebind_seq = telemetry.force_rebind_seq.load(Ordering::Acquire);
-            let forced_rebind_requested = current_rebind_seq != observed_rebind_seq;
+            let current_wake_rebind_seq = telemetry.wake_rebind_seq.load(Ordering::Acquire);
+            let wake_check_requested = current_wake_rebind_seq != observed_wake_rebind_seq;
+            let wake_rebind_needed = wake_check_requested
+                && should_rebind_on_wake(since_last_packet, dtx_silent_now, pkts_rx_now);
+            let mut wake_keepalive_due = false;
+            if wake_check_requested && !wake_rebind_needed {
+                observed_wake_rebind_seq = current_wake_rebind_seq;
+                wake_keepalive_due = true;
+                audioshare_protocol::diagnostics::info(
+                    "client-rx",
+                    format!(
+                        "wake/Doze exit check: stream active (last_pkt={}ms, dtx={}), keeping UDP socket",
+                        since_last_packet.as_millis(),
+                        dtx_silent_now
+                    ),
+                );
+            }
+            let forced_rebind_requested =
+                (current_rebind_seq != observed_rebind_seq) || wake_rebind_needed;
             let retry_handoff_due = is_staged_handoff_retry_due(staged_handoff_retry, pass_now);
             let has_wifi_fallback = wifi_fallback_addr
                 .lock()
@@ -2057,8 +2101,6 @@ impl ClientEngine {
             );
             let usb_failover_triggered = (adb_link_lost_now || usb_route_error_failover)
                 && (rx.usb_link || effective_server_addr.ip().is_loopback());
-            let dtx_silent_now = telemetry.server_dtx_silent.load(Ordering::Relaxed);
-            let since_last_packet = pass_now.saturating_duration_since(last_packet_instant);
             let silence_blackout_now = !dtx_silent_now && since_last_packet >= Duration::from_secs(3);
             if silence_blackout_now {
                 last_host_state_seq = 0;
@@ -2067,8 +2109,11 @@ impl ClientEngine {
                     telemetry.set_now_playing(None);
                 }
             }
-            let feedback_interval = if telemetry.packets_received.load(Ordering::Relaxed) == 0
+            let post_rebind_fast_retry =
+                rebind_fast_retry_until.is_some_and(|until| pass_now < until);
+            let feedback_interval = if pkts_rx_now == 0
                 || silence_blackout_now
+                || post_rebind_fast_retry
             {
                 Duration::from_millis(150)
             } else {
@@ -2077,6 +2122,7 @@ impl ClientEngine {
             let periodic_due = pass_now.saturating_duration_since(last_feedback) >= feedback_interval;
             if periodic_due
                 || forced_rebind_requested
+                || wake_keepalive_due
                 || retry_handoff_due
                 || usb_failover_triggered
                 || has_pending_outbound_commands(&telemetry)
@@ -2184,6 +2230,7 @@ impl ClientEngine {
                 fb.encode_signed(active_key.as_ref(), &mut fb_bytes);
 
                 observed_rebind_seq = current_rebind_seq;
+                observed_wake_rebind_seq = current_wake_rebind_seq;
                 let cached_wifi_fallback = *wifi_fallback_addr
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
@@ -2233,6 +2280,9 @@ impl ClientEngine {
                                     })
                                     .unwrap_or(true))));
                 if !rebind_due {
+                    if post_rebind_fast_retry && active_key.is_none() {
+                        let _ = socket.send_to(CONTROL_MAGIC_HELLO, config.server_addr);
+                    }
                     match socket.send_to(&fb_bytes, config.server_addr) {
                         Ok(_) => {
                             consecutive_send_route_errors = 0;
@@ -2357,6 +2407,8 @@ impl ClientEngine {
                             }
                             let _ = socket.send_to(&fb_bytes, config.server_addr);
                             pending_cap_probe_salt = Some(send_capability_probe(&socket, config.server_addr, active_key.as_ref()));
+                            rebind_fast_retry_until =
+                                Some(pass_now + Duration::from_millis(1200));
                             audioshare_protocol::diagnostics::warn(
                                 "client-rx",
                                 format!(
@@ -2667,6 +2719,7 @@ impl ClientEngine {
                         telemetry.protocol_mismatch.store(false, Ordering::Relaxed);
                         let pkt_now = Instant::now();
                         last_packet_instant = pkt_now;
+                        rebind_fast_retry_until = None;
                         latest_pass_now = pkt_now;
                         consecutive_send_route_errors = 0;
                         blackout_rebind_backoff.reset();

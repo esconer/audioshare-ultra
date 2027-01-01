@@ -974,6 +974,25 @@ fn test_trigger_socket_rebind_bumps_telemetry_counter() {
 }
 
 #[test]
+fn test_trigger_wake_socket_rebind_bumps_wake_counter_only() {
+    // Calling without an active client must never panic.
+    android_trigger_wake_socket_rebind();
+
+    let telemetry = ClientTelemetry::default();
+    let before_wake = telemetry.wake_rebind_seq.load(Ordering::Relaxed);
+    let before_force = telemetry.force_rebind_seq.load(Ordering::Relaxed);
+    telemetry.request_wake_socket_rebind();
+    assert_eq!(
+        telemetry.wake_rebind_seq.load(Ordering::Relaxed),
+        before_wake + 1
+    );
+    assert_eq!(
+        telemetry.force_rebind_seq.load(Ordering::Relaxed),
+        before_force
+    );
+}
+
+#[test]
 fn test_and01_pause_scanner_does_not_initialize_unstarted_scanner() {
     let slot: OnceLock<DiscoveryScanner> = OnceLock::new();
     set_scanner_paused_in(&slot, true);

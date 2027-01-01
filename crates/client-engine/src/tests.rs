@@ -8413,3 +8413,30 @@ fn non_bt_spike_boundary_parity_and_non_finite_ceiling_guard() {
     }
 }
 
+
+#[test]
+fn test_should_rebind_on_wake_gates_on_rx_staleness_and_dtx() {
+    use crate::should_rebind_on_wake;
+
+    // Active stream receiving packets must NOT tear down the live UDP socket on SCREEN_ON.
+    assert!(!should_rebind_on_wake(Duration::from_millis(5), false, 100));
+    assert!(!should_rebind_on_wake(Duration::from_millis(499), false, 100));
+
+    // Stale non-DTX stream (>= 500 ms without packets) MUST rebind immediately on wake.
+    assert!(should_rebind_on_wake(Duration::from_millis(500), false, 100));
+    assert!(should_rebind_on_wake(Duration::from_millis(2500), false, 100));
+
+    // Confirmed host DTX silence must NOT force a disruptive socket rebind.
+    assert!(!should_rebind_on_wake(Duration::from_secs(10), true, 100));
+
+    // Unconnected / zero-packet startup always allows wake rebind.
+    assert!(should_rebind_on_wake(Duration::from_millis(10), false, 0));
+
+    // Wake counter is independent from forced network-change counter.
+    let tel = ClientTelemetry::default();
+    assert_eq!(tel.wake_rebind_seq.load(Ordering::Relaxed), 0);
+    assert_eq!(tel.force_rebind_seq.load(Ordering::Relaxed), 0);
+    tel.request_wake_socket_rebind();
+    assert_eq!(tel.wake_rebind_seq.load(Ordering::Relaxed), 1);
+    assert_eq!(tel.force_rebind_seq.load(Ordering::Relaxed), 0);
+}

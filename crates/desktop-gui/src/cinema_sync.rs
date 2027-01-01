@@ -82,10 +82,18 @@ pub(crate) fn build_lipsync_snapshot(
     // Measure non-BT downstream delay before detecting Wi-Fi scan shield so
     // Bluetooth A2DP latency (145-220 ms) never permanently latches
     // `scan_shield_active = true`.
+    let per_client_non_bt = telemetry
+        .max_client_non_bt_downstream_delay_ms
+        .load(Ordering::Relaxed);
     let downstream_non_bt = raw_downstream_ms.saturating_sub(bt_delay_ms);
-    let scan_shield_active = downstream_non_bt >= 120;
+    let scan_shield_active = per_client_non_bt.max(downstream_non_bt) >= 120;
 
-    let packet_ms = ((telemetry.tx_packet_interval_us.load(Ordering::Relaxed) + 500) / 1000) as u16;
+    let packet_ms = ((telemetry
+        .tx_packet_interval_us
+        .load(Ordering::Relaxed)
+        .saturating_add(500)
+        / 1000)
+        .min(u16::MAX as u32)) as u16;
     // Prefer the smoothed capture-ring EMA when available so OS capture
     // callback sawtooth jitter does not reset lip-sync hysteresis hold timers.
     let cap_us = {
@@ -96,7 +104,7 @@ pub(crate) fn build_lipsync_snapshot(
             telemetry.capture_buffer_us.load(Ordering::Relaxed)
         }
     };
-    let cap_ms = (((cap_us + 500) / 1000) as u16).min(30);
+    let cap_ms = (cap_us.saturating_add(500) / 1000).min(30) as u16;
     let codec_ms = if telemetry.active_codec_mode.load(Ordering::Relaxed)
         == audioshare_protocol::wire::CodecMode::OpusRld as u8
     {
@@ -104,8 +112,12 @@ pub(crate) fn build_lipsync_snapshot(
     } else {
         0
     };
-    let net_rtt_half_ms =
-        (((telemetry.max_client_rtt_us.load(Ordering::Relaxed) + 1000) / 2000) as u16).min(125);
+    let net_rtt_half_ms = (telemetry
+        .max_client_rtt_us
+        .load(Ordering::Relaxed)
+        .saturating_add(1000)
+        / 2000)
+        .min(125) as u16;
 
     // Report measured non-BT downstream delay plus the 10 ms baseline FIFO margin
     // (without any unbacked Cinema floor clamp) so clean Wi-Fi stays synced and
@@ -505,17 +517,18 @@ fn query_vlc_audiodelay_ms_http(port: u16, password: &str) -> Option<Option<i32>
     let creds = format!(":{effective_pass}");
     let auth_header = format!("Authorization: Basic {}\r\n", base64_encode(creds.as_bytes()));
     let req = format!(
-        "GET /requests/status.xml HTTP/1.1\r\n\
+        "GET /requests/status.xml HTTP/1.0\r\n\
          Host: 127.0.0.1:{port}\r\n\
          {auth_header}\
          Connection: close\r\n\r\n"
     );
     stream.write_all(req.as_bytes()).ok()?;
 
+    const MAX_STATUS_XML_BYTES: usize = 32_768;
     let mut resp = Vec::with_capacity(2048);
     let mut chunk = [0u8; 1024];
     let deadline = std::time::Instant::now() + VLC_IO_TIMEOUT;
-    while resp.len() < 8192 {
+    while resp.len() < MAX_STATUS_XML_BYTES {
         let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
             break;
         };
@@ -526,9 +539,11 @@ fn query_vlc_audiodelay_ms_http(port: u16, password: &str) -> Option<Option<i32>
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
-                let take = n.min(8192 - resp.len());
+                let prev_len = resp.len();
+                let take = n.min(MAX_STATUS_XML_BYTES - prev_len);
                 resp.extend_from_slice(&chunk[..take]);
-                if resp.windows(13).any(|w| w == b"</audiodelay>") {
+                let scan_start = prev_len.saturating_sub(12);
+                if resp[scan_start..].windows(13).any(|w| w == b"</audiodelay>") {
                     break;
                 }
             }
@@ -684,10 +699,14 @@ impl VlcHttpBridge {
                                         None => {
                                             connected_bg.store(false, Ordering::Relaxed);
                                         }
+                                        Some(None) => {
+                                            // Response was HTTP 200 without `<audiodelay>` (e.g., truncated
+                                            // metadata > 32 KB or idle state) — do not spam clock resets.
+                                        }
                                         Some(Some(vlc_ms)) if (vlc_ms - ms).abs() <= 3 => {
                                             // Already in sync — do not disturb VLC's audio clock.
                                         }
-                                        Some(_) => {
+                                        Some(Some(_)) => {
                                             let ok =
                                                 send_vlc_audiodelay_http(port, &current_pass, ms);
                                             connected_bg.store(ok, Ordering::Relaxed);
@@ -1307,5 +1326,47 @@ mod tests {
         assert!(reqs[1].contains("command=audiodelay&val=0.000"));
         assert!(reqs[2].contains("command=audiodelay&val=-0.200"));
         assert!(reqs[3].contains("command=audiodelay&val=0.000"));
+    }
+
+    #[test]
+    fn test_build_lipsync_snapshot_mixed_fleet_non_bt_arms_scan_shield() {
+        let tel = HostTelemetry::default();
+        tel.max_client_bt_delay_ms.store(140, Ordering::Relaxed);
+        tel.max_client_downstream_delay_ms.store(150, Ordering::Relaxed);
+        tel.max_client_non_bt_downstream_delay_ms
+            .store(150, Ordering::Relaxed);
+
+        let snap = build_lipsync_snapshot(&tel, 2, 0, true);
+        assert!(snap.bt_active);
+        assert!(
+            snap.scan_shield_active,
+            "per-client non-BT delay >= 120 ms must arm scan_shield_active even when a BT peer is connected"
+        );
+    }
+
+    #[test]
+    fn test_query_vlc_audiodelay_reads_past_8kb_metadata() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                let padding = "x".repeat(10_000);
+                let body = format!(
+                    "<root><information>{padding}</information><audiodelay>-0.085</audiodelay></root>"
+                );
+                let resp = format!(
+                    "HTTP/1.0 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let parsed = query_vlc_audiodelay_ms_http(port, "audioshare");
+        srv.join().expect("server thread");
+        assert_eq!(parsed, Some(Some(-85)));
     }
 }

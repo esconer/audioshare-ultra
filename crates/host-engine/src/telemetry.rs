@@ -534,6 +534,9 @@ pub struct HostTelemetry {
     pub max_client_bt_delay_ms: AtomicU16,
     /// Max fixed downstream delay (BT or measured DAC) for multi-device sync.
     pub max_client_downstream_delay_ms: AtomicU16,
+    /// Worst active unmuted client's non-Bluetooth downstream delay (ms),
+    /// computed per client so mixed BT + non-BT sessions never mask scan-shield.
+    pub max_client_non_bt_downstream_delay_ms: AtomicU16,
     /// Signed consecutive-tick hysteresis streak for `max_client_downstream_delay_ms`.
     pub max_client_downstream_hyst_streak: AtomicI8,
     pub hotplug_rebinds: AtomicU16,
@@ -626,6 +629,7 @@ impl Default for HostTelemetry {
             active_clients_count: AtomicU8::new(0),
             max_client_bt_delay_ms: AtomicU16::new(0),
             max_client_downstream_delay_ms: AtomicU16::new(0),
+            max_client_non_bt_downstream_delay_ms: AtomicU16::new(0),
             max_client_downstream_hyst_streak: AtomicI8::new(0),
             hotplug_rebinds: AtomicU16::new(0),
             trigger_sonar_ping: AtomicBool::new(false),

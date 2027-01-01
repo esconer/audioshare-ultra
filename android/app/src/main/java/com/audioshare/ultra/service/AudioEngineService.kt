@@ -463,6 +463,9 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         external fun nativeTriggerSocketRebind()
 
         @JvmStatic
+        external fun nativeTriggerWakeSocketRebind()
+
+        @JvmStatic
         external fun nativeSendMediaCommand(cmdCode: Int)
 
         /** Map persisted `quality_mode` preference (0..4) to wire command (1..5). */
@@ -819,8 +822,8 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             lastWakeRebindElapsedMs = nowMs
             updateIdleDtxPowerState(false)
             runCatching {
-                nativeLogEvent(1, "net-roam", "Wake/Doze exit ($action) — triggering socket rebind")
-                nativeTriggerSocketRebind()
+                nativeLogEvent(1, "net-roam", "Wake/Doze exit ($action) — checking socket freshness")
+                nativeTriggerWakeSocketRebind()
             }
         }
     }

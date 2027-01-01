@@ -749,6 +749,7 @@ impl HostEngine {
             active_clients_count: AtomicU8::new(initial_targets.len().min(u8::MAX as usize) as u8),
             max_client_bt_delay_ms: AtomicU16::new(0),
             max_client_downstream_delay_ms: AtomicU16::new(0),
+            max_client_non_bt_downstream_delay_ms: AtomicU16::new(0),
             max_client_downstream_hyst_streak: AtomicI8::new(0),
             hotplug_rebinds: AtomicU16::new(0),
             trigger_sonar_ping: AtomicBool::new(false),
@@ -1049,6 +1050,7 @@ impl HostEngine {
         let now = Instant::now();
         let mut max_bt = 0u16;
         let mut max_downstream = 0u16;
+        let mut max_non_bt_downstream = 0u16;
         let mut max_true_loss = 0u16;
         let mut max_late_drop = 0u16;
         let mut max_jitter_p95 = 0u16;
@@ -1060,6 +1062,8 @@ impl HostEngine {
             }
             max_bt = max_bt.max(c.bluetooth_delay_ms);
             max_downstream = max_downstream.max(c.bluetooth_delay_ms.max(c.hardware_delay_ms));
+            max_non_bt_downstream =
+                max_non_bt_downstream.max(c.hardware_delay_ms.saturating_sub(c.bluetooth_delay_ms));
             if now.saturating_duration_since(c.last_seen) < Duration::from_secs(3) {
                 any_fresh = true;
                 max_true_loss = max_true_loss.max(c.true_loss_permille);
@@ -1072,6 +1076,9 @@ impl HostEngine {
             .max_client_bt_delay_ms
             .store(max_bt, Ordering::Relaxed);
         telemetry.update_max_client_downstream_delay_ms(max_downstream);
+        telemetry
+            .max_client_non_bt_downstream_delay_ms
+            .store(max_non_bt_downstream, Ordering::Relaxed);
         telemetry
             .max_client_true_loss_permille
             .store(max_true_loss, Ordering::Relaxed);
@@ -1174,6 +1181,7 @@ impl HostEngine {
         let mut any_gaming_lock = false;
         let mut max_bt = 0u16;
         let mut max_downstream = 0u16;
+        let mut max_non_bt_downstream = 0u16;
         let mut max_true_loss = 0u16;
         let mut max_late_drop = 0u16;
         let mut max_jitter_p95 = 0u16;
@@ -1198,6 +1206,8 @@ impl HostEngine {
 
             max_bt = max_bt.max(c.bluetooth_delay_ms);
             max_downstream = max_downstream.max(c.bluetooth_delay_ms.max(c.hardware_delay_ms));
+            max_non_bt_downstream =
+                max_non_bt_downstream.max(c.hardware_delay_ms.saturating_sub(c.bluetooth_delay_ms));
 
             match classify_peer_transport_tier(c) {
                 TxTransportTier::CleanWired => cached_clean_wired_targets.push(c.addr),
@@ -1228,6 +1238,9 @@ impl HostEngine {
             .max_client_bt_delay_ms
             .store(max_bt, Ordering::Relaxed);
         telemetry.update_max_client_downstream_delay_ms(max_downstream);
+        telemetry
+            .max_client_non_bt_downstream_delay_ms
+            .store(max_non_bt_downstream, Ordering::Relaxed);
         telemetry
             .max_client_true_loss_permille
             .store(max_true_loss, Ordering::Relaxed);

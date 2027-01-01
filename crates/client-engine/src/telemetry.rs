@@ -743,6 +743,9 @@ pub struct ClientTelemetry {
     /// Android's `NetworkCallback`) to trigger an immediate (<50 ms) UDP socket
     /// rebind instead of waiting for the 3 s silence blackout timer.
     pub force_rebind_seq: AtomicU32,
+    /// Monotonic counter bumped on screen wake / Doze exit; the RX loop
+    /// only rebinds the UDP socket if inbound traffic is actually stale.
+    pub wake_rebind_seq: AtomicU32,
     /// Android: `true` keeps the shared mixer + OEM post-processing path
     /// (Dolby/Atmos/system EQ); `false` selects the raw low-latency path.
     pub enable_dolby_effects: AtomicBool,
@@ -858,6 +861,7 @@ impl ClientTelemetry {
             latency_preset: AtomicU8::new(0),
             host_synced_state_packed: AtomicU64::new(0),
             force_rebind_seq: AtomicU32::new(0),
+            wake_rebind_seq: AtomicU32::new(0),
             enable_dolby_effects: AtomicBool::new(false),
             reclaim_exclusive_mmap: AtomicBool::new(false),
             downstream_bt_delay_ms: AtomicU16::new(0),
@@ -1037,6 +1041,14 @@ impl ClientTelemetry {
     /// `NetworkCallback`).
     pub fn request_socket_rebind(&self) {
         self.force_rebind_seq.fetch_add(1, Ordering::Release);
+    }
+
+    /// Signal a screen-wake / Doze-exit freshness check. Unlike
+    /// [`Self::request_socket_rebind`], the RX loop keeps the existing UDP
+    /// socket when packets are actively arriving and only rebinds if traffic
+    /// has stalled (`>= 500 ms` without DTX silence or zero packets received).
+    pub fn request_wake_socket_rebind(&self) {
+        self.wake_rebind_seq.fetch_add(1, Ordering::Release);
     }
 
     /// Measured p95 active audio-refill quantum work duration in microseconds

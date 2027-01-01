@@ -7245,3 +7245,62 @@ fn test_client_rtt_and_capture_buffer_ema_helpers() {
         "expected smoothed sawtooth around 10 ms, got {ema} us"
     );
 }
+
+#[test]
+fn test_mixed_bt_and_non_bt_clients_preserve_per_client_non_bt_downstream_max() {
+    use audioshare_protocol::wire::FeedbackReplayWindow;
+
+    let make_client = |addr: &str, bt_ms: u16, hw_ms: u16| -> ConnectedClient {
+        ConnectedClient {
+            addr: addr.parse().unwrap(),
+            last_seen: Instant::now(),
+            fec_rate_permille: 0,
+            is_usb: false,
+            muted: false,
+            true_loss_permille: 0,
+            late_drop_permille: 0,
+            jitter_p95_us: 0,
+            owd_gradient_ms_x10: 0,
+            bluetooth_delay_ms: bt_ms,
+            hardware_delay_ms: hw_ms,
+            client_volume: 100,
+            gaming_lock: false,
+            feedback_window: FeedbackReplayWindow::default(),
+            consecutive_send_errors: 0,
+            negotiated_caps: 0,
+        }
+    };
+
+    let mut map: HashMap<SocketAddr, ConnectedClient> = HashMap::new();
+    let non_bt = make_client("192.168.1.10:50001", 0, 150);
+    let bt = make_client("192.168.1.11:50002", 140, 140);
+    map.insert(non_bt.addr, non_bt);
+    map.insert(bt.addr, bt);
+
+    let ref_tel = HostTelemetry::default();
+    HostEngine::refresh_client_delay_telemetry(&map, &ref_tel);
+    assert_eq!(ref_tel.max_client_bt_delay_ms.load(Ordering::Relaxed), 140);
+    assert_eq!(
+        ref_tel.max_client_non_bt_downstream_delay_ms.load(Ordering::Relaxed),
+        150
+    );
+
+    let fused_tel = HostTelemetry::default();
+    let mut targets = Vec::new();
+    let mut all_usb = false;
+    let mut clean = Vec::new();
+    let mut wireless = Vec::new();
+    let _ = HostEngine::sync_targets_and_telemetry(
+        &map,
+        &fused_tel,
+        &mut targets,
+        &mut all_usb,
+        &mut clean,
+        &mut wireless,
+        None,
+    );
+    assert_eq!(
+        fused_tel.max_client_non_bt_downstream_delay_ms.load(Ordering::Relaxed),
+        150
+    );
+}
