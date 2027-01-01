@@ -1595,7 +1595,7 @@ impl HostTxState {
         is_usb: bool,
         bt_active: bool,
         now: Instant,
-    ) -> (ActiveTxCodec, usize) {
+    ) -> (ActiveTxCodec, usize, bool) {
         let profile = config.codec.as_profile();
         let selected_kbps = match config.codec {
             CodecChoice::Vbr(k) | CodecChoice::OpusRld(k) => k,
@@ -1629,6 +1629,12 @@ impl HostTxState {
             cand_sf = 4;
             cand_kbps = selected_kbps.clamp(SMART_AUTO_OPUS_FLOOR_KBPS, 224);
         }
+        let jitter_forced_lossless_exit = profile == QualityProfile::SmartAuto
+            && !is_usb
+            && !(raw_gaming_lock && !bt_active)
+            && !bt_active
+            && self.high_loss_gate.is_jitter_armed()
+            && cand_sf < 4;
         if profile == QualityProfile::SmartAuto
             && !is_usb
             && !(raw_gaming_lock && !bt_active)
@@ -1673,7 +1679,7 @@ impl HostTxState {
                 _ => ActiveTxCodec::OpusRld(cand_kbps),
             },
         };
-        (codec, cand_sf.clamp(1, 4))
+        (codec, cand_sf.clamp(1, 4), jitter_forced_lossless_exit)
     }
 }
 
@@ -2629,7 +2635,7 @@ pub fn run_sim(config: &SimConfig) -> SimOutcome {
                 }
             }
 
-            let (active_tx_codec, subframes_per_pkt) =
+            let (active_tx_codec, subframes_per_pkt, jitter_forced_lossless_exit) =
                 if let Some(toggle_ms) = config.forced_codec_toggle_ms {
                     let phase = ((t_ms / toggle_ms.max(25.0)).floor() as u64) % 2;
                     let codec = if phase == 0 {
@@ -2637,7 +2643,7 @@ pub fn run_sim(config: &SimConfig) -> SimOutcome {
                     } else {
                         ActiveTxCodec::OpusRld(192)
                     };
-                    (codec, config.subframes_per_pkt.max(1) as usize)
+                    (codec, config.subframes_per_pkt.max(1) as usize, false)
                 } else {
                     host.resolve_tx_codec(config, is_usb, bt_active, now)
                 };
@@ -2663,9 +2669,10 @@ pub fn run_sim(config: &SimConfig) -> SimOutcome {
                 }
                 if can_send {
                     if config.codec == CodecChoice::SmartAuto && !is_usb {
-                        let tripped_lockout = host.probe_gate.observe_tx_mode(
+                        let tripped_lockout = host.probe_gate.observe_tx_mode_with_jitter(
                             active_tx_codec.wire_mode(),
                             host.loss_governor.value(),
+                            jitter_forced_lossless_exit,
                             now,
                         );
                         if tripped_lockout && !host.was_locked_out {

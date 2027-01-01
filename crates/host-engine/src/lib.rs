@@ -4592,6 +4592,21 @@ pub mod sim_internals {
             self.0.observe_tx_mode(codec_mode, worst_loss_permille, now)
         }
 
+        pub fn observe_tx_mode_with_jitter(
+            &mut self,
+            codec_mode: CodecMode,
+            worst_loss_permille: u16,
+            jitter_forced_lossless_exit: bool,
+            now: Instant,
+        ) -> bool {
+            self.0.observe_tx_mode_with_jitter(
+                codec_mode,
+                worst_loss_permille,
+                jitter_forced_lossless_exit,
+                now,
+            )
+        }
+
         #[inline]
         pub fn should_suppress_pair_fec(&self) -> bool {
             self.0.should_suppress_pair_fec()

@@ -152,7 +152,7 @@ where
     // `HostEngine::evict_same_ip_stale_ports` to replace the old port without
     // evicting the client or resetting host governors.
     // Skip BYE when departing from a USB ADB loopback bridge (dead tunnel).
-    if staged_handoff_target.is_some() {
+    if staged_handoff_target.is_some_and(|target| target != *effective_server_addr) {
         if let Some(old_sock) = departing_socket {
             if !(*usb_link && effective_server_addr.ip().is_loopback()) {
                 if let Some(key) = active_key {
@@ -834,6 +834,28 @@ mod r2_t01_tests {
         assert!(
             host_sock.recv_from(&mut buf).is_err(),
             "same-target Wi-Fi rebind (staged_handoff_target=None) must not send ASULBYE1"
+        );
+
+        // Passing Some(host_addr) matching effective_server_addr must also skip BYE.
+        execute_udp_rebind(
+            Some(&old_sock),
+            Some(host_addr),
+            &mut cfg_addr,
+            &mut eff_addr,
+            &active_addr,
+            &mut usb_link,
+            &mut cfg_floor,
+            2,
+            &mut init_floor,
+            &mut cur_target,
+            None,
+            2,
+            |_| Ok(()),
+        )
+        .expect("same-target Some rebind succeeds");
+        assert!(
+            host_sock.recv_from(&mut buf).is_err(),
+            "same-target rebind (staged_handoff_target=Some(effective_server_addr)) must not send ASULBYE1"
         );
     }
 }

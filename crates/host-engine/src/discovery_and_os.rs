@@ -3708,15 +3708,13 @@ impl VirtualSpeakerAndRadioGuard {
         }
         #[cfg(target_os = "linux")]
         {
-            let now = Instant::now();
             if should_skip_activate_retry(
                 self.last_activate_attempt,
-                now,
+                Instant::now(),
                 VIRTUAL_SPEAKER_ACTIVATE_RETRY_COOLDOWN,
             ) {
                 return;
             }
-            self.last_activate_attempt = Some(now);
             // Re-snapshot the user's current default sink/source right before
             // switching so plugging in headphones between Start and client
             // connect restores the headphones on disconnect rather than stale speakers.
@@ -3735,6 +3733,9 @@ impl VirtualSpeakerAndRadioGuard {
                 } else if let Some(ref sink) = self.prev_default_sink {
                     let _ = pactl_set_default("sink", sink);
                 }
+            }
+            if !self.active {
+                self.last_activate_attempt = Some(Instant::now());
             }
         }
         #[cfg(target_os = "windows")]

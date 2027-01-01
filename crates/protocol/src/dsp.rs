@@ -2958,10 +2958,12 @@ impl BurstDecouplerRing {
             return;
         }
         let _guard = ActiveFlagGuard(&self.consumer_active.0);
+        // Clear `discard_pending` before reading `write_idx` so a concurrent
+        // `request_clear()` publishing a newer `discard_until` is never dropped.
+        let _ = self.discard_pending.0.swap(false, Ordering::AcqRel);
         let w = self.write_idx.0.load(Ordering::Acquire);
         self.read_idx.0.store(w, Ordering::Release);
         self.needs_recovery_fade.0.store(false, Ordering::Relaxed);
-        self.discard_pending.0.store(false, Ordering::Relaxed);
     }
 
     /// SPSC-safe clear request from the producer thread while an active audio

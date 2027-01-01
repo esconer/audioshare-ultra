@@ -519,6 +519,9 @@ export async function loadReleasesHybrid(
   onUpdate: (snapshot: ReleasesSnapshot) => void,
   signal?: AbortSignal
 ): Promise<void> {
+  if (signal?.aborted) {
+    return;
+  }
   let current = fallback;
   let bakedGeneratedAt = 0;
 
@@ -546,6 +549,9 @@ export async function loadReleasesHybrid(
               0
             );
           }
+          if (signal?.aborted) {
+            return;
+          }
           current = mergeReleases(baked, fallback);
           onUpdate({
             generatedAt:
@@ -565,6 +571,10 @@ export async function loadReleasesHybrid(
     }
   }
 
+  if (signal?.aborted) {
+    return;
+  }
+
   // 2. Skip live GitHub REST API on local/file hosts
   if (isLocalDevHost()) {
     return;
@@ -576,6 +586,9 @@ export async function loadReleasesHybrid(
     cached = readCache();
     const cacheIsFresher = cached !== null && (bakedGeneratedAt === 0 || cached.fetchedAt > bakedGeneratedAt);
     if (cached && cached.releases.length > 0 && cacheIsFresher) {
+      if (signal?.aborted) {
+        return;
+      }
       current = enrichAuthoritativeReleases(cached.releases, current);
       onUpdate({
         generatedAt: new Date(cached.fetchedAt).toISOString(),

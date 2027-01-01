@@ -629,5 +629,73 @@ describe("asset filename validation and safe shell command resolution", () => {
     expect(isSafeAssetFilename("-rf-x86_64.AppImage")).toBe(false);
     expect(isSafeAssetFilename("--flag.apk")).toBe(false);
   });
+
+  it("exits early without calling fetch or onUpdate on pre-aborted and mid-flight AbortSignal", async () => {
+    const prevLocation = (globalThis as { location?: unknown }).location;
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const prevStorage = (globalThis as { localStorage?: unknown }).localStorage;
+    const origFetch = globalThis.fetch;
+    let fetchCalls = 0;
+    let updateCalls = 0;
+    (globalThis as { location?: unknown }).location = {
+      protocol: "https:",
+      hostname: "esconer.github.io",
+    };
+    (globalThis as { window?: unknown }).window = {
+      setTimeout: globalThis.setTimeout.bind(globalThis),
+      clearTimeout: globalThis.clearTimeout.bind(globalThis),
+    };
+    (globalThis as { localStorage?: unknown }).localStorage = {
+      getItem: () => null,
+      setItem: () => {},
+      removeItem: () => {},
+    };
+    try {
+      // Case 1: pre-aborted signal skips both baked and live fetch.
+      globalThis.fetch = (async () => {
+        fetchCalls += 1;
+        throw new Error("should not fetch when already aborted");
+      }) as typeof fetch;
+      const preAborted = new AbortController();
+      preAborted.abort();
+      await loadReleasesHybrid(
+        [mkRelease({ tagName: "v1.2.0" })],
+        () => {
+          updateCalls += 1;
+        },
+        preAborted.signal
+      );
+      expect(fetchCalls).toBe(0);
+      expect(updateCalls).toBe(0);
+
+      // Case 2: mid-flight abort during ./releases.json stops before onUpdate and live API fetch.
+      const midFlight = new AbortController();
+      globalThis.fetch = (async () => {
+        fetchCalls += 1;
+        midFlight.abort();
+        return new Response(
+          JSON.stringify({
+            generatedAt: "2026-12-22T00:00:00Z",
+            releases: [mkRelease({ tagName: "v1.2.0" })],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }) as typeof fetch;
+      await loadReleasesHybrid(
+        [mkRelease({ tagName: "v1.1.0" })],
+        () => {
+          updateCalls += 1;
+        },
+        midFlight.signal
+      );
+      expect(fetchCalls).toBe(1);
+      expect(updateCalls).toBe(0);
+    } finally {
+      (globalThis as { location?: unknown }).location = prevLocation;
+      (globalThis as { window?: unknown }).window = prevWindow;
+      (globalThis as { localStorage?: unknown }).localStorage = prevStorage;
+      globalThis.fetch = origFetch;
+    }
+  });
 });
 

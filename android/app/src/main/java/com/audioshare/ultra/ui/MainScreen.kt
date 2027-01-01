@@ -454,7 +454,21 @@ private fun MainScreenContent(
                 context.startService(intent)
             }
         }.onFailure { err ->
-            vm.update { it.copy(awaitingConnectResult = false) }
+            vm.update {
+                it.copy(
+                    hostAddress = snapBefore.hostAddress,
+                    pinCode = snapBefore.pinCode,
+                    selectedTab = snapBefore.selectedTab,
+                    awaitingConnectResult = snapBefore.awaitingConnectResult,
+                    connectAttemptId = snapBefore.connectAttemptId,
+                    lastHandledAuthFailures = snapBefore.lastHandledAuthFailures,
+                    manualAuthError = snapBefore.manualAuthError,
+                    manualAuthInfo = snapBefore.manualAuthInfo,
+                    pendingAuthFailureAbort = snapBefore.pendingAuthFailureAbort,
+                    manualPinTargetOnly = snapBefore.manualPinTargetOnly,
+                    protocolMismatchDismissed = snapBefore.protocolMismatchDismissed
+                )
+            }
             scope.launch {
                 snackbarHostState.showSnackbar(
                     "Unable to start audio service: ${err.message ?: err.javaClass.simpleName}"

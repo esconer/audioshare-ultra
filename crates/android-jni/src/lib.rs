@@ -891,7 +891,7 @@ pub mod android_native {
                 .is_err()
             {
                 let _ = env.exception_clear();
-                return;
+                break;
             }
             let guard = GLOBAL_PHONE_MIC_TX.read().unwrap_or_else(|e| e.into_inner());
             let Some(ref tx) = *guard else { return };

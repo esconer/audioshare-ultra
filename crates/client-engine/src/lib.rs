@@ -1665,6 +1665,7 @@ impl ClientEngine {
                         &mut trace_tracker,
                     );
                     if rx.finish_output_reopen() {
+                        let mut drained_from_server = false;
                         for _ in 0..512 {
                             let Ok((len, src_addr)) = socket.recv_from(&mut recv_buf) else {
                                 break;
@@ -1672,9 +1673,10 @@ impl ClientEngine {
                             if src_addr != effective_server_addr {
                                 continue;
                             }
-                            // Preserve control packets (`ASULHST3`, `ASULCAP1`) that
+                            // Preserve control packets (`ASULHST3`, `ASULMET1`, `ASULCAP1`) that
                             // arrived during the audio output reopen window while
-                            // discarding stale audio frames.
+                            // discarding stale audio frames. Match the main RX loop: only
+                            // verified, non-stale audio/heartbeat frames refresh liveness.
                             if len == HOST_STATE_LEN && &recv_buf[..8] == HOST_STATE_MAGIC {
                                 match HostStatePacket::decode_verified(
                                     &recv_buf[..len],
@@ -1749,9 +1751,34 @@ impl ClientEngine {
                                         preferred_rx_suite = CipherSuite::ChaCha20Poly1305;
                                     }
                                 }
+                            } else if len >= 8
+                                && (&recv_buf[..8] == CONTROL_MAGIC_HELLO
+                                    || &recv_buf[..8] == CONTROL_FEEDBACK_MAGIC)
+                            {
+                                continue;
+                            } else {
+                                let aes_negotiated = (negotiated_caps & CAP_CIPHER_AES128_GCM) != 0;
+                                if let Ok(parsed) = parse_and_decrypt_negotiated(
+                                    &mut recv_buf[..len],
+                                    active_key_pair.as_ref(),
+                                    aes_negotiated,
+                                    &mut preferred_rx_suite,
+                                ) {
+                                    if !is_stale_silence_heartbeat(
+                                        parsed.header.mode,
+                                        was_initialized,
+                                        telemetry.server_dtx_silent.load(Ordering::Relaxed),
+                                        parsed.header.sequence,
+                                        rx.latest_rx_seq,
+                                    ) {
+                                        drained_from_server = true;
+                                    }
+                                }
                             }
                         }
-                        last_packet_instant = Instant::now();
+                        if drained_from_server {
+                            last_packet_instant = Instant::now();
+                        }
                     }
                 }};
             }
