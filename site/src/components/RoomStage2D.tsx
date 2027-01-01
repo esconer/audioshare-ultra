@@ -135,7 +135,11 @@ export function RoomStage2D(props: RoomStage2DProps) {
             aria-valuetext={`${angleDeg()} degrees, ${distMeters()} meters`}
             class="cursor-grab active:cursor-grabbing focus:outline-none"
             onPointerDown={(e) => {
-              e.currentTarget.setPointerCapture(e.pointerId);
+              try {
+                e.currentTarget.setPointerCapture(e.pointerId);
+              } catch {
+                // Ignore synthetic or non-capturable pointers.
+              }
               setDragging(true);
             }}
             onPointerCancel={() => setDragging(false)}

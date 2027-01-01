@@ -3563,16 +3563,10 @@ fn pactl_set_default(kind: &str, value: &str) -> bool {
 /// True when a PulseAudio sink with this exact name is already registered.
 #[cfg(target_os = "linux")]
 pub(crate) fn pactl_sink_exists(name: &str) -> bool {
-    let Ok(output) = pactl_command()
-        .args(["list", "short", "sinks"])
-        .output()
-    else {
+    let Some(stdout) = pactl_stdout_trimmed(&["list", "short", "sinks"]) else {
         return false;
     };
-    if !output.status.success() {
-        return false;
-    }
-    String::from_utf8_lossy(&output.stdout)
+    stdout
         .lines()
         .any(|line| line.split_whitespace().nth(1) == Some(name))
 }
@@ -3913,7 +3907,7 @@ impl VirtualSpeakerAndRadioGuard {
     pub fn unload_detached_virtual_speaker_module(module_id: Option<String>) {
         #[cfg(target_os = "linux")]
         if let Some(id) = module_id {
-            let _ = pactl_command().args(["unload-module", &id]).output();
+            let _ = pactl_run(&["unload-module", &id]);
         }
         #[cfg(not(target_os = "linux"))]
         let _ = module_id;
@@ -3949,7 +3943,7 @@ impl Drop for VirtualSpeakerAndRadioGuard {
             if crate::app_routing::has_isolated_linux_apps() {
                 crate::app_routing::restore_created_sink_module_id(id);
             } else {
-                let _ = pactl_command().args(["unload-module", &id]).output();
+                let _ = pactl_run(&["unload-module", &id]);
             }
         }
 

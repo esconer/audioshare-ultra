@@ -359,6 +359,7 @@ export function isSafeAssetFilename(name: string): boolean {
     name.length <= 200 &&
     name !== "." &&
     name !== ".." &&
+    !name.startsWith("-") &&
     !name.includes("..") &&
     SAFE_ASSET_FILENAME_RE.test(name)
   );
@@ -523,8 +524,12 @@ export async function loadReleasesHybrid(
 
   // 1. Try build-time baked ./releases.json (0 external API calls, works offline on Pages)
   if (!isLocalDevHost() || (typeof location !== "undefined" && location.protocol.startsWith("http"))) {
+    const bakedController = new AbortController();
+    const bakedTimer = globalThis.setTimeout(() => bakedController.abort(), 4500);
+    const forwardBakedAbort = () => bakedController.abort();
+    signal?.addEventListener("abort", forwardBakedAbort, { once: true });
     try {
-      const res = await fetch("./releases.json", { signal });
+      const res = await fetch("./releases.json", { signal: bakedController.signal });
       if (res.ok) {
         const rawJson = (await res.json()) as unknown;
         if (rawJson && typeof rawJson === "object" && !Array.isArray(rawJson)) {
@@ -554,6 +559,9 @@ export async function loadReleasesHybrid(
       }
     } catch {
       // baked snapshot optional in local dev
+    } finally {
+      globalThis.clearTimeout(bakedTimer);
+      signal?.removeEventListener("abort", forwardBakedAbort);
     }
   }
 

@@ -346,6 +346,7 @@ jobs:
           AUDIOSHARE_KEY_ALIAS: ${{ secrets.AUDIOSHARE_KEY_ALIAS }}
           AUDIOSHARE_KEY_PASSWORD: ${{ secrets.AUDIOSHARE_KEY_PASSWORD }}
         run: |
+          trap 'rm -f "$RUNNER_TEMP/release.keystore"' EXIT
           if [ -n "$AUDIOSHARE_KEYSTORE_BASE64" ]; then
             echo "$AUDIOSHARE_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
             export AUDIOSHARE_KEYSTORE_PATH="$RUNNER_TEMP/release.keystore"

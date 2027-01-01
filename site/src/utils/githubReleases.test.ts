@@ -626,6 +626,8 @@ describe("asset filename validation and safe shell command resolution", () => {
       false
     );
     expect(injected).toEqual([]);
+    expect(isSafeAssetFilename("-rf-x86_64.AppImage")).toBe(false);
+    expect(isSafeAssetFilename("--flag.apk")).toBe(false);
   });
 });
 

@@ -504,7 +504,7 @@ private fun MainScreenContent(
             if (res.isSuccess) {
                 if (wolHost.lastIp.isNotBlank()) {
                     val cur = vm.uiState.value
-                    if (!cur.isStreaming && !cur.awaitingConnectResult) {
+                    if (!cur.isConnected && !cur.awaitingConnectResult) {
                         val resolvedAddr = resolveWolTargetAddress(cur.hostAddress, wolHost.lastIp)
                         val targetPin = HostPinStore.getPin(prefs, resolvedAddr)
                         vm.update { it.copy(hostAddress = resolvedAddr, pinCode = targetPin) }
