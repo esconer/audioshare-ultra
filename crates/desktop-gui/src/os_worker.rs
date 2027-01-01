@@ -191,7 +191,9 @@ impl AudioShareApp {
         self.update_check_in_flight = true;
         self.update_status = UpdateUiStatus::Checking;
         if let Some(prev) = self.update_check_handle.take() {
-            let _ = prev.join();
+            if prev.is_finished() {
+                let _ = prev.join();
+            }
         }
         let tx = self.bg_task_tx.clone();
         let ctx_clone = ctx.clone();
@@ -567,6 +569,7 @@ impl AudioShareApp {
 
     /// Re-applies the latest UI DSP and PIN/session-key state unconditionally
     /// to a `PhoneMicReceiver` returned from a background worker.
+    #[cfg(test)]
     pub(crate) fn sync_phone_mic_runtime_state(&self, rx: &impl PhoneMicRuntimeTarget) {
         self.sync_phone_mic_runtime_state_if_needed(rx, false);
     }
