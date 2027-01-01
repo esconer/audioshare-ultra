@@ -1152,6 +1152,28 @@ impl HostEngine {
         entry.consecutive_send_errors = 0;
     }
 
+    /// Recompute `telemetry.max_client_rtt_us` across unmuted clients heard
+    /// within the last 3 s so stale/expired peers cannot inflate lip-sync RTT/2.
+    #[inline]
+    pub(crate) fn recompute_max_client_rtt_us(
+        map: &HashMap<SocketAddr, ConnectedClient>,
+        client_rtt_us: &HashMap<SocketAddr, u32>,
+        telemetry: &HostTelemetry,
+        now: Instant,
+    ) {
+        let max_rtt_us = map
+            .values()
+            .filter(|c| {
+                !c.muted && now.saturating_duration_since(c.last_seen) < Duration::from_secs(3)
+            })
+            .filter_map(|c| client_rtt_us.get(&c.addr).copied())
+            .max()
+            .unwrap_or(0);
+        telemetry
+            .max_client_rtt_us
+            .store(max_rtt_us, Ordering::Relaxed);
+    }
+
     /// Fused single-pass synchronization of all client-derived telemetry
     /// atomics, target lists, transport-tier partitions, and (optionally)
     /// fresh-feedback worst loss while holding the `clients` mutex.
@@ -1850,6 +1872,8 @@ impl HostEngine {
                     &mut cached_adaptive_wireless_targets,
                     Some(now_cv),
                 );
+                client_rtt_us.retain(|addr, _| map.contains_key(addr));
+                Self::recompute_max_client_rtt_us(&map, &client_rtt_us, &telemetry, now_cv);
                 cached_all_cap_ext = batch_has_capability_ext(&map, &cached_targets);
                 cached_clean_wired_cap_ext =
                     batch_has_capability_ext(&map, &cached_clean_wired_targets);
@@ -2175,7 +2199,14 @@ impl HostEngine {
                             consecutive_send_errors: 0,
                             negotiated_caps: 0,
                         });
+                        if newly_joined
+                            || now.saturating_duration_since(entry.last_seen)
+                                >= Duration::from_secs(3)
+                        {
+                            client_rtt_us.remove(&src_addr);
+                        }
                         Self::refresh_client_on_hello(entry, now);
+                        Self::recompute_max_client_rtt_us(&map, &client_rtt_us, &telemetry, now);
                     }
                     telemetry
                         .active_clients_count
@@ -2301,7 +2332,13 @@ impl HostEngine {
                             {
                                 *seq_slot = fb.feedback_seq;
                             }
-                            entry.last_seen = Instant::now();
+                            let fb_now = Instant::now();
+                            if fb_now.saturating_duration_since(entry.last_seen)
+                                >= Duration::from_secs(3)
+                            {
+                                client_rtt_us.remove(&src_addr);
+                            }
+                            entry.last_seen = fb_now;
                             entry.consecutive_send_errors = 0;
                             entry.fec_rate_permille = fb.fec_rate_permille;
                             entry.true_loss_permille = fb.true_loss_permille;
@@ -2405,6 +2442,7 @@ impl HostEngine {
                                     negotiated_caps: 0,
                                 },
                             );
+                            client_rtt_us.remove(&src_addr);
                             client_last_feedback_seq.insert(src_addr, fb.feedback_seq);
                         }
 
@@ -2417,15 +2455,12 @@ impl HostEngine {
                             let rtt_slot = client_rtt_us.entry(src_addr).or_insert(0);
                             *rtt_slot = update_client_rtt_ema_us(*rtt_slot, raw_rtt_us, pkt_us);
                         }
-                        let max_rtt_us = map
-                            .values()
-                            .filter(|c| !c.muted)
-                            .filter_map(|c| client_rtt_us.get(&c.addr).copied())
-                            .max()
-                            .unwrap_or(0);
-                        telemetry
-                            .max_client_rtt_us
-                            .store(max_rtt_us, Ordering::Relaxed);
+                        Self::recompute_max_client_rtt_us(
+                            &map,
+                            &client_rtt_us,
+                            &telemetry,
+                            Instant::now(),
+                        );
 
                         // Gate per-peer `gaming_lock` mutations on the same
                         // muted / join_override_grace / `feedback_seq > 2` guards
@@ -2810,20 +2845,17 @@ impl HostEngine {
                         client_last_feedback_seq.remove(&src_addr);
                         client_rtt_us.remove(&src_addr);
                         client_seen_cap_salts.remove(&src_addr);
-                        let max_rtt_us = map
-                            .values()
-                            .filter(|c| !c.muted)
-                            .filter_map(|c| client_rtt_us.get(&c.addr).copied())
-                            .max()
-                            .unwrap_or(0);
-                        telemetry
-                            .max_client_rtt_us
-                            .store(max_rtt_us, Ordering::Relaxed);
+                        let now_bye = Instant::now();
+                        Self::recompute_max_client_rtt_us(
+                            &map,
+                            &client_rtt_us,
+                            &telemetry,
+                            now_bye,
+                        );
                         telemetry
                             .active_clients_count
                             .store(map.len().min(u8::MAX as usize) as u8, Ordering::Relaxed);
                         let was_all_usb = cached_all_usb;
-                        let now_bye = Instant::now();
                         let raw_worst = Self::sync_targets_and_telemetry(
                             &map,
                             &telemetry,
@@ -2893,15 +2925,12 @@ impl HostEngine {
                     map.retain(|_, client| client.last_seen.elapsed() < Duration::from_secs(10));
                     client_last_feedback_seq.retain(|addr, _| map.contains_key(addr));
                     client_rtt_us.retain(|addr, _| map.contains_key(addr));
-                    let max_rtt_us = map
-                        .values()
-                        .filter(|c| !c.muted)
-                        .filter_map(|c| client_rtt_us.get(&c.addr).copied())
-                        .max()
-                        .unwrap_or(0);
-                    telemetry
-                        .max_client_rtt_us
-                        .store(max_rtt_us, Ordering::Relaxed);
+                    Self::recompute_max_client_rtt_us(
+                        &map,
+                        &client_rtt_us,
+                        &telemetry,
+                        last_client_sweep,
+                    );
                     client_seen_cap_salts.retain(|addr, _| map.contains_key(addr));
                     if map.len() != before {
                         let expired = before - map.len();

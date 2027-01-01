@@ -743,17 +743,22 @@ pub struct ClientEngine {
 }
 
 /// Returns `true` when a screen-wake / Doze-exit event should replace the UDP
-/// socket: only if zero packets have arrived yet or non-DTX inbound traffic has
-/// been silent for at least 500 ms. Keeping the live socket on active streams
-/// prevents `ACTION_SCREEN_ON` from causing a 1–3 s ephemeral-port blackout.
+/// socket: if zero packets have arrived yet, non-DTX inbound traffic has been
+/// silent for at least 500 ms, or DTX-silent heartbeats (sent every 200 ms)
+/// have been absent for at least 1500 ms. Keeping the live socket on active
+/// streams prevents `ACTION_SCREEN_ON` from causing unnecessary port churn.
 #[inline]
 pub(crate) fn should_rebind_on_wake(
     since_last_packet: Duration,
     dtx_silent_now: bool,
     packets_received: u64,
 ) -> bool {
-    packets_received == 0
-        || (!dtx_silent_now && since_last_packet >= Duration::from_millis(500))
+    let stale_threshold = if dtx_silent_now {
+        Duration::from_millis(1500)
+    } else {
+        Duration::from_millis(500)
+    };
+    packets_received == 0 || since_last_packet >= stale_threshold
 }
 
 impl ClientEngine {
@@ -1568,6 +1573,7 @@ impl ClientEngine {
         let mut last_blackout_cap_probe: Option<Instant> = None;
         let mut observed_rebind_seq: u32 = 0;
         let mut observed_wake_rebind_seq: u32 = 0;
+        let mut pending_wake_rebind_seq: Option<u32> = None;
         let mut rebind_fast_retry_until: Option<Instant> = None;
         let mut staged_handoff_retry: Option<StagedHandoffRetry> = None;
         let mut usb_failover_exhausted = false;
@@ -2060,8 +2066,17 @@ impl ClientEngine {
             let since_last_packet = pass_now.saturating_duration_since(last_packet_instant);
             let pkts_rx_now = telemetry.packets_received.load(Ordering::Relaxed);
             let current_rebind_seq = telemetry.force_rebind_seq.load(Ordering::Acquire);
+            let net_change_rebind = current_rebind_seq != observed_rebind_seq;
             let current_wake_rebind_seq = telemetry.wake_rebind_seq.load(Ordering::Acquire);
-            let wake_check_requested = current_wake_rebind_seq != observed_wake_rebind_seq;
+            let wake_seq_changed = current_wake_rebind_seq != observed_wake_rebind_seq;
+            let wake_drain_pending = wake_seq_changed
+                && pending_wake_rebind_seq != Some(current_wake_rebind_seq);
+            let wake_check_requested = wake_seq_changed && !wake_drain_pending;
+            if wake_drain_pending {
+                pending_wake_rebind_seq = Some(current_wake_rebind_seq);
+            } else if wake_check_requested {
+                pending_wake_rebind_seq = None;
+            }
             let wake_rebind_needed = wake_check_requested
                 && should_rebind_on_wake(since_last_packet, dtx_silent_now, pkts_rx_now);
             let mut wake_keepalive_due = false;
@@ -2077,8 +2092,7 @@ impl ClientEngine {
                     ),
                 );
             }
-            let forced_rebind_requested =
-                (current_rebind_seq != observed_rebind_seq) || wake_rebind_needed;
+            let forced_rebind_requested = net_change_rebind || wake_rebind_needed;
             let retry_handoff_due = is_staged_handoff_retry_due(staged_handoff_retry, pass_now);
             let has_wifi_fallback = wifi_fallback_addr
                 .lock()
@@ -2143,7 +2157,7 @@ impl ClientEngine {
                     late_drop_permille,
                     jitter_p95_us,
                     owd_gradient_ms_x10,
-                    echo_tx_timestamp_us,
+                    raw_echo_tx_timestamp_us,
                 ) = if periodic_due {
                     let now_fb = pass_now;
                     let bt_fb = telemetry.downstream_bt_delay_ms.load(Ordering::Relaxed) > 0;
@@ -2168,6 +2182,17 @@ impl ClientEngine {
                         rx.owd_tracker.last_owd_gradient_ms_x10(),
                         rx.owd_tracker.last_tx_timestamp_us(),
                     )
+                };
+                // Suppress stale `echo_tx_timestamp_us` when client-side dwell
+                // exceeds ~2 packet intervals (20 ms floor), preventing 50-250 ms
+                // RX stalls or Wi-Fi scans from inflating host RTT/2 lip-sync.
+                let max_echo_dwell = Duration::from_millis(20).max(Duration::from_micros(
+                    u64::from(rx.last_pkt_subframe_count.max(1)) * 2_500 * 2,
+                ));
+                let echo_tx_timestamp_us = if since_last_packet <= max_echo_dwell {
+                    raw_echo_tx_timestamp_us
+                } else {
+                    0
                 };
 
                 // Transport/quality commands take the current packet; a
@@ -2230,7 +2255,9 @@ impl ClientEngine {
                 fb.encode_signed(active_key.as_ref(), &mut fb_bytes);
 
                 observed_rebind_seq = current_rebind_seq;
-                observed_wake_rebind_seq = current_wake_rebind_seq;
+                if !wake_drain_pending {
+                    observed_wake_rebind_seq = current_wake_rebind_seq;
+                }
                 let cached_wifi_fallback = *wifi_fallback_addr
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
@@ -2273,7 +2300,8 @@ impl ClientEngine {
                 let rebind_due = staged_handoff_target.is_some()
                     || (can_rebind
                         && (forced_rebind_requested
-                            || ((route_error_triggered || silence_blackout_now)
+                            || ((route_error_triggered
+                                || (silence_blackout_now && !wake_drain_pending))
                                 && last_socket_rebind
                                     .map(|t| {
                                         pass_now.saturating_duration_since(t) >= rebind_backoff_delay
@@ -2336,6 +2364,8 @@ impl ClientEngine {
                         rebind_client_udp_socket,
                     ) {
                         Ok(new_socket) => {
+                            observed_wake_rebind_seq = current_wake_rebind_seq;
+                            pending_wake_rebind_seq = None;
                             if staged_handoff_target.is_some() {
                                 on_staged_handoff_bind_succeeded(&mut staged_handoff_retry);
                             }
@@ -2407,14 +2437,17 @@ impl ClientEngine {
                             }
                             let _ = socket.send_to(&fb_bytes, config.server_addr);
                             pending_cap_probe_salt = Some(send_capability_probe(&socket, config.server_addr, active_key.as_ref()));
+                            last_feedback = pass_now;
                             rebind_fast_retry_until =
                                 Some(pass_now + Duration::from_millis(1200));
                             audioshare_protocol::diagnostics::warn(
                                 "client-rx",
                                 format!(
                                     "rebound UDP socket after {} (dst={})",
-                                    if forced_rebind_requested {
+                                    if net_change_rebind {
                                         "forced network-change rebind"
+                                    } else if wake_rebind_needed {
+                                        "wake/Doze exit stale-socket rebind"
                                     } else if retry_handoff_due {
                                         "staged handoff retry"
                                     } else if usb_failover_triggered {
@@ -2523,10 +2556,11 @@ impl ClientEngine {
             // recv. Skipping the sleep while outbound commands remain queued
             // flushes multi-command startup/rebind bursts in <0.1 ms instead
             // of waiting 10-30 ms per command.
-            let polled_udp = should_poll_udp_socket(
-                refill_poll,
-                has_pending_outbound_commands(&telemetry),
-            );
+            let polled_udp = !wake_drain_pending
+                && should_poll_udp_socket(
+                    refill_poll,
+                    has_pending_outbound_commands(&telemetry),
+                );
             if polled_udp {
                 // During DTX silence or pre-stream standby, wait up to 10 ms in
                 // poll() (wakes immediately on POLLIN when the first audio

@@ -528,11 +528,16 @@ fn query_vlc_audiodelay_ms_http(port: u16, password: &str) -> Option<Option<i32>
     let mut resp = Vec::with_capacity(2048);
     let mut chunk = [0u8; 1024];
     let deadline = std::time::Instant::now() + VLC_IO_TIMEOUT;
+    let mut status_checked = false;
+    let mut found_closing_tag = false;
+    let mut read_failed = false;
     while resp.len() < MAX_STATUS_XML_BYTES {
         let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            read_failed = true;
             break;
         };
         if remaining.is_zero() {
+            read_failed = true;
             break;
         }
         let _ = stream.set_read_timeout(Some(remaining));
@@ -542,14 +547,32 @@ fn query_vlc_audiodelay_ms_http(port: u16, password: &str) -> Option<Option<i32>
                 let prev_len = resp.len();
                 let take = n.min(MAX_STATUS_XML_BYTES - prev_len);
                 resp.extend_from_slice(&chunk[..take]);
+                if !status_checked && resp.contains(&b'\n') {
+                    if resp.len() < 13 {
+                        return None;
+                    }
+                    let prefix = &resp[..12];
+                    let delim_ok = matches!(resp[12], b' ' | b'\r' | b'\n');
+                    if !(delim_ok && (prefix == b"HTTP/1.1 200" || prefix == b"HTTP/1.0 200")) {
+                        return None;
+                    }
+                    status_checked = true;
+                }
                 let scan_start = prev_len.saturating_sub(12);
                 if resp[scan_start..].windows(13).any(|w| w == b"</audiodelay>") {
+                    found_closing_tag = true;
                     break;
                 }
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            Err(_) => {
+                read_failed = true;
+                break;
+            }
         }
+    }
+    if read_failed && !found_closing_tag {
+        return None;
     }
     if resp.len() < 12 {
         return None;
@@ -589,7 +612,7 @@ enum VlcMsg {
     Shutdown,
 }
 
-const VLC_SHUTDOWN_WAIT: Duration = Duration::from_millis(800);
+const VLC_SHUTDOWN_WAIT: Duration = Duration::from_millis(1300);
 
 /// Non-blocking cross-platform VLC HTTP sync bridge.
 /// Automatically resets VLC `audiodelay` to `0` on drop without blocking the GUI thread;
@@ -696,6 +719,9 @@ impl VlcHttpBridge {
                             if let Some(ms) = current_delay {
                                 if connected_bg.load(Ordering::Relaxed) {
                                     match query_vlc_audiodelay_ms_http(port, &current_pass) {
+                                        _ if shutting_down_bg.load(Ordering::Acquire) => {
+                                            continue;
+                                        }
                                         None => {
                                             connected_bg.store(false, Ordering::Relaxed);
                                         }
@@ -1368,5 +1394,35 @@ mod tests {
         let parsed = query_vlc_audiodelay_ms_http(port, "audioshare");
         srv.join().expect("server thread");
         assert_eq!(parsed, Some(Some(-85)));
+    }
+
+    #[test]
+    fn test_query_vlc_audiodelay_returns_none_on_timeout_and_short_status_line() {
+        // Case 1: HTTP 200 header arrives, then peer stalls past VLC_IO_TIMEOUT.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(b"HTTP/1.0 200 OK\r\n\r\n<root>");
+                thread::sleep(Duration::from_millis(300));
+            }
+        });
+        assert_eq!(query_vlc_audiodelay_ms_http(port, "audioshare"), None);
+        srv.join().expect("timeout server");
+
+        // Case 2: Exact 12-byte status line ending with '\n' must not panic.
+        let listener2 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind loopback 2");
+        let port2 = listener2.local_addr().unwrap().port();
+        let srv2 = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener2.accept() {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(b"HTTP/1.0 20\n");
+            }
+        });
+        assert_eq!(query_vlc_audiodelay_ms_http(port2, "audioshare"), None);
+        srv2.join().expect("short status server");
     }
 }

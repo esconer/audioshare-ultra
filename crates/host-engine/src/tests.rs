@@ -7304,3 +7304,48 @@ fn test_mixed_bt_and_non_bt_clients_preserve_per_client_non_bt_downstream_max() 
         150
     );
 }
+
+#[test]
+fn test_recompute_max_client_rtt_us_enforces_freshness_and_mute() {
+    let now = Instant::now();
+    let fresh_addr: SocketAddr = "192.168.1.20:50001".parse().unwrap();
+    let stale_addr: SocketAddr = "192.168.1.21:50002".parse().unwrap();
+    let muted_addr: SocketAddr = "192.168.1.22:50003".parse().unwrap();
+
+    let make = |addr: SocketAddr, age: Duration, muted: bool| ConnectedClient {
+        addr,
+        last_seen: now.checked_sub(age).unwrap_or(now),
+        is_usb: false,
+        muted,
+        fec_rate_permille: 0,
+        true_loss_permille: 0,
+        late_drop_permille: 0,
+        jitter_p95_us: 0,
+        owd_gradient_ms_x10: 0,
+        bluetooth_delay_ms: 0,
+        hardware_delay_ms: 20,
+        client_volume: 100,
+        gaming_lock: false,
+        feedback_window: FeedbackReplayWindow::default(),
+        consecutive_send_errors: 0,
+        negotiated_caps: 0,
+    };
+
+    let mut map = HashMap::new();
+    map.insert(fresh_addr, make(fresh_addr, Duration::from_millis(500), false));
+    map.insert(stale_addr, make(stale_addr, Duration::from_secs(4), false));
+    map.insert(muted_addr, make(muted_addr, Duration::from_millis(100), true));
+
+    let mut rtts = HashMap::new();
+    rtts.insert(fresh_addr, 12_000u32);
+    rtts.insert(stale_addr, 180_000u32);
+    rtts.insert(muted_addr, 200_000u32);
+
+    let tel = HostTelemetry::default();
+    HostEngine::recompute_max_client_rtt_us(&map, &rtts, &tel, now);
+    assert_eq!(tel.max_client_rtt_us.load(Ordering::Relaxed), 12_000);
+
+    map.remove(&fresh_addr);
+    HostEngine::recompute_max_client_rtt_us(&map, &rtts, &tel, now);
+    assert_eq!(tel.max_client_rtt_us.load(Ordering::Relaxed), 0);
+}

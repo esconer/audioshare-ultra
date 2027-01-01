@@ -8426,8 +8426,12 @@ fn test_should_rebind_on_wake_gates_on_rx_staleness_and_dtx() {
     assert!(should_rebind_on_wake(Duration::from_millis(500), false, 100));
     assert!(should_rebind_on_wake(Duration::from_millis(2500), false, 100));
 
-    // Confirmed host DTX silence must NOT force a disruptive socket rebind.
-    assert!(!should_rebind_on_wake(Duration::from_secs(10), true, 100));
+    // Confirmed host DTX silence sends 200 ms heartbeats: keep live socket while
+    // heartbeats arrive, and rebind only if silent >= 1500 ms.
+    assert!(!should_rebind_on_wake(Duration::from_millis(200), true, 100));
+    assert!(!should_rebind_on_wake(Duration::from_millis(1499), true, 100));
+    assert!(should_rebind_on_wake(Duration::from_millis(1500), true, 100));
+    assert!(should_rebind_on_wake(Duration::from_secs(10), true, 100));
 
     // Unconnected / zero-packet startup always allows wake rebind.
     assert!(should_rebind_on_wake(Duration::from_millis(10), false, 0));
