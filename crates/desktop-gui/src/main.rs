@@ -340,6 +340,10 @@ struct AudioShareApp {
     update_install_handle: Option<std::thread::JoinHandle<()>>,
     app_route_task_handle: Option<std::thread::JoinHandle<()>>,
     phone_mic_task_handle: Option<std::thread::JoinHandle<()>>,
+    /// Effective PIN snapshot (`Some(Some(trimmed_pin))` or `Some(None)`)
+    /// passed to the currently in-flight `PhoneMicStart` worker so completion
+    /// can skip redundant 65,536-round PBKDF2 when the PIN did not change.
+    phone_mic_started_pin: Option<Option<String>>,
     force_quit: bool,
     #[cfg(test)]
     config_save_count: std::cell::Cell<usize>,
@@ -541,6 +545,7 @@ impl AudioShareApp {
             update_install_handle: None,
             app_route_task_handle: None,
             phone_mic_task_handle: None,
+            phone_mic_started_pin: None,
             force_quit: false,
             #[cfg(test)]
             config_save_count: std::cell::Cell::new(0),
@@ -1942,7 +1947,7 @@ impl eframe::App for AudioShareApp {
                 if client_count > 0 && !virtual_speaker_blocked {
                     guard.activate();
                     host.telemetry
-                        .set_virtual_speaker_active(guard.is_virtual_speaker_available());
+                        .set_virtual_speaker_active(guard.is_virtual_speaker_active());
                 } else {
                     guard.deactivate();
                     host.telemetry.set_virtual_speaker_active(false);

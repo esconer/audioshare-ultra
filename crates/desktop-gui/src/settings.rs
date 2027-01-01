@@ -183,6 +183,7 @@ impl AudioShareApp {
     }
 
     pub(crate) fn parse_config_string(&mut self, text: &str) {
+        let mut saw_pairing_pin = false;
         for line in text.lines() {
             if let Some((k, v)) = line.split_once('=') {
                 match k.trim() {
@@ -192,8 +193,8 @@ impl AudioShareApp {
                         self.autostart_stream_on_launch = v.trim() == "true"
                     }
                     "os_boot_autostart" => self.os_boot_autostart = v.trim() == "true",
-                    "hotspot_ssid" => self.hotspot_ssid = v.trim().to_string(),
-                    "hotspot_pass" => self.hotspot_pass = v.trim().to_string(),
+                    "hotspot_ssid" => self.hotspot_ssid = v.replace(['\r', '\n'], ""),
+                    "hotspot_pass" => self.hotspot_pass = v.replace(['\r', '\n'], ""),
                     "quality_profile" => {
                         if let Ok(n) = v.trim().parse::<u8>() {
                             self.quality_profile = QualityProfile::from_u8(n);
@@ -223,7 +224,10 @@ impl AudioShareApp {
                         }
                     }
                     "enable_pin_encryption" => self.enable_pin_encryption = v.trim() == "true",
-                    "pairing_pin" => self.pairing_pin = v.trim().to_string(),
+                    "pairing_pin" => {
+                        saw_pairing_pin = true;
+                        self.pairing_pin = v.trim().to_string();
+                    }
                     "manual_server_ip" => self.manual_server_ip = v.trim().to_string(),
                     "preamp_gain_db" => {
                         if let Ok(f) = v.trim().parse::<f32>() {
@@ -337,7 +341,10 @@ impl AudioShareApp {
         {
             self.cinematic_mode = false;
         }
-        if self.pairing_pin.trim().is_empty() {
+        if !saw_pairing_pin {
+            self.pairing_pin = Self::generate_initial_pairing_pin();
+            self.enable_pin_encryption = false;
+        } else if self.pairing_pin.trim().is_empty() {
             self.enable_pin_encryption = false;
         }
         self.hotspot_config_dirty = false;

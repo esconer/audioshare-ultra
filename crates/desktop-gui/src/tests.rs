@@ -3631,3 +3631,94 @@ fn test_remote_preset_change_clears_cinematic_mode() {
         "remote host_gaming_lock=true must clear cinematic_mode"
     );
 }
+
+#[test]
+fn test_gui_cfg_missing_pairing_pin_generates_random_and_disables_encryption() {
+    let mut app = AudioShareApp::test_instance();
+    app.pairing_pin = "4829".into();
+    app.enable_pin_encryption = true;
+    app.parse_config_string("dark_mode=true\nenable_pin_encryption=true\n");
+    assert!(
+        !app.enable_pin_encryption,
+        "omitted pairing_pin must disable enable_pin_encryption"
+    );
+    assert_ne!(
+        app.pairing_pin, "4829",
+        "omitted pairing_pin must replace static default with a fresh random PIN"
+    );
+    assert_eq!(app.pairing_pin.len(), 6);
+    assert!(app.pairing_pin.chars().all(|c| c.is_ascii_digit()));
+}
+
+#[test]
+fn test_gui_cfg_hotspot_ssid_pass_preserves_leading_trailing_whitespace_roundtrip() {
+    let mut app = AudioShareApp::test_instance();
+    app.hotspot_ssid = "  Studio 5G  ".into();
+    app.hotspot_pass = " secret pass ".into();
+    let serialized = app.format_persistent_config();
+
+    let mut reloaded = AudioShareApp::test_instance();
+    reloaded.parse_config_string(&serialized);
+    assert_eq!(reloaded.hotspot_ssid, "  Studio 5G  ");
+    assert_eq!(reloaded.hotspot_pass, " secret pass ");
+
+    // Embedded CR/LF must still be stripped to prevent config-key injection.
+    reloaded.parse_config_string("hotspot_ssid= MyNet\r\nhotspot_pass= pw \r\n");
+    assert_eq!(reloaded.hotspot_ssid, " MyNet");
+    assert_eq!(reloaded.hotspot_pass, " pw ");
+}
+
+#[test]
+fn test_gui_ui_phone_mic_sync_skips_pbkdf2_when_pin_unchanged_and_applies_when_changed() {
+    use super::os_worker::PhoneMicRuntimeTarget;
+    use audioshare_protocol::crypto::SessionKey;
+    use std::cell::RefCell;
+
+    struct CountingTarget {
+        rnnoise: RefCell<bool>,
+        session_key_updates: RefCell<usize>,
+        last_key: RefCell<Option<SessionKey>>,
+    }
+    impl PhoneMicRuntimeTarget for CountingTarget {
+        fn set_rnnoise_enabled(&self, enabled: bool) {
+            *self.rnnoise.borrow_mut() = enabled;
+        }
+        fn set_speaker_bleed_ducking(&self, _enabled: bool) {}
+        fn set_ptt_mode(&self, _enabled: bool) {}
+        fn set_ptt_active(&self, _active: bool) {}
+        fn set_pickup_mode(&self, _mode: audioshare_host_engine::virtual_mic::MicPickupMode) {}
+        fn set_gate_threshold_db(&self, _db: i8) {}
+        fn set_input_gain_db(&self, _db: i8) {}
+        fn set_session_key(&self, key: Option<SessionKey>) {
+            *self.last_key.borrow_mut() = key;
+            *self.session_key_updates.borrow_mut() += 1;
+        }
+    }
+
+    let mut app = AudioShareApp::test_instance();
+    app.enable_pin_encryption = true;
+    app.pairing_pin = " 90210 ".into();
+    app.phone_rx_rnnoise = true;
+    let target = CountingTarget {
+        rnnoise: RefCell::new(false),
+        session_key_updates: RefCell::new(0),
+        last_key: RefCell::new(None),
+    };
+
+    // Unchanged PIN snapshot -> DSP applied, PBKDF2 / set_session_key skipped.
+    app.sync_phone_mic_runtime_state_if_needed(&target, true);
+    assert!(*target.rnnoise.borrow());
+    assert_eq!(*target.session_key_updates.borrow(), 0);
+
+    // Changed PIN snapshot -> set_session_key IS applied.
+    app.pairing_pin = "654321".into();
+    let dispatched_pin = Some(Some("90210".to_string()));
+    let pin_unchanged = dispatched_pin
+        .as_ref()
+        .is_some_and(|p| p == &app.effective_phone_mic_pin());
+    assert!(!pin_unchanged);
+    app.sync_phone_mic_runtime_state_if_needed(&target, pin_unchanged);
+    assert_eq!(*target.session_key_updates.borrow(), 1);
+    assert!(target.last_key.borrow().as_ref() == Some(&SessionKey::from_pin("654321")));
+}
+

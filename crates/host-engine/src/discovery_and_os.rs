@@ -3523,6 +3523,10 @@ pub struct VirtualSpeakerAndRadioGuard {
     prev_default_sink: Option<String>,
     #[cfg(target_os = "linux")]
     prev_default_source: Option<String>,
+    /// Tracks the last failed `activate()` attempt on Linux so a broken
+    /// `pactl` invocation never spawns synchronous subprocesses every UI frame.
+    #[cfg(target_os = "linux")]
+    last_activate_attempt: Option<Instant>,
     #[cfg(target_os = "windows")]
     prev_default_sink_id: Option<Vec<u16>>,
     #[cfg(target_os = "windows")]
@@ -3533,28 +3537,27 @@ pub struct VirtualSpeakerAndRadioGuard {
 }
 
 #[cfg(target_os = "linux")]
+const VIRTUAL_SPEAKER_ACTIVATE_RETRY_COOLDOWN: Duration = Duration::from_secs(5);
+
+#[cfg(target_os = "linux")]
+fn should_skip_activate_retry(
+    last_attempt: Option<Instant>,
+    now: Instant,
+    cooldown: Duration,
+) -> bool {
+    last_attempt.is_some_and(|t| now.saturating_duration_since(t) < cooldown)
+}
+
+#[cfg(target_os = "linux")]
 fn pactl_get_default(kind: &str) -> Option<String> {
     let arg = format!("get-default-{}", kind);
-    let output = pactl_command().arg(arg).output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if value.is_empty() {
-        None
-    } else {
-        Some(value)
-    }
+    pactl_stdout_trimmed(&[arg.as_str()])
 }
 
 #[cfg(target_os = "linux")]
 fn pactl_set_default(kind: &str, value: &str) -> bool {
     let arg = format!("set-default-{}", kind);
-    pactl_command()
-        .args([arg.as_str(), value])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    pactl_run(&[arg.as_str(), value])
 }
 
 /// True when a PulseAudio sink with this exact name is already registered.
@@ -3650,6 +3653,7 @@ impl VirtualSpeakerAndRadioGuard {
                 pactl_module_id,
                 prev_default_sink,
                 prev_default_source,
+                last_activate_attempt: None,
                 _radio_guard,
             }
         }
@@ -3696,6 +3700,12 @@ impl VirtualSpeakerAndRadioGuard {
         self.enabled
     }
 
+    /// Returns `true` when the virtual playback endpoint is actively routed as
+    /// the current default output.
+    pub fn is_virtual_speaker_active(&self) -> bool {
+        self.active
+    }
+
     /// Route the default output into the virtual speaker and capture its
     /// monitor. Idempotent; safe to call from the GUI update loop.
     pub fn activate(&mut self) {
@@ -3704,6 +3714,15 @@ impl VirtualSpeakerAndRadioGuard {
         }
         #[cfg(target_os = "linux")]
         {
+            let now = Instant::now();
+            if should_skip_activate_retry(
+                self.last_activate_attempt,
+                now,
+                VIRTUAL_SPEAKER_ACTIVATE_RETRY_COOLDOWN,
+            ) {
+                return;
+            }
+            self.last_activate_attempt = Some(now);
             // Re-snapshot the user's current default sink/source right before
             // switching so plugging in headphones between Start and client
             // connect restores the headphones on disconnect rather than stale speakers.
@@ -3718,6 +3737,7 @@ impl VirtualSpeakerAndRadioGuard {
             if pactl_set_default("sink", "AudioShare_Ultra") {
                 if pactl_set_default("source", "AudioShare_Ultra.monitor") {
                     self.active = true;
+                    self.last_activate_attempt = None;
                 } else if let Some(ref sink) = self.prev_default_sink {
                     let _ = pactl_set_default("sink", sink);
                 }
@@ -3763,6 +3783,10 @@ impl VirtualSpeakerAndRadioGuard {
     }
 
     fn deactivate_inner(&mut self, preserve_source: bool) {
+        #[cfg(target_os = "linux")]
+        {
+            self.last_activate_attempt = None;
+        }
         if !self.active {
             return;
         }
@@ -4752,6 +4776,7 @@ mod tests {
             pactl_module_id: None,
             prev_default_sink: Some("alsa_output.test-speakers".into()),
             prev_default_source: Some("alsa_input.test-mic".into()),
+            last_activate_attempt: None,
             _radio_guard: RadioLowLatencyGuard::acquire(),
         };
         guard.deactivate_for_app_isolation();
@@ -4759,6 +4784,43 @@ mod tests {
         // Second call is a clean idempotent no-op.
         guard.deactivate_for_app_isolation();
         assert!(!guard.active);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_gui_linux_01_virtual_speaker_active_and_retry_cooldown() {
+        let base = Instant::now();
+        let cooldown = VIRTUAL_SPEAKER_ACTIVATE_RETRY_COOLDOWN;
+        // Never attempted -> must not skip.
+        assert!(!should_skip_activate_retry(None, base, cooldown));
+        // Attempted 100 ms ago -> must skip within 5 s cooldown.
+        assert!(should_skip_activate_retry(
+            Some(base),
+            base + Duration::from_millis(100),
+            cooldown
+        ));
+        // Exactly at cooldown boundary -> allow retry.
+        assert!(!should_skip_activate_retry(
+            Some(base),
+            base + cooldown,
+            cooldown
+        ));
+
+        let mut guard = VirtualSpeakerAndRadioGuard {
+            enabled: true,
+            active: false,
+            pactl_module_id: None,
+            prev_default_sink: Some("alsa_output.test-speakers".into()),
+            prev_default_source: Some("alsa_input.test-mic".into()),
+            last_activate_attempt: Some(Instant::now()),
+            _radio_guard: RadioLowLatencyGuard::acquire(),
+        };
+        // Available does NOT imply active.
+        assert!(guard.is_virtual_speaker_available());
+        assert!(!guard.is_virtual_speaker_active());
+        // deactivate() resets retry cooldown even when active is false.
+        guard.deactivate();
+        assert!(guard.last_activate_attempt.is_none());
     }
 
     #[cfg(target_os = "linux")]
