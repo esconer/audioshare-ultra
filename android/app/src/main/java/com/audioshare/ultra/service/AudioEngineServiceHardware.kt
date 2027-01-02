@@ -3,7 +3,6 @@ package com.audioshare.ultra.service
 import com.audioshare.ultra.service.AudioEngineService.Companion.BT_DELAY_OVERRIDE_AUTO_MS
 import com.audioshare.ultra.service.AudioEngineService.Companion.BT_DELAY_OVERRIDE_MAX_MS
 import com.audioshare.ultra.service.AudioEngineService.Companion.BT_DELAY_OVERRIDE_MIN_MS
-import com.audioshare.ultra.service.AudioEngineService.Companion.MEDIA_MUSIC_ATTRS
 import com.audioshare.ultra.service.AudioEngineService.Companion.classifyOutputRoute
 import com.audioshare.ultra.service.AudioEngineService.Companion.extractHostAddress
 import com.audioshare.ultra.service.AudioEngineService.Companion.getMediaOutputDevices
@@ -385,32 +384,75 @@ internal fun AudioEngineService.stopNetworkMonitoring() {
 }
 
 
+internal data class SelectedBluetoothRoute(
+    val index: Int,
+    val delayMs: Int,
+    val mode: String,
+)
+
+internal fun selectPreferredBluetoothRoute(
+    deviceTypes: List<Int>,
+    apiLevel: Int = Build.VERSION.SDK_INT,
+): SelectedBluetoothRoute? {
+    var best: SelectedBluetoothRoute? = null
+    var bestPriority = Int.MAX_VALUE
+    for ((index, type) in deviceTypes.withIndex()) {
+        val candidatePriority: Int
+        val delayMs: Int
+        val mode: String
+        when {
+            type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> {
+                candidatePriority = 0
+                delayMs = 145
+                mode = "A2DP"
+            }
+            (apiLevel >= Build.VERSION_CODES.S &&
+                (type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+                    type == AudioDeviceInfo.TYPE_BLE_SPEAKER)) ||
+                (apiLevel >= Build.VERSION_CODES.TIRAMISU &&
+                    type == AudioDeviceInfo.TYPE_BLE_BROADCAST) -> {
+                candidatePriority = 1
+                delayMs = 50
+                mode = "BLE-Audio"
+            }
+            apiLevel >= Build.VERSION_CODES.P && type == AudioDeviceInfo.TYPE_HEARING_AID -> {
+                candidatePriority = 2
+                delayMs = 65
+                mode = "Hearing-Aid"
+            }
+            type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> {
+                candidatePriority = 3
+                delayMs = 60
+                mode = "SCO"
+            }
+            else -> continue
+        }
+        if (candidatePriority < bestPriority) {
+            bestPriority = candidatePriority
+            best = SelectedBluetoothRoute(index = index, delayMs = delayMs, mode = mode)
+            if (bestPriority == 0) break
+        }
+    }
+    return best
+}
+
+
 internal fun AudioEngineService.reportBluetoothRoute(forceSync: Boolean = false) {
     runCatching {
     val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
     var matchedDevice: AudioDeviceInfo? = null
     val (fallbackBtDelayMs, routeMode) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        var matched: Pair<Int, String> = 0 to "None"
-        for (device in AudioEngineService.getMediaOutputDevices(am)) {
-            val candidate = when (device.type) {
-                AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> 145 to "A2DP"
-                AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> 60 to "SCO"
-                AudioDeviceInfo.TYPE_BLE_HEADSET,
-                AudioDeviceInfo.TYPE_BLE_SPEAKER -> 50 to "BLE-Audio"
-                AudioDeviceInfo.TYPE_HEARING_AID -> 65 to "Hearing-Aid"
-                else -> if (device.type == AudioDeviceInfo.TYPE_BLE_BROADCAST) {
-                    50 to "BLE-Audio"
-                } else {
-                    null
-                }
-            }
-            if (candidate != null) {
-                matched = candidate
-                matchedDevice = device
-                break
-            }
+        val devices = AudioEngineService.getMediaOutputDevices(am)
+        val selected = selectPreferredBluetoothRoute(
+            deviceTypes = devices.map { it.type },
+            apiLevel = Build.VERSION.SDK_INT,
+        )
+        if (selected != null) {
+            matchedDevice = devices[selected.index]
+            selected.delayMs to selected.mode
+        } else {
+            0 to "None"
         }
-        matched
     } else {
         @Suppress("DEPRECATION")
         val a2dpRouted = am.isBluetoothA2dpOn
