@@ -8544,4 +8544,3 @@ fn test_reported_scan_shield_telemetry_gates_on_gaming_lock() {
         (false, 0)
     );
 }
-

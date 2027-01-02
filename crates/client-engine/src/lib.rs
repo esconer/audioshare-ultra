@@ -634,7 +634,7 @@ impl CallbackStallWatchdog {
         self.cooldown_until = if from_stall_reopen {
             Some(now + Self::REOPEN_COOLDOWN)
         } else {
-            None
+            self.cooldown_until.filter(|&until| until > now)
         };
     }
 
@@ -1978,7 +1978,7 @@ impl ClientEngine {
                     })
                     .unwrap_or(false);
                 let opened_by_recent_disconnect = last_disconnected_reopen.is_some_and(|t| {
-                    pass_now.saturating_duration_since(t) <= Duration::from_millis(1500)
+                    pass_now.saturating_duration_since(t) <= Duration::from_millis(750)
                 });
                 // While Dolby is ON, AAudio is already on the shared normal
                 // mixer, and when leaving BT for speaker/wired while already on
@@ -2001,6 +2001,7 @@ impl ClientEngine {
                 );
                 if route_change && skip_bt_route && !hard_reason {
                     last_bt_active = bt_active;
+                    last_disconnected_reopen = None;
                 }
                 let reclaim_pending = telemetry.reclaim_exclusive_mmap.load(Ordering::Acquire);
                 if reclaim_pending && (want_dolby || bt_active || is_exclusive) {
