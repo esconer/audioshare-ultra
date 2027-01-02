@@ -598,8 +598,87 @@ fn should_skip_bt_route_reopen(
     bt_active: bool,
     is_exclusive: bool,
     is_double_buffered: bool,
+    opened_by_recent_disconnect: bool,
 ) -> bool {
-    want_dolby || (!bt_active && is_exclusive) || (bt_active && !is_exclusive && is_double_buffered)
+    want_dolby
+        || (!bt_active && is_exclusive)
+        || (bt_active && !is_exclusive && is_double_buffered && opened_by_recent_disconnect)
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+struct CallbackStallWatchdog {
+    last_count: u64,
+    opened_at: Instant,
+    stalled_since: Option<Instant>,
+    cooldown_until: Option<Instant>,
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+impl CallbackStallWatchdog {
+    const STALL_THRESHOLD: Duration = Duration::from_millis(750);
+    const REOPEN_COOLDOWN: Duration = Duration::from_millis(1500);
+
+    fn new(now: Instant) -> Self {
+        Self {
+            last_count: 0,
+            opened_at: now,
+            stalled_since: None,
+            cooldown_until: None,
+        }
+    }
+
+    fn on_stream_opened(&mut self, now: Instant, initial_count: u64, from_stall_reopen: bool) {
+        self.last_count = initial_count;
+        self.opened_at = now;
+        self.stalled_since = None;
+        self.cooldown_until = if from_stall_reopen {
+            Some(now + Self::REOPEN_COOLDOWN)
+        } else {
+            None
+        };
+    }
+
+    fn poll(
+        &mut self,
+        now: Instant,
+        callback_count: u64,
+        playback_active: bool,
+        fifo_has_audio: bool,
+    ) -> bool {
+        if callback_count != self.last_count {
+            self.last_count = callback_count;
+            self.stalled_since = None;
+            self.cooldown_until = None;
+            return false;
+        }
+        if !playback_active || !fifo_has_audio {
+            self.stalled_since = None;
+            return false;
+        }
+        if now.saturating_duration_since(self.opened_at) < Self::STALL_THRESHOLD {
+            return false;
+        }
+        if self.cooldown_until.is_some_and(|until| now < until) {
+            return false;
+        }
+        let since = *self.stalled_since.get_or_insert(now);
+        now.saturating_duration_since(since) >= Self::STALL_THRESHOLD
+    }
+}
+
+#[inline]
+fn reported_scan_shield_telemetry(
+    gaming_lock: bool,
+    scan_shield_until: Option<Instant>,
+    scan_shield_subframes: f32,
+    now: Instant,
+) -> (bool, u32) {
+    if gaming_lock {
+        return (false, 0);
+    }
+    let active = is_scan_shield_reported_active(scan_shield_until, scan_shield_subframes, now);
+    let us = (scan_shield_subframes.max(0.0) * 2500.0) as u32;
+    (active, us)
 }
 
 #[inline]
@@ -1598,6 +1677,10 @@ impl ClientEngine {
         #[cfg(target_os = "android")]
         let mut last_aaudio_open_attempt: Option<Instant> = None;
         #[cfg(target_os = "android")]
+        let mut callback_stall_watchdog = CallbackStallWatchdog::new(Instant::now());
+        #[cfg(target_os = "android")]
+        let mut last_disconnected_reopen: Option<Instant> = None;
+        #[cfg(target_os = "android")]
         let mut aaudio_xrun_base: u32 = 0;
         let mut last_fifo_watermark =
             rx.resampler.subframes_to_samples(fifo_target_subframes(rx.initial_wifi_floor));
@@ -1868,8 +1951,20 @@ impl ClientEngine {
                     .as_ref()
                     .map(|g| g.needs_reopen())
                     .unwrap_or(false);
+                let playback_active =
+                    rx.stream_initialized && rx.prebuffer_ready && !rx.server_dtx_silent;
+                let fifo_has_audio =
+                    burst_fifo.available_samples() >= rx.resampler.subframes_to_samples(1).max(1);
+                let callback_stalled = aaudio_guard.as_ref().is_some_and(|g| {
+                    callback_stall_watchdog.poll(
+                        pass_now,
+                        g.callback_count(),
+                        playback_active,
+                        fifo_has_audio,
+                    )
+                });
                 let dolby_changed = want_dolby != last_dolby_state;
-                let hard_reason = disconnected || dolby_changed || retry_due;
+                let hard_reason = disconnected || callback_stalled || dolby_changed || retry_due;
                 // A BT route handoff flips `downstream_bt_delay_ms` twice in
                 // quick succession (legacy A2DP estimate arrives, then the
                 // hardware timestamp replaces it). Reopening on both flips
@@ -1882,6 +1977,9 @@ impl ClientEngine {
                         pass_now.saturating_duration_since(attempt) < Duration::from_millis(300)
                     })
                     .unwrap_or(false);
+                let opened_by_recent_disconnect = last_disconnected_reopen.is_some_and(|t| {
+                    pass_now.saturating_duration_since(t) <= Duration::from_millis(1500)
+                });
                 // While Dolby is ON, AAudio is already on the shared normal
                 // mixer, and when leaving BT for speaker/wired while already on
                 // Exclusive MMAP, skip redundant BT route-only reopens and keep
@@ -1899,6 +1997,7 @@ impl ClientEngine {
                     bt_active,
                     is_exclusive,
                     is_double_buffered,
+                    opened_by_recent_disconnect,
                 );
                 if route_change && skip_bt_route && !hard_reason {
                     last_bt_active = bt_active;
@@ -1928,6 +2027,8 @@ impl ClientEngine {
                     // line here never touches the 2.5 ms audio hot path.
                     let reason = if disconnected {
                         "disconnected"
+                    } else if callback_stalled {
+                        "callback-stall"
                     } else if dolby_changed {
                         "dolby-toggle"
                     } else if bt_route_reopen {
@@ -1943,8 +2044,9 @@ impl ClientEngine {
                         "aaudio",
                         format!(
                             "reopen output: reason={reason} (disconnected={disconnected}, \
-                             dolby_changed={dolby_changed}, bt_route_changed={route_change}, \
-                             retry_due={retry_due}) dolby={want_dolby} bt_active={bt_active}"
+                             callback_stalled={callback_stalled}, dolby_changed={dolby_changed}, \
+                             bt_route_changed={route_change}, retry_due={retry_due}) \
+                             dolby={want_dolby} bt_active={bt_active}"
                         ),
                     );
                     last_dolby_state = want_dolby;
@@ -1976,6 +2078,19 @@ impl ClientEngine {
                     let opened_now = Instant::now();
                     pass_now = opened_now;
                     last_aaudio_open_attempt = Some(opened_now);
+                    last_disconnected_reopen = if disconnected && opened {
+                        Some(opened_now)
+                    } else {
+                        None
+                    };
+                    callback_stall_watchdog.on_stream_opened(
+                        opened_now,
+                        aaudio_guard
+                            .as_ref()
+                            .map(|g| g.callback_count())
+                            .unwrap_or(0),
+                        callback_stalled,
+                    );
                     if let Some(guard) = aaudio_guard.as_ref() {
                         rx.resampler.set_output_sample_rate(guard.sample_rate());
                     }
@@ -3624,18 +3739,18 @@ impl ClientEngine {
                     * 2500.0) as u32,
                 Ordering::Relaxed,
             );
-            telemetry.scan_shield_active.store(
-                is_scan_shield_reported_active(
-                    rx.scan_shield_until,
-                    rx.scan_shield_subframes,
-                    post_refill_now,
-                ),
-                Ordering::Relaxed,
+            let (scan_shield_active, scan_shield_us) = reported_scan_shield_telemetry(
+                gaming_lock,
+                rx.scan_shield_until,
+                rx.scan_shield_subframes,
+                post_refill_now,
             );
-            telemetry.scan_shield_us.store(
-                (rx.scan_shield_subframes.max(0.0) * 2500.0) as u32,
-                Ordering::Relaxed,
-            );
+            telemetry
+                .scan_shield_active
+                .store(scan_shield_active, Ordering::Relaxed);
+            telemetry
+                .scan_shield_us
+                .store(scan_shield_us, Ordering::Relaxed);
             telemetry
                 .prebuffer_ready
                 .store(rx.prebuffer_ready, Ordering::Relaxed);

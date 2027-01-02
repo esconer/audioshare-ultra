@@ -3403,14 +3403,22 @@ fn test_should_reopen_aaudio_soft_dolby_skip_and_exclusive_reclaim() {
 fn test_should_skip_bt_route_reopen_avoids_double_open_on_a2dp_connect() {
     // Reproduces v1.2 log (+510.487s -> +510.788s): disconnect reopen already
     // yielded shared non-MMAP double-buffered stream (sharing=1, buf=384 >= 2*192).
-    assert!(should_skip_bt_route_reopen(false, true, false, true));
+    assert!(should_skip_bt_route_reopen(false, true, false, true, true));
+    // Genuine non-BT -> BT switch on a long-lived shared double-buffered speaker
+    // stream MUST reopen so the stream acquires the BT route profile.
+    assert!(!should_skip_bt_route_reopen(false, true, false, true, false));
     // Must still reopen when BT connects if stream is exclusive or only 1x burst.
-    assert!(!should_skip_bt_route_reopen(false, true, true, true));
-    assert!(!should_skip_bt_route_reopen(false, true, false, false));
+    assert!(!should_skip_bt_route_reopen(false, true, true, true, true));
+    assert!(!should_skip_bt_route_reopen(false, true, true, true, false));
+    assert!(!should_skip_bt_route_reopen(false, true, false, false, true));
+    assert!(!should_skip_bt_route_reopen(false, true, false, false, false));
     // Dolby ON skips regardless; leaving BT skips when already Exclusive.
-    assert!(should_skip_bt_route_reopen(true, false, false, false));
-    assert!(should_skip_bt_route_reopen(false, false, true, false));
-    assert!(!should_skip_bt_route_reopen(false, false, false, true));
+    assert!(should_skip_bt_route_reopen(true, false, false, false, false));
+    assert!(should_skip_bt_route_reopen(true, false, false, false, true));
+    assert!(should_skip_bt_route_reopen(false, false, true, false, false));
+    assert!(should_skip_bt_route_reopen(false, false, true, false, true));
+    assert!(!should_skip_bt_route_reopen(false, false, false, true, false));
+    assert!(!should_skip_bt_route_reopen(false, false, false, true, true));
 }
 
 #[test]
@@ -8444,3 +8452,96 @@ fn test_should_rebind_on_wake_gates_on_rx_staleness_and_dtx() {
     assert_eq!(tel.wake_rebind_seq.load(Ordering::Relaxed), 1);
     assert_eq!(tel.force_rebind_seq.load(Ordering::Relaxed), 0);
 }
+
+#[test]
+fn test_callback_stall_watchdog_lifecycle_and_guards() {
+    let t0 = Instant::now();
+    let mut wd = CallbackStallWatchdog::new(t0);
+
+    // Grace period after open: even with active playback and queued audio,
+    // no stall is reported during the first STALL_THRESHOLD (750 ms).
+    assert!(!wd.poll(t0 + Duration::from_millis(500), 0, true, true));
+    assert!(!wd.poll(t0 + Duration::from_millis(749), 0, true, true));
+
+    // After grace period expires, stalled_since anchors on the first stalled poll
+    // and triggers only after another STALL_THRESHOLD without progress.
+    let first_check = t0 + Duration::from_millis(800);
+    assert!(!wd.poll(first_check, 0, true, true));
+    assert!(!wd.poll(first_check + Duration::from_millis(749), 0, true, true));
+    assert!(wd.poll(first_check + Duration::from_millis(750), 0, true, true));
+
+    // Reopen from stall arms the anti-thrash cooldown (1500 ms).
+    let reopened = first_check + Duration::from_millis(750);
+    wd.on_stream_opened(reopened, 0, true);
+    assert!(!wd.poll(reopened + Duration::from_millis(800), 0, true, true));
+    assert!(!wd.poll(reopened + Duration::from_millis(1499), 0, true, true));
+    // Once cooldown ends, stall detection arms and fires after STALL_THRESHOLD.
+    let post_cd = reopened + Duration::from_millis(1500);
+    assert!(!wd.poll(post_cd, 0, true, true));
+    assert!(wd.poll(post_cd + Duration::from_millis(750), 0, true, true));
+
+    // Normal progress resets stalled_since and clears any pending cooldown.
+    let reopen2 = post_cd + Duration::from_millis(800);
+    wd.on_stream_opened(reopen2, 10, true);
+    let progressed = reopen2 + Duration::from_millis(100);
+    assert!(!wd.poll(progressed, 11, true, true));
+    // First stalled poll after grace anchors stalled_since; trigger fires 750 ms later.
+    let stall_anchor = reopen2 + Duration::from_millis(800);
+    assert!(!wd.poll(stall_anchor, 11, true, true));
+    assert!(!wd.poll(stall_anchor + Duration::from_millis(749), 11, true, true));
+    assert!(wd.poll(stall_anchor + Duration::from_millis(750), 11, true, true));
+
+    // Counter wraparound safety: u64::MAX -> 0 counts as progress.
+    let wrap_base = progressed + Duration::from_millis(1000);
+    wd.on_stream_opened(wrap_base, u64::MAX, false);
+    let after_open = wrap_base + Duration::from_millis(1000);
+    assert!(!wd.poll(after_open, u64::MAX, true, true));
+    assert!(!wd.poll(after_open + Duration::from_millis(500), 0, true, true));
+    let wrap_stall_anchor = after_open + Duration::from_millis(501);
+    assert!(!wd.poll(wrap_stall_anchor, 0, true, true));
+    assert!(!wd.poll(wrap_stall_anchor + Duration::from_millis(749), 0, true, true));
+    assert!(wd.poll(wrap_stall_anchor + Duration::from_millis(750), 0, true, true));
+
+    // DTX silence / prebuffer inactive / empty FIFO must suppress stall detection
+    // and clear stalled_since.
+    let guard_t = after_open + Duration::from_millis(2000);
+    assert!(!wd.poll(guard_t, 0, false, true));
+    assert!(!wd.poll(guard_t + Duration::from_millis(2000), 0, true, false));
+    assert!(!wd.poll(guard_t + Duration::from_millis(2100), 0, true, true));
+}
+
+#[test]
+fn test_reported_scan_shield_telemetry_gates_on_gaming_lock() {
+    let now = Instant::now();
+    let active_until = Some(now + Duration::from_secs(5));
+    let expired = now.checked_sub(Duration::from_secs(1));
+
+    // Under Gaming Lock, both fields MUST be suppressed.
+    assert_eq!(
+        reported_scan_shield_telemetry(true, active_until, 48.0, now),
+        (false, 0)
+    );
+    assert_eq!(
+        reported_scan_shield_telemetry(true, expired, 12.0, now),
+        (false, 0)
+    );
+
+    // With Gaming Lock OFF, active and decaying states report normally.
+    assert_eq!(
+        reported_scan_shield_telemetry(false, active_until, 48.0, now),
+        (true, 120_000)
+    );
+    assert_eq!(
+        reported_scan_shield_telemetry(false, expired, 4.0, now),
+        (true, 10_000)
+    );
+    assert_eq!(
+        reported_scan_shield_telemetry(false, expired, 0.0, now),
+        (false, 0)
+    );
+    assert_eq!(
+        reported_scan_shield_telemetry(false, None, -3.0, now),
+        (false, 0)
+    );
+}
+

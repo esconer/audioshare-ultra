@@ -326,10 +326,13 @@ struct CallbackContext {
     /// or empty ring read) so the RX loop can arm a fade-in and widen the
     /// jitter cushion instead of letting silent underruns click.
     ring_underruns: CachePadded<AtomicU32>,
-    /// Linux/Android kernel TID of the AAudio output callback thread, captured
-    /// once on the first callback so ADPF hint sessions can pin/boost the RT
-    /// callback thread on big cores without ongoing syscall overhead.
+    /// Kernel TID of the AAudio output callback thread, captured once on the
+    /// first callback so ADPF hint sessions can pin/boost the RT callback
+    /// thread on big cores without ongoing syscall overhead.
     callback_tid: CachePadded<AtomicI32>,
+    /// Monotonic lock-free count of completed/entered AAudio output callbacks.
+    /// Polled by `CallbackStallWatchdog` to detect a wedged HAL callback thread.
+    callback_count: CachePadded<AtomicU64>,
     /// Actual AAudio output format (`AAUDIO_FORMAT_PCM_FLOAT` or
     /// `AAUDIO_FORMAT_PCM_I16`) stored before `requestStart` so the RT
     /// callback safely matches the HAL buffer layout.
@@ -354,6 +357,7 @@ extern "C" fn aaudio_output_callback(
     }
     unsafe {
         let ctx = &*(user_data as *const CallbackContext);
+        ctx.callback_count.0.fetch_add(1, Ordering::Relaxed);
         if ctx.callback_tid.0.load(Ordering::Relaxed) == 0 {
             ctx.callback_tid.0.store(libc::gettid(), Ordering::Relaxed);
         }
@@ -504,6 +508,16 @@ impl AAudioOutputGuard {
             return 0;
         }
         unsafe { (*self.ctx_ptr).callback_tid.0.load(Ordering::Relaxed) }
+    }
+
+    /// Monotonic lock-free count of AAudio output callback invocations since
+    /// this stream opened.
+    #[inline]
+    pub fn callback_count(&self) -> u64 {
+        if self.ctx_ptr.is_null() {
+            return 0;
+        }
+        unsafe { (*self.ctx_ptr).callback_count.0.load(Ordering::Relaxed) }
     }
 
     /// The rate AAudio actually opened, which may be 44.1 kHz on an A2DP
@@ -716,6 +730,7 @@ impl AAudioOutputGuard {
                 disconnected: CachePadded(AtomicBool::new(false)),
                 ring_underruns: CachePadded(AtomicU32::new(0)),
                 callback_tid: CachePadded(AtomicI32::new(0)),
+                callback_count: CachePadded(AtomicU64::new(0)),
                 actual_format: AtomicI32::new(requested_format),
                 actual_channels: AtomicI32::new(2),
                 scratch: core::cell::UnsafeCell::new([0.0f32; 512]),
