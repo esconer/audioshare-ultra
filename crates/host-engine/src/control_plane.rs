@@ -1,27 +1,36 @@
 //! Host control plane: client registry, loss/probe/BT governors, FEC & datagram planning,
 //! and `ASULCTR3`/`ASULHST3`/`ASULBYE1` packet helpers.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use audioshare_protocol::crypto::SessionKey;
+use audioshare_protocol::crypto::{CipherSuite, SessionKey};
 use audioshare_protocol::lpc_lossless::{
     encode_fec_subframe, encode_lpc_red_subframe, QualityProfile, ADPCM_FEC_BYTES,
     MAX_LPC_RED_BYTES,
 };
 use audioshare_protocol::opus_codec::{OpusFrameSize, OpusStreamEncoder, MAX_OPUS_SUBFRAME_BYTES};
 use audioshare_protocol::wire::{
-    negotiate_capabilities, pack_datagram_with_capabilities, CapabilityPacket, CodecMode,
-    FeedbackReplayWindow, HostStatePacket, StreamPreset, WireHeader, CAPABILITY_LEN,
-    CAP_EXT_NEGOTIATION, HEADER_LEN, HOST_STATE_LEN, LOCAL_SUPPORTED_CAPS, MAC_TAG_LEN,
+    local_supported_caps, negotiate_capabilities, negotiate_cipher_suite,
+    pack_datagram_with_capabilities, CapabilityPacket, CodecMode, FeedbackReplayWindow,
+    HostStatePacket, NowPlayingPacket, StreamPreset, WireHeader, CAPABILITY_LEN,
+    CAP_EXT_NEGOTIATION, HEADER_LEN,
+    HOST_STATE_LEN, MAC_TAG_LEN,
 };
+#[cfg(test)]
+use audioshare_protocol::wire::LOCAL_SUPPORTED_CAPS;
 use audioshare_protocol::{MAX_SAFE_UDP_PAYLOAD, SUBFRAME_STEREO_SAMPLES};
 
 use crate::telemetry::HostTelemetry;
 use crate::HostEngine;
+
+#[path = "udp_batch_tx.rs"]
+pub(crate) mod udp_batch_tx;
+use udp_batch_tx::{send_single, UdpBatchTx};
 
 pub(crate) const CONTROL_MAGIC_HELLO: &[u8; 8] = b"ASULTRA1";
 /// Goodbye datagram emitted by a registered client or `AdbUsbWatcher` when
@@ -94,19 +103,23 @@ pub(crate) const LEGACY_GAMING_LOCK_SUPPRESS_WINDOW: Duration = Duration::from_m
 /// Lossless (zero-click, identical CodecMode::StudioLosslessLpc & 0 ms lookahead).
 pub(crate) const SMART_AUTO_MASTER_DEMOTE_LOSS_PERMILLE: u16 = 5;
 /// Clean dwell required in Opus `<= 120‰` (`224k/320k sf=2`) before Smart Auto
-/// may probe back into 16-bit `StudioLosslessLpc`.
+/// may probe back into 16-bit `StudioLosslessLpc` when `fast_collapses == 0`.
 pub(crate) const SMART_AUTO_PROBE_DWELL: Duration = Duration::from_secs(15);
+/// Doubled clean dwell required before re-probing Lossless once at least one
+/// fast collapse has been observed (`fast_collapses >= 1`), slowing down
+/// re-probes before the 2nd collapse engages the 300 s lockout.
+pub(crate) const SMART_AUTO_PROBE_DWELL_BACKOFF: Duration = Duration::from_secs(30);
 /// Collapse out of Lossless back into Opus faster than this indicates the
-/// Wi-Fi link cannot sustain lossless airtime.
-pub(crate) const SMART_AUTO_FAST_COLLAPSE_WINDOW: Duration = Duration::from_secs(5);
-/// Consecutive fast (`< 5 s`) collapses before engaging the Lossless lockout.
+/// Wi-Fi link cannot sustain lossless airtime (covers real-device 7.7s/11.7s/15.1s collapses).
+pub(crate) const SMART_AUTO_FAST_COLLAPSE_WINDOW: Duration = Duration::from_secs(25);
+/// Consecutive fast (`< 25 s`) collapses before engaging the Lossless lockout.
 pub(crate) const SMART_AUTO_LOCKOUT_COLLAPSE_COUNT: u8 = 2;
 /// Duration Smart Auto stays pinned to Opus (`release_floor = 46‰`) after
 /// repeated fast collapses out of Lossless.
 pub(crate) const SMART_AUTO_LOSSLESS_LOCKOUT: Duration = Duration::from_secs(300);
 /// Clean Lossless hold required to clear the fast-collapse counter and re-enable
 /// opportunistic `pair_fec`.
-pub(crate) const SMART_AUTO_COLLAPSE_RESET_AFTER: Duration = Duration::from_secs(15);
+pub(crate) const SMART_AUTO_COLLAPSE_RESET_AFTER: Duration = Duration::from_secs(60);
 /// Floor passed to [`LossGovernor::update_with_floor`] while the probe dwell or
 /// Lossless lockout is active so the governor holds at `Opus 256k/320k sf=2`
 /// without stamping `last_release_at`.
@@ -132,6 +145,91 @@ pub(crate) const SMART_AUTO_HOLD_RESET_AFTER: Duration = Duration::from_secs(90)
 /// Ceiling for the escalated hold window (12 -> 36 -> 90 s).
 pub(crate) const SMART_AUTO_MAX_HOLD_SECS: u64 = 90;
 
+/// Deadband (ms) inside which small downstream delay fluctuations are ignored
+/// and the consecutive hysteresis streak is reset.
+pub(crate) const GROUP_DELAY_HYST_DEADBAND_MS: u16 = 2;
+/// Jump threshold (ms) at or above which downstream delay snaps immediately
+/// without waiting for consecutive confirmation ticks.
+pub(crate) const GROUP_DELAY_HYST_SNAP_MS: u16 = 6;
+/// Consecutive ticks in the same direction (within `3..=5` ms) required to
+/// publish a new downstream delay value.
+pub(crate) const GROUP_DELAY_HYST_CONFIRM_TICKS: u8 = 3;
+
+/// Pure, zero-allocation hysteresis step for `max_client_downstream_delay_ms`.
+///
+/// Returns `(next_published_ms, next_signed_streak)`:
+/// - `raw_max == 0` -> `(0, 0)` (immediate reset when all clients mute/disconnect).
+/// - `published == 0` -> `(raw_max, 0)` (immediate first-client acquisition).
+/// - `|raw_max - published| >= 6` -> `(raw_max, 0)` (immediate snap on large jump).
+/// - `|raw_max - published| <= 2` -> `(published, 0)` (deadband absorbs noise).
+/// - `3..=5` ms -> increment signed streak in direction `+1`/`-1` (reversing
+///   direction resets streak to `±1`). Once `streak.unsigned_abs() >= 3`, publish
+///   `raw_max` and reset streak to `0`.
+#[inline]
+pub(crate) fn step_group_delay_hysteresis(
+    published: u16,
+    raw_max: u16,
+    streak: i8,
+) -> (u16, i8) {
+    if raw_max == 0 {
+        return (0, 0);
+    }
+    if published == 0 {
+        return (raw_max, 0);
+    }
+    let diff = raw_max as i32 - published as i32;
+    let abs_diff = diff.unsigned_abs() as u16;
+    if abs_diff >= GROUP_DELAY_HYST_SNAP_MS {
+        return (raw_max, 0);
+    }
+    if abs_diff <= GROUP_DELAY_HYST_DEADBAND_MS {
+        return (published, 0);
+    }
+    let dir: i8 = if diff > 0 { 1 } else { -1 };
+    let next_streak = if (dir > 0 && streak > 0) || (dir < 0 && streak < 0) {
+        streak.saturating_add(dir)
+    } else {
+        dir
+    };
+    if next_streak.unsigned_abs() >= GROUP_DELAY_HYST_CONFIRM_TICKS {
+        (raw_max, 0)
+    } else {
+        (published, next_streak)
+    }
+}
+
+/// Zero-cost monotonic clock abstraction so production runs on `Instant` while
+/// Kani harnesses execute the exact same governor logic on `Duration` offsets
+/// with zero `unsafe` and zero `clock_gettime` FFI calls.
+pub(crate) trait GovernorClock: Copy + Ord + std::ops::Add<Duration, Output = Self> {
+    fn saturating_duration_since(self, earlier: Self) -> Duration;
+    fn saturating_add(self, duration: Duration) -> Self;
+}
+
+impl GovernorClock for Instant {
+    #[inline]
+    fn saturating_duration_since(self, earlier: Self) -> Duration {
+        Instant::saturating_duration_since(&self, earlier)
+    }
+
+    #[inline]
+    fn saturating_add(self, duration: Duration) -> Self {
+        self.checked_add(duration).unwrap_or(self)
+    }
+}
+
+impl GovernorClock for Duration {
+    #[inline]
+    fn saturating_duration_since(self, earlier: Self) -> Duration {
+        self.saturating_sub(earlier)
+    }
+
+    #[inline]
+    fn saturating_add(self, duration: Duration) -> Self {
+        Duration::saturating_add(self, duration)
+    }
+}
+
 /// Fast-attack / paced-release governor for Smart Auto.
 ///
 /// A new loss report above the compression threshold immediately wins and
@@ -147,24 +245,26 @@ pub(crate) const SMART_AUTO_MAX_HOLD_SECS: u64 = 90;
 /// On a congested 2.4 GHz link the estimate can flap between lossless and
 /// compressed every few seconds. Every time loss returns within
 /// `SMART_AUTO_RELEASE_REARM_WINDOW` of a release, the hold backs off
-/// (`hold_secs`) 5 -> 15 -> 45 s, so repeated oscillations progressively slow
-/// the codec churn instead of recreating Opus at a fixed 5 s cadence. A long,
+/// (`hold_secs`) 12 -> 36 -> 90 s, so repeated oscillations progressively slow
+/// the codec churn instead of recreating Opus at a fixed 12 s cadence. A long,
 /// uninterrupted sub-threshold stretch (`SMART_AUTO_HOLD_RESET_AFTER`) clears
-/// the back-off back to the base 5 s hold.
+/// the back-off back to the base 12 s hold.
 #[derive(Debug)]
-pub(crate) struct LossGovernor {
+pub(crate) struct LossGovernorGeneric<T> {
     pub(crate) value: u16,
-    pub(crate) hold_until: Instant,
-    pub(crate) last_step: Instant,
+    pub(crate) hold_until: T,
+    pub(crate) last_step: T,
     /// Instant the estimate last crossed from compressed to sub-threshold.
     /// `None` while compressed or before the first release.
-    pub(crate) last_release_at: Option<Instant>,
-    /// Length of the current hold window in seconds (5 -> 15 -> 45).
+    pub(crate) last_release_at: Option<T>,
+    /// Length of the current hold window in seconds (12 -> 36 -> 90).
     pub(crate) hold_secs: u64,
 }
 
-impl LossGovernor {
-    pub(crate) fn new(now: Instant) -> Self {
+pub(crate) type LossGovernor = LossGovernorGeneric<Instant>;
+
+impl<T: GovernorClock> LossGovernorGeneric<T> {
+    pub(crate) fn new(now: T) -> Self {
         Self {
             value: 0,
             hold_until: now,
@@ -175,7 +275,7 @@ impl LossGovernor {
     }
 
     #[cfg(any(test, feature = "sim-internals"))]
-    pub(crate) fn update(&mut self, raw: u16, now: Instant) -> u16 {
+    pub(crate) fn update(&mut self, raw: u16, now: T) -> u16 {
         self.update_with_floor(raw, 0, now)
     }
 
@@ -185,10 +285,10 @@ impl LossGovernor {
     /// governor still steps down through compressed rungs (`160k sf4` ->
     /// `224k sf2` -> `256k/320k sf2`) without crossing into lossless or
     /// prematurely stamping `last_release_at`.
-    pub(crate) fn update_with_floor(&mut self, raw: u16, release_floor: u16, now: Instant) -> u16 {
+    pub(crate) fn update_with_floor(&mut self, raw: u16, release_floor: u16, now: T) -> u16 {
         if raw > SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE {
             // Loss returned shortly after a release: that is the flapping
-            // pattern the plain 5 s hold could not damp. Back the hold window
+            // pattern the plain 12 s hold could not damp. Back the hold window
             // off and consume the release so a burst of high reports in one
             // episode only escalates once.
             if self
@@ -246,24 +346,36 @@ impl LossGovernor {
 /// Probes back from Opus into 16-bit `StudioLosslessLpc` in `SmartAuto` on Wi-Fi.
 ///
 /// Requires 15 s of clean dwell in `<= 120‰` (`Opus 224k/320k sf=2`) before
-/// permitting `LossGovernor` to release below `46‰`, suppresses 2-sf
-/// opportunistic `pair_fec` after a `< 5 s` collapse out of Lossless, and
-/// engages a 300 s Lossless lockout after 2 consecutive `< 5 s` collapses.
+/// permitting `LossGovernor` to release below `46‰` (doubled to 30 s once
+/// `fast_collapses >= 1`), suppresses 2-sf opportunistic `pair_fec` after a
+/// `< 25 s` collapse out of Lossless, and engages a 300 s Lossless lockout
+/// after 2 consecutive `< 25 s` collapses.
 #[derive(Debug)]
-pub(crate) struct SmartAutoProbeGate {
-    pub(crate) dwell_since: Option<Instant>,
-    pub(crate) last_entered_lossless: Option<Instant>,
+pub(crate) struct SmartAutoProbeGateGeneric<T> {
+    pub(crate) dwell_since: Option<T>,
+    pub(crate) last_entered_lossless: Option<T>,
+    pub(crate) last_tick: Option<T>,
     pub(crate) was_lossless: bool,
     pub(crate) fast_collapses: u8,
-    pub(crate) lockout_until: Option<Instant>,
+    pub(crate) lockout_until: Option<T>,
     pub(crate) suppress_pair_fec: bool,
 }
 
-impl SmartAutoProbeGate {
+pub(crate) type SmartAutoProbeGate = SmartAutoProbeGateGeneric<Instant>;
+
+/// Worst active client p95 jitter threshold (12 ms) at or above which
+/// `SmartAutoProbeGate` clears/pauses its clean dwell timer so Smart Auto does
+/// not unlock `StudioLosslessLpc` in the middle of sustained AP clumping.
+/// Strictly above typical clean Wi-Fi jitter (1-5 ms) and above
+/// [`SMART_AUTO_4SF_CLEAN_RELEASE_MAX_JITTER_US`] (8 ms).
+pub(crate) const SMART_AUTO_LOSSLESS_PROBE_MAX_JITTER_US: u16 = 12_000;
+
+impl<T: GovernorClock> SmartAutoProbeGateGeneric<T> {
     pub(crate) fn new() -> Self {
         Self {
             dwell_since: None,
             last_entered_lossless: None,
+            last_tick: None,
             was_lossless: false,
             fast_collapses: 0,
             lockout_until: None,
@@ -277,6 +389,7 @@ impl SmartAutoProbeGate {
         let cleared_lockout = self.lockout_until.take().is_some();
         self.dwell_since = None;
         self.last_entered_lossless = None;
+        self.last_tick = None;
         self.was_lossless = false;
         self.fast_collapses = 0;
         self.suppress_pair_fec = false;
@@ -284,12 +397,26 @@ impl SmartAutoProbeGate {
     }
 
     /// Compute `release_floor` for [`LossGovernor::update_with_floor`] and
-    /// return `(release_floor, lockout_expired)`.
+    /// return `(release_floor, lockout_expired)` (assuming low jitter).
+    #[cfg(any(test, feature = "sim-internals"))]
     pub(crate) fn release_floor(
         &mut self,
         raw_loss_permille: u16,
-        governor: &LossGovernor,
-        now: Instant,
+        governor: &LossGovernorGeneric<T>,
+        now: T,
+    ) -> (u16, bool) {
+        self.release_floor_with_jitter(raw_loss_permille, 0, governor, now)
+    }
+
+    /// Compute `release_floor` for [`LossGovernor::update_with_floor`] and
+    /// return `(release_floor, lockout_expired)`, clearing/pausing probe dwell
+    /// whenever `jitter_p95_us >= SMART_AUTO_LOSSLESS_PROBE_MAX_JITTER_US`.
+    pub(crate) fn release_floor_with_jitter(
+        &mut self,
+        raw_loss_permille: u16,
+        jitter_p95_us: u16,
+        governor: &LossGovernorGeneric<T>,
+        now: T,
     ) -> (u16, bool) {
         let mut lockout_expired = false;
         if let Some(until) = self.lockout_until {
@@ -298,16 +425,21 @@ impl SmartAutoProbeGate {
                 lockout_expired = true;
             }
         }
-        self.sync_dwell(raw_loss_permille, governor, now);
+        self.sync_dwell_with_jitter(raw_loss_permille, jitter_p95_us, governor, now);
         if self.lockout_until.is_some() {
             return (SMART_AUTO_PROBE_HOLD_FLOOR_PERMILLE, lockout_expired);
         }
         if governor.value <= SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE {
             return (0, lockout_expired);
         }
+        let required_dwell = if self.fast_collapses >= 1 {
+            SMART_AUTO_PROBE_DWELL_BACKOFF
+        } else {
+            SMART_AUTO_PROBE_DWELL
+        };
         let dwell_met = self
             .dwell_since
-            .map(|since| now.saturating_duration_since(since) >= SMART_AUTO_PROBE_DWELL)
+            .map(|since| now.saturating_duration_since(since) >= required_dwell)
             .unwrap_or(false);
         let floor = if dwell_met {
             0
@@ -317,11 +449,30 @@ impl SmartAutoProbeGate {
         (floor, lockout_expired)
     }
 
-    /// Arm or clear `dwell_since` based on current governor state.
-    pub(crate) fn sync_dwell(&mut self, raw_loss_permille: u16, governor: &LossGovernor, now: Instant) {
+    /// Arm or clear `dwell_since` based on current governor state (assuming low jitter).
+    #[cfg(feature = "sim-internals")]
+    pub(crate) fn sync_dwell(
+        &mut self,
+        raw_loss_permille: u16,
+        governor: &LossGovernorGeneric<T>,
+        now: T,
+    ) {
+        self.sync_dwell_with_jitter(raw_loss_permille, 0, governor, now);
+    }
+
+    /// Arm or clear `dwell_since` based on current governor state and worst
+    /// active client `jitter_p95_us`.
+    pub(crate) fn sync_dwell_with_jitter(
+        &mut self,
+        raw_loss_permille: u16,
+        jitter_p95_us: u16,
+        governor: &LossGovernorGeneric<T>,
+        now: T,
+    ) {
         if governor.value <= SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE
             || raw_loss_permille > SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE
             || governor.value > SMART_AUTO_HIGH_LOSS_THRESHOLD_PERMILLE
+            || jitter_p95_us >= SMART_AUTO_LOSSLESS_PROBE_MAX_JITTER_US
             || now < governor.hold_until
         {
             self.dwell_since = None;
@@ -330,15 +481,58 @@ impl SmartAutoProbeGate {
         }
     }
 
+    /// Pause the active Lossless and dwell timers across a DTX silence gap so
+    /// silent intervals do not count toward the 25 s fast-collapse window, the
+    /// 60 s collapse-reset threshold, or the 15 s / 30 s probe dwell window.
+    ///
+    /// Note: `lockout_until` intentionally keeps ticking on wall-clock time
+    /// across silence gaps (300 s cooldown design tradeoff).
+    pub(crate) fn observe_dtx_silence(&mut self, now: T) {
+        if let Some(prev) = self.last_tick {
+            if now < prev {
+                return;
+            }
+        }
+        let delta = self
+            .last_tick
+            .map(|prev| now.saturating_duration_since(prev))
+            .unwrap_or(Duration::ZERO);
+        self.last_tick = Some(now);
+        if self.was_lossless {
+            if let Some(entered_at) = self.last_entered_lossless {
+                self.last_entered_lossless = Some(entered_at.saturating_add(delta));
+            }
+        }
+        if let Some(dwell_at) = self.dwell_since {
+            self.dwell_since = Some(dwell_at.saturating_add(delta));
+        }
+    }
+
     /// Observe the final transmitted codec mode for `SmartAuto` Wi-Fi packets.
-    /// Returns `true` when 2 consecutive `< 5 s` collapses engage the 300 s
+    /// Returns `true` when 2 consecutive `< 25 s` collapses engage the 300 s
     /// Lossless lockout.
     pub(crate) fn observe_tx_mode(
         &mut self,
         codec_mode: CodecMode,
         worst_loss_permille: u16,
-        now: Instant,
+        now: T,
     ) -> bool {
+        self.observe_tx_mode_with_jitter(codec_mode, worst_loss_permille, false, now)
+    }
+
+    pub(crate) fn observe_tx_mode_with_jitter(
+        &mut self,
+        codec_mode: CodecMode,
+        worst_loss_permille: u16,
+        jitter_forced_exit: bool,
+        now: T,
+    ) -> bool {
+        if let Some(prev) = self.last_tick {
+            if now < prev {
+                return false;
+            }
+        }
+        self.last_tick = Some(now);
         if codec_mode == CodecMode::StudioLosslessLpc {
             if !self.was_lossless {
                 self.was_lossless = true;
@@ -357,7 +551,9 @@ impl SmartAutoProbeGate {
             self.was_lossless = false;
             let entered_at = self.last_entered_lossless.take();
             // Guard against normal BT-earbud switching where loss stays <= 45‰.
-            if worst_loss_permille > SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE {
+            // Off-BT jitter-forced Lossless exits (`jitter_forced_exit == true`)
+            // still count as a collapse so 0%-loss high-jitter links cannot churn.
+            if worst_loss_permille > SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE || jitter_forced_exit {
                 let is_fast = entered_at
                     .map(|t| now.saturating_duration_since(t) < SMART_AUTO_FAST_COLLAPSE_WINDOW)
                     .unwrap_or(false);
@@ -369,10 +565,10 @@ impl SmartAutoProbeGate {
                         return true;
                     }
                 }
-                // Note: do NOT reset `fast_collapses` on a 5..15 s collapse;
-                // only surviving >= SMART_AUTO_COLLAPSE_RESET_AFTER (15 s) in
+                // Note: do NOT reset `fast_collapses` on a 25..60 s collapse;
+                // only surviving >= SMART_AUTO_COLLAPSE_RESET_AFTER (60 s) in
                 // Lossless clears `fast_collapses` (handled above). This stops
-                // links with periodic 2.5-10 s Wi-Fi clumps from ping-ponging
+                // links with periodic Wi-Fi clumps from ping-ponging
                 // Opus <-> Lossless indefinitely.
             }
         }
@@ -395,8 +591,29 @@ pub(crate) fn reset_probe_gate(probe_gate: &mut SmartAutoProbeGate, reason: &str
     }
 }
 
+#[cfg(any(test, feature = "sim-internals"))]
 pub(crate) fn update_smart_auto_governor(
     raw_worst: u16,
+    profile: QualityProfile,
+    all_usb: bool,
+    loss_governor: &mut LossGovernor,
+    probe_gate: &mut SmartAutoProbeGate,
+    now: Instant,
+) {
+    update_smart_auto_governor_with_jitter(
+        raw_worst,
+        0,
+        profile,
+        all_usb,
+        loss_governor,
+        probe_gate,
+        now,
+    );
+}
+
+pub(crate) fn update_smart_auto_governor_with_jitter(
+    raw_worst: u16,
+    jitter_p95_us: u16,
     profile: QualityProfile,
     all_usb: bool,
     loss_governor: &mut LossGovernor,
@@ -411,12 +628,13 @@ pub(crate) fn update_smart_auto_governor(
         loss_governor.update_with_floor(raw_worst, 0, now);
         return;
     }
-    let (release_floor, lockout_expired) = probe_gate.release_floor(raw_worst, loss_governor, now);
+    let (release_floor, lockout_expired) =
+        probe_gate.release_floor_with_jitter(raw_worst, jitter_p95_us, loss_governor, now);
     if lockout_expired {
         audioshare_protocol::diagnostics::info("host-tx", "lossless_lockout=cleared reason=expired");
     }
     loss_governor.update_with_floor(raw_worst, release_floor, now);
-    probe_gate.sync_dwell(raw_worst, loss_governor, now);
+    probe_gate.sync_dwell_with_jitter(raw_worst, jitter_p95_us, loss_governor, now);
 }
 
 /// Consecutive-high-loss-window gate for Smart Auto's 2 sf -> 4 sf escalation.
@@ -429,10 +647,14 @@ pub(crate) fn update_smart_auto_governor(
 /// threshold. Reports from several clients inside one window are collapsed via
 /// a wall-clock gate, so a 5-client session cannot arm it in one tick.
 ///
+/// Sustained high p95 jitter with low packet loss (e.g. rhythmic Wi-Fi AP
+/// clumping) also arms 4-subframe framing via `jitter_armed` after
+/// [`SMART_AUTO_HIGH_JITTER_4SF_ESCALATION_WINDOWS`] consecutive feedback
+/// windows at or above [`SMART_AUTO_HIGH_JITTER_4SF_THRESHOLD_US`].
+///
 /// Once armed, the gate stays armed while the governor's paced estimate still
-/// reports high loss (its 12-90 s hold), so framing does not flap back to 5 ms
-/// during the hold. It disarms only after the estimate falls below the
-/// high-loss tier.
+/// reports high loss (its 12-90 s hold) or while jitter remains elevated, so
+/// framing does not flap back to 5 ms prematurely.
 /// Clean feedback threshold (`<= 15‰`) and consecutive window count (`12` = 6.0 s)
 /// to step Smart Auto framing back from `Opus sf=4` to `Opus sf=2` after a roam
 /// or storm recovery without waiting for `LossGovernor`'s 12 s hold + crawl,
@@ -440,12 +662,21 @@ pub(crate) fn update_smart_auto_governor(
 pub(crate) const SMART_AUTO_4SF_CLEAN_RELEASE_PERMILLE: u16 = 15;
 pub(crate) const SMART_AUTO_4SF_CLEAN_RELEASE_WINDOWS: u8 = 12;
 pub(crate) const SMART_AUTO_4SF_CLEAN_RELEASE_MAX_JITTER_US: u16 = 8_000;
+/// Worst active client p95 jitter threshold (45 ms) and consecutive feedback
+/// window count (6 windows = ~3.0 s at 500 ms cadence) required to arm
+/// `jitter_armed` (`Opus sf=4`) during sustained clumpy low-loss Wi-Fi.
+/// Strictly above clean Wi-Fi jitter (1-5 ms) and above
+/// [`SMART_AUTO_LOSSLESS_PROBE_MAX_JITTER_US`] (12 ms).
+pub(crate) const SMART_AUTO_HIGH_JITTER_4SF_THRESHOLD_US: u16 = 45_000;
+pub(crate) const SMART_AUTO_HIGH_JITTER_4SF_ESCALATION_WINDOWS: u8 = 6;
 
 #[derive(Debug)]
 pub(crate) struct HighLossWindowGate {
     pub(crate) consecutive_windows: u8,
+    pub(crate) consecutive_jitter_windows: u8,
     pub(crate) consecutive_clean_windows: u8,
     pub(crate) armed: bool,
+    pub(crate) jitter_armed: bool,
     pub(crate) last_observed_at: Option<Instant>,
 }
 
@@ -453,8 +684,10 @@ impl HighLossWindowGate {
     pub(crate) fn new() -> Self {
         Self {
             consecutive_windows: 0,
+            consecutive_jitter_windows: 0,
             consecutive_clean_windows: 0,
             armed: false,
+            jitter_armed: false,
             last_observed_at: None,
         }
     }
@@ -470,10 +703,13 @@ impl HighLossWindowGate {
     /// estimate, and the worst active client's 95th-percentile jitter in
     /// microseconds. Returns whether 4-subframe framing is permitted.
     ///
-    /// The 6 s fast clean release (`sf=4 -> sf=2` while the governor is still
-    /// holding high loss) requires both `raw_loss_permille <= 15‰` and
-    /// `jitter_p95_us < 8_000` (8 ms) so clumpy Wi-Fi APs do not flap
-    /// `sf=4 <-> sf=2` every 6 s.
+    /// - High loss (`> 120‰`) arms `self.armed` after 2 consecutive windows
+    ///   (or 1 window at `>= 450‰`).
+    /// - Sustained severe AP-clump jitter (`>= 45_000 us`) arms `self.jitter_armed` after
+    ///   6 consecutive windows even when raw loss stays near 0%.
+    /// - The 6 s fast clean release (`sf=4 -> sf=2`) requires both
+    ///   `raw_loss_permille <= 15‰` and `jitter_p95_us < 8_000` (8 ms) so
+    ///   clumpy Wi-Fi APs do not flap `sf=4 <-> sf=2` every 6 s.
     pub(crate) fn observe_with_jitter(
         &mut self,
         raw_loss_permille: u16,
@@ -487,7 +723,7 @@ impl HighLossWindowGate {
             .unwrap_or(false)
         {
             // Same feedback window: a second client's report must not count.
-            return self.armed;
+            return self.allows_four_subframes();
         }
         self.last_observed_at = Some(now);
         if raw_loss_permille > SMART_AUTO_HIGH_LOSS_THRESHOLD_PERMILLE {
@@ -511,8 +747,21 @@ impl HighLossWindowGate {
                 self.consecutive_clean_windows = 0;
             }
         }
+        if jitter_p95_us >= SMART_AUTO_HIGH_JITTER_4SF_THRESHOLD_US {
+            self.consecutive_jitter_windows = self
+                .consecutive_jitter_windows
+                .saturating_add(1)
+                .min(SMART_AUTO_HIGH_JITTER_4SF_ESCALATION_WINDOWS);
+            self.consecutive_clean_windows = 0;
+        } else {
+            self.consecutive_jitter_windows = 0;
+        }
         if self.consecutive_windows >= SMART_AUTO_HIGH_LOSS_ESCALATION_WINDOWS {
             self.armed = true;
+            self.consecutive_clean_windows = 0;
+        }
+        if self.consecutive_jitter_windows >= SMART_AUTO_HIGH_JITTER_4SF_ESCALATION_WINDOWS {
+            self.jitter_armed = true;
             self.consecutive_clean_windows = 0;
         }
         if governed_loss_permille <= SMART_AUTO_HIGH_LOSS_THRESHOLD_PERMILLE
@@ -521,22 +770,36 @@ impl HighLossWindowGate {
         {
             self.armed = false;
         }
-        self.armed
+        if self.jitter_armed
+            && self.consecutive_clean_windows >= SMART_AUTO_4SF_CLEAN_RELEASE_WINDOWS
+        {
+            self.jitter_armed = false;
+        }
+        self.allows_four_subframes()
     }
 
-    /// Disarm once the paced governor decays below the high-loss tier without
-    /// counting stale per-client loss reports as a fresh consecutive window.
+    /// Disarm the loss-armed path once the paced governor decays below the
+    /// high-loss tier without counting stale per-client loss reports as a fresh
+    /// consecutive window. Does NOT wipe `jitter_armed` (or its clean-release
+    /// counter) when low loss coincides with sustained high jitter.
     pub(crate) fn sync_governor(&mut self, governed_loss_permille: u16) {
         if governed_loss_permille <= SMART_AUTO_HIGH_LOSS_THRESHOLD_PERMILLE {
             self.armed = false;
             self.consecutive_windows = 0;
-            self.consecutive_clean_windows = 0;
+            if !self.jitter_armed {
+                self.consecutive_clean_windows = 0;
+            }
         }
     }
 
     #[inline]
     pub(crate) fn allows_four_subframes(&self) -> bool {
-        self.armed
+        self.armed || self.jitter_armed
+    }
+
+    #[inline]
+    pub(crate) fn is_jitter_armed(&self) -> bool {
+        self.jitter_armed
     }
 }
 
@@ -1457,9 +1720,37 @@ pub(crate) fn batch_has_capability_ext(
         })
 }
 
+/// Compute the effective session [`CipherSuite`] across all `targets`.
+///
+/// Intersects `host_caps` with every target's negotiated `ASULCAP1` capability
+/// bitmask. Returns [`CipherSuite::Aes128Gcm`] **only** when `targets` is
+/// non-empty, `host_caps` advertises `CAP_CIPHER_AES128_GCM`, and every
+/// connected peer in `targets` also advertised `CAP_CIPHER_AES128_GCM`.
+/// Missing peers, empty target lists, or any legacy peer lacking the bit safely
+/// fall back to [`CipherSuite::ChaCha20Poly1305`].
+#[cfg_attr(not(test), allow(dead_code))]
+#[inline]
+pub(crate) fn effective_batch_cipher_suite(
+    host_caps: u32,
+    map: &HashMap<SocketAddr, ConnectedClient>,
+    targets: &[SocketAddr],
+) -> CipherSuite {
+    if targets.is_empty() {
+        return CipherSuite::ChaCha20Poly1305;
+    }
+    let mut all_peers_caps = u32::MAX;
+    for addr in targets {
+        match map.get(addr) {
+            Some(client) => all_peers_caps &= client.negotiated_caps,
+            None => return CipherSuite::ChaCha20Poly1305,
+        }
+    }
+    negotiate_cipher_suite(host_caps, all_peers_caps)
+}
+
 /// Maximum number of recent `ASULCAP1` handshake salts remembered per peer for
 /// replay suppression.
-pub(crate) const MAX_SEEN_CAPABILITY_SALTS: usize = 16;
+pub(crate) const MAX_SEEN_CAPABILITY_SALTS: usize = 128;
 
 /// Handle an incoming `ASULCAP1` capability probe from an already-admitted peer.
 ///
@@ -1508,7 +1799,7 @@ pub(crate) fn apply_capability_probe_with_replay_guard(
         }
         ring.push_back(pkt.session_salt);
     }
-    let negotiated = negotiate_capabilities(LOCAL_SUPPORTED_CAPS, pkt.cap_bits);
+    let negotiated = negotiate_capabilities(local_supported_caps(), pkt.cap_bits);
     entry.negotiated_caps = negotiated;
     Ok(Some(negotiated))
 }
@@ -1519,11 +1810,122 @@ pub(crate) fn send_capability_ack(
     dst: SocketAddr,
     active_key: Option<&SessionKey>,
     negotiated_caps: u32,
+    probe_salt: [u8; 16],
 ) {
-    let ack = CapabilityPacket::new(true, true, negotiated_caps);
+    let mut ack = CapabilityPacket::new(true, true, negotiated_caps);
+    // Echo the client probe's handshake salt so the client can bind this ACK
+    // cryptographically to its pending probe and reject replayed/unsolicited ACKs.
+    ack.session_salt = probe_salt;
     let mut raw = [0u8; CAPABILITY_LEN];
     ack.encode_signed(active_key, &mut raw);
     let _ = socket.send_to(&raw, dst);
+}
+
+thread_local! {
+    /// Thread-local reusable batch transmitter for multi-peer UDP fan-out.
+    ///
+    /// Hoisting `UdpBatchTx<MAX_CONNECTED_CLIENTS>` (~6 KiB on Linux/Android)
+    /// out of `pack_and_send` and `send_host_state_packet` eliminates per-call
+    /// stack zero-initialization while keeping zero steady-state heap
+    /// allocations and preserving the existing `pack_and_send` signature.
+    static THREAD_BATCH_TX: RefCell<UdpBatchTx<MAX_CONNECTED_CLIENTS>> =
+        RefCell::new(UdpBatchTx::new());
+}
+
+#[inline]
+fn send_batch_with_thread_local(
+    socket: &UdpSocket,
+    payload: &[u8],
+    targets: &[SocketAddr],
+    any_peer_has_send_errors: bool,
+    outcomes: &mut Vec<(SocketAddr, PeerSendOutcome)>,
+) -> udp_batch_tx::BatchSendStats {
+    THREAD_BATCH_TX.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut batch_tx) => {
+            batch_tx.send_batch(socket, payload, targets, any_peer_has_send_errors, outcomes)
+        }
+        Err(_) => {
+            // Re-entrant fallback: should never happen on the TX thread.
+            let mut batch_tx = UdpBatchTx::<MAX_CONNECTED_CLIENTS>::new();
+            batch_tx.send_batch(socket, payload, targets, any_peer_has_send_errors, outcomes)
+        }
+    })
+}
+
+#[inline]
+fn record_tx_stats(
+    telemetry: &HostTelemetry,
+    pkt_len: usize,
+    stats: udp_batch_tx::BatchSendStats,
+) {
+    if stats.sent_pkts > 0 {
+        telemetry
+            .packets_sent
+            .fetch_add(stats.sent_pkts, Ordering::Relaxed);
+        telemetry
+            .bytes_sent
+            .fetch_add(stats.sent_pkts * pkt_len as u64, Ordering::Relaxed);
+    }
+    if stats.send_errs > 0 {
+        telemetry
+            .tx_send_errors
+            .fetch_add(stats.send_errs, Ordering::Relaxed);
+    }
+}
+
+/// Packs and sends a datagram using a caller-owned reusable [`UdpBatchTx`]
+/// to eliminate both per-call stack zeroing and TLS borrow overhead on the
+/// hot audio TX path.
+#[allow(clippy::too_many_arguments, dead_code)]
+pub(crate) fn pack_and_send_with_batch(
+    socket: &UdpSocket,
+    datagram: &mut [u8; MAX_SAFE_UDP_PAYLOAD],
+    header: WireHeader,
+    has_capability_ext: bool,
+    primary: &[u8],
+    fec_n1: &[u8],
+    fec_n2: &[u8],
+    session_key: Option<&SessionKey>,
+    targets: &[SocketAddr],
+    telemetry: &HostTelemetry,
+    any_peer_has_send_errors: bool,
+    outcomes: &mut Vec<(SocketAddr, PeerSendOutcome)>,
+    batch_tx: &mut UdpBatchTx<MAX_CONNECTED_CLIENTS>,
+) -> bool {
+    outcomes.clear();
+    if targets.is_empty() {
+        return false;
+    }
+    let Ok(pkt_len) = pack_datagram_with_capabilities(
+        header,
+        has_capability_ext,
+        primary,
+        fec_n1,
+        fec_n2,
+        session_key,
+        datagram,
+    ) else {
+        return false;
+    };
+    let stats = if targets.len() == 1 {
+        send_single(
+            socket,
+            &datagram[..pkt_len],
+            targets[0],
+            any_peer_has_send_errors,
+            outcomes,
+        )
+    } else {
+        batch_tx.send_batch(
+            socket,
+            &datagram[..pkt_len],
+            targets,
+            any_peer_has_send_errors,
+            outcomes,
+        )
+    };
+    record_tx_stats(telemetry, pkt_len, stats);
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1556,38 +1958,24 @@ pub(crate) fn pack_and_send(
     ) else {
         return false;
     };
-    let mut sent_pkts: u64 = 0;
-    let mut send_errs: u64 = 0;
-    for &target_addr in targets {
-        match socket.send_to(&datagram[..pkt_len], target_addr) {
-            Ok(_) => {
-                sent_pkts += 1;
-                if any_peer_has_send_errors {
-                    outcomes.push((target_addr, PeerSendOutcome::Sent));
-                }
-            }
-            Err(err) => {
-                // Non-blocking UDP send failures are otherwise silent (the
-                // socket cannot report an ICMP error from `recv_from`). Count
-                // them so a saturating link is visible in diagnostics.
-                send_errs += 1;
-                if is_fatal_route_error(&err) {
-                    outcomes.push((target_addr, PeerSendOutcome::FatalRouteError));
-                }
-            }
-        }
-    }
-    if sent_pkts > 0 {
-        telemetry.packets_sent.fetch_add(sent_pkts, Ordering::Relaxed);
-        telemetry
-            .bytes_sent
-            .fetch_add(sent_pkts * pkt_len as u64, Ordering::Relaxed);
-    }
-    if send_errs > 0 {
-        telemetry
-            .tx_send_errors
-            .fetch_add(send_errs, Ordering::Relaxed);
-    }
+    let stats = if targets.len() == 1 {
+        send_single(
+            socket,
+            &datagram[..pkt_len],
+            targets[0],
+            any_peer_has_send_errors,
+            outcomes,
+        )
+    } else {
+        send_batch_with_thread_local(
+            socket,
+            &datagram[..pkt_len],
+            targets,
+            any_peer_has_send_errors,
+            outcomes,
+        )
+    };
+    record_tx_stats(telemetry, pkt_len, stats);
     true
 }
 
@@ -1679,8 +2067,49 @@ pub(crate) fn send_host_state_packet(
     };
     let mut raw = [0u8; HOST_STATE_LEN];
     pkt.encode_signed(active_key, &mut raw);
-    for &addr in targets {
-        let _ = socket.send_to(&raw, addr);
+    if targets.len() == 1 {
+        let _ = socket.send_to(&raw, targets[0]);
+    } else {
+        let mut ignored_outcomes = Vec::new();
+        let _ = send_batch_with_thread_local(socket, &raw, targets, false, &mut ignored_outcomes);
+    }
+}
+
+/// Send an authenticated (and AEAD-encrypted when PIN is active) `ASULMET1`
+/// Now-Playing metadata packet unicast to connected clients only.
+pub(crate) fn send_now_playing_packet(
+    socket: &UdpSocket,
+    targets: &[SocketAddr],
+    active_key: Option<&SessionKey>,
+    now_playing: Option<&crate::media_metadata::NowPlayingMetadata>,
+    meta_seq: u32,
+) {
+    if targets.is_empty() {
+        return;
+    }
+    let pkt = match now_playing {
+        Some(np) => NowPlayingPacket {
+            seq: meta_seq,
+            is_playing: np.is_playing,
+            title: np.title.clone(),
+            artist: np.artist.clone(),
+        },
+        None => NowPlayingPacket {
+            seq: meta_seq,
+            is_playing: false,
+            title: String::new(),
+            artist: String::new(),
+        },
+    };
+    let raw = pkt.encode_verified(active_key);
+    if raw.is_empty() {
+        return;
+    }
+    if targets.len() == 1 {
+        let _ = socket.send_to(&raw, targets[0]);
+    } else {
+        let mut ignored_outcomes = Vec::new();
+        let _ = send_batch_with_thread_local(socket, &raw, targets, false, &mut ignored_outcomes);
     }
 }
 
@@ -2000,5 +2429,1065 @@ mod replay_guard_tests {
         assert_eq!(entry.last_seen, stale_last_seen);
         assert_eq!(entry.consecutive_send_errors, 3);
     }
+
+    #[test]
+    fn sync_targets_and_telemetry_ignores_stale_client_jitter_p95() {
+        let now = Instant::now();
+        let fresh_addr: SocketAddr = "192.168.1.10:59010".parse().unwrap();
+        let stale_addr: SocketAddr = "192.168.1.11:59010".parse().unwrap();
+
+        let make_client = |addr: SocketAddr, last_seen: Instant, jitter_p95_us: u16| ConnectedClient {
+            addr,
+            last_seen,
+            bluetooth_delay_ms: 0,
+            hardware_delay_ms: 12,
+            fec_rate_permille: 0,
+            true_loss_permille: 0,
+            late_drop_permille: 0,
+            jitter_p95_us,
+            owd_gradient_ms_x10: 0,
+            is_usb: false,
+            muted: false,
+            gaming_lock: false,
+            client_volume: 100,
+            feedback_window: FeedbackReplayWindow::default(),
+            negotiated_caps: LOCAL_SUPPORTED_CAPS,
+            consecutive_send_errors: 0,
+        };
+
+        let mut map = HashMap::new();
+        map.insert(fresh_addr, make_client(fresh_addr, now - Duration::from_secs(1), 4_500));
+        map.insert(stale_addr, make_client(stale_addr, now - Duration::from_secs(5), 45_000));
+
+        let telemetry = HostTelemetry::default();
+        let mut targets = Vec::new();
+        let mut all_usb = false;
+        let mut cw = Vec::new();
+        let mut aw = Vec::new();
+
+        HostEngine::sync_targets_and_telemetry(
+            &map,
+            &telemetry,
+            &mut targets,
+            &mut all_usb,
+            &mut cw,
+            &mut aw,
+            Some(now),
+        );
+        // Stale client (>= 3 s since last_seen) must not inflate max_client_jitter_p95_us.
+        assert_eq!(telemetry.max_client_jitter_p95_us.load(Ordering::Relaxed), 4_500);
+    }
 }
+
+#[cfg(test)]
+mod smart_auto_boundary_tests {
+    use super::*;
+
+    #[test]
+    fn fast_collapse_window_exact_ms_bounds_and_25_to_60s_preservation() {
+        let base = Instant::now();
+        let mut gate = SmartAutoProbeGate::new();
+
+        // 24,999 ms (< 25 s) is a fast collapse -> increments count and suppresses pair_fec.
+        assert!(!gate.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, base));
+        assert!(!gate.observe_tx_mode(
+            CodecMode::OpusRld,
+            SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE + 1,
+            base + Duration::from_millis(24_999),
+        ));
+        assert_eq!(gate.fast_collapses, 1);
+        assert!(gate.should_suppress_pair_fec());
+        assert!(gate.lockout_until.is_none());
+
+        // 25,000 ms (== SMART_AUTO_FAST_COLLAPSE_WINDOW) is NOT fast and < 60 s:
+        // preserves fast_collapses without incrementing or resetting.
+        let t1 = base + Duration::from_secs(40);
+        assert!(!gate.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, t1));
+        assert!(!gate.observe_tx_mode(
+            CodecMode::OpusRld,
+            80,
+            t1 + Duration::from_millis(25_000),
+        ));
+        assert_eq!(gate.fast_collapses, 1);
+        assert!(gate.should_suppress_pair_fec());
+        assert!(gate.lockout_until.is_none());
+
+        // 59,999 ms (< 60 s) in Lossless does NOT reset fast_collapses or pair_fec suppression.
+        let t2 = base + Duration::from_secs(80);
+        assert!(!gate.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, t2));
+        assert!(!gate.observe_tx_mode(
+            CodecMode::StudioLosslessLpc,
+            0,
+            t2 + Duration::from_millis(59_999),
+        ));
+        assert_eq!(gate.fast_collapses, 1);
+        assert!(gate.should_suppress_pair_fec());
+
+        // 60,000 ms (== SMART_AUTO_COLLAPSE_RESET_AFTER) resets both.
+        assert!(!gate.observe_tx_mode(
+            CodecMode::StudioLosslessLpc,
+            0,
+            t2 + Duration::from_millis(60_000),
+        ));
+        assert_eq!(gate.fast_collapses, 0);
+        assert!(!gate.should_suppress_pair_fec());
+    }
+
+    #[test]
+    fn dtx_silence_pauses_fast_collapse_and_reset_windows() {
+        let base = Instant::now();
+        let mut gate = SmartAutoProbeGate::new();
+
+        // Enter Lossless, stay in DTX silence for 20 s, then stream 6 s active Lossless
+        // and collapse under real Wi-Fi loss (> 45‰). Active Lossless is 6 s (< 25 s),
+        // so it must still count as a fast collapse even though wall-clock elapsed is 26 s.
+        assert!(!gate.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, base));
+        gate.observe_dtx_silence(base + Duration::from_secs(20));
+        assert!(!gate.observe_tx_mode(
+            CodecMode::OpusRld,
+            SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE + 1,
+            base + Duration::from_secs(26),
+        ));
+        assert_eq!(gate.fast_collapses, 1);
+        assert!(gate.should_suppress_pair_fec());
+
+        // Re-enter Lossless, stay in DTX silence for 58 s, then stream 3 s active Lossless.
+        // Active Lossless is 3 s (< 60 s), so `fast_collapses` and `suppress_pair_fec`
+        // must NOT reset even though wall-clock elapsed is 61 s.
+        let t1 = base + Duration::from_secs(40);
+        assert!(!gate.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, t1));
+        gate.observe_dtx_silence(t1 + Duration::from_secs(58));
+        assert!(!gate.observe_tx_mode(
+            CodecMode::StudioLosslessLpc,
+            0,
+            t1 + Duration::from_secs(61),
+        ));
+        assert_eq!(gate.fast_collapses, 1);
+        assert!(gate.should_suppress_pair_fec());
+    }
+
+    #[test]
+    fn real_device_collapses_engage_lockout_and_60s_reset_clears_state() {
+        // 7.7 s then 15.1 s collapses both fall inside 25 s and engage 300 s lockout.
+        let base = Instant::now();
+        let mut gate = SmartAutoProbeGate::new();
+        assert!(!gate.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, base));
+        assert!(!gate.observe_tx_mode(
+            CodecMode::OpusRld,
+            90,
+            base + Duration::from_millis(7_700),
+        ));
+        assert_eq!(gate.fast_collapses, 1);
+        assert!(gate.should_suppress_pair_fec());
+        assert!(gate.lockout_until.is_none());
+
+        let t1 = base + Duration::from_secs(40);
+        assert!(!gate.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, t1));
+        assert!(gate.observe_tx_mode(
+            CodecMode::OpusRld,
+            110,
+            t1 + Duration::from_millis(15_100),
+        ));
+        assert_eq!(gate.fast_collapses, 2);
+        assert_eq!(
+            gate.lockout_until,
+            Some(t1 + Duration::from_millis(15_100) + SMART_AUTO_LOSSLESS_LOCKOUT)
+        );
+
+        // 24.0 s collapse also counts as fast on a fresh gate.
+        let mut gate2 = SmartAutoProbeGate::new();
+        assert!(!gate2.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, base));
+        assert!(!gate2.observe_tx_mode(
+            CodecMode::OpusRld,
+            75,
+            base + Duration::from_secs(24),
+        ));
+        assert_eq!(gate2.fast_collapses, 1);
+        assert!(gate2.should_suppress_pair_fec());
+
+        // Holding Lossless cleanly for 60 s resets fast_collapses and pair_fec suppression.
+        let t_clean = base + Duration::from_secs(60);
+        assert!(!gate2.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, t_clean));
+        assert!(!gate2.observe_tx_mode(
+            CodecMode::StudioLosslessLpc,
+            0,
+            t_clean + Duration::from_secs(60),
+        ));
+        assert_eq!(gate2.fast_collapses, 0);
+        assert!(!gate2.should_suppress_pair_fec());
+    }
+
+    #[test]
+    fn progressive_probe_dwell_doubles_to_30s_after_first_collapse() {
+        let base = Instant::now();
+        let mut governor = LossGovernor::new(base);
+        let mut gate = SmartAutoProbeGate::new();
+
+        // Trigger a single fast collapse (7.7 s < 25 s) -> fast_collapses == 1.
+        assert!(!gate.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, base));
+        assert!(!gate.observe_tx_mode(
+            CodecMode::OpusRld,
+            80,
+            base + Duration::from_millis(7_700),
+        ));
+        assert_eq!(gate.fast_collapses, 1);
+
+        governor.update_with_floor(80, 0, base + Duration::from_millis(7_700));
+        let after_hold = base + Duration::from_millis(7_700) + SMART_AUTO_LOSS_HOLD;
+
+        // First call arms dwell_since and holds at 46‰.
+        let (floor, expired) = gate.release_floor(0, &governor, after_hold);
+        assert_eq!(floor, SMART_AUTO_PROBE_HOLD_FLOOR_PERMILLE);
+        assert!(!expired);
+
+        // At 15,000 ms (old dwell) and 29,999 ms, progressive backoff still blocks Lossless.
+        let (floor, expired) = gate.release_floor(0, &governor, after_hold + Duration::from_millis(15_000));
+        assert_eq!(floor, SMART_AUTO_PROBE_HOLD_FLOOR_PERMILLE);
+        assert!(!expired);
+        let (floor, expired) = gate.release_floor(0, &governor, after_hold + Duration::from_millis(29_999));
+        assert_eq!(floor, SMART_AUTO_PROBE_HOLD_FLOOR_PERMILLE);
+        assert!(!expired);
+
+        // At exactly 30,000 ms, backed-off dwell is met and release_floor unlocks to 0.
+        let (floor, expired) = gate.release_floor(0, &governor, after_hold + Duration::from_millis(30_000));
+        assert_eq!(floor, 0);
+        assert!(!expired);
+    }
+
+    #[test]
+    fn bt_earbud_low_loss_switches_never_lock_out_lossless() {
+        let base = Instant::now();
+        let mut gate = SmartAutoProbeGate::new();
+
+        for i in 0..4u64 {
+            let enter = base + Duration::from_secs(i * 30);
+            let exit = enter + Duration::from_millis(7_700);
+            assert!(!gate.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, enter));
+            assert!(!gate.observe_tx_mode(
+                CodecMode::OpusRld,
+                SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE,
+                exit,
+            ));
+            assert_eq!(gate.fast_collapses, 0);
+            assert!(!gate.should_suppress_pair_fec());
+            assert!(gate.lockout_until.is_none());
+        }
+    }
+
+    #[test]
+    fn probe_gate_dwell_exact_ms_boundary_and_lockout_priority() {
+        let base = Instant::now();
+        let mut governor = LossGovernor::new(base);
+        let mut gate = SmartAutoProbeGate::new();
+
+        governor.update_with_floor(80, 0, base);
+        let after_hold = base + SMART_AUTO_LOSS_HOLD;
+
+        // First call at hold expiry arms dwell_since and holds at 46‰.
+        let (floor, expired) = gate.release_floor(0, &governor, after_hold);
+        assert_eq!(floor, SMART_AUTO_PROBE_HOLD_FLOOR_PERMILLE);
+        assert!(!expired);
+        assert_eq!(gate.dwell_since, Some(after_hold));
+
+        // At 14,999 ms of clean dwell, release_floor must still block Lossless.
+        let (floor, expired) = gate.release_floor(0, &governor, after_hold + Duration::from_millis(14_999));
+        assert_eq!(floor, SMART_AUTO_PROBE_HOLD_FLOOR_PERMILLE);
+        assert!(!expired);
+
+        // At exactly 15,000 ms, probe dwell is met and release_floor unlocks to 0.
+        let (floor, expired) = gate.release_floor(0, &governor, after_hold + Duration::from_millis(15_000));
+        assert_eq!(floor, 0);
+        assert!(!expired);
+
+        // Active lockout overrides satisfied dwell until lockout_until expires.
+        gate.lockout_until = Some(after_hold + Duration::from_secs(300));
+        let (floor, expired) = gate.release_floor(0, &governor, after_hold + Duration::from_millis(299_999));
+        assert_eq!(floor, SMART_AUTO_PROBE_HOLD_FLOOR_PERMILLE);
+        assert!(!expired);
+        let (floor, expired) = gate.release_floor(0, &governor, after_hold + Duration::from_secs(300));
+        assert_eq!(floor, 0);
+        assert!(expired);
+        assert!(gate.lockout_until.is_none());
+    }
+
+    #[test]
+    fn loss_governor_hold_backoff_cap_and_reset_exact_bounds() {
+        let base = Instant::now();
+        let mut gov = LossGovernor::new(base);
+        assert_eq!(gov.hold_secs, 12);
+
+        // Episode 1: 12 s hold -> release.
+        gov.update(60, base);
+        assert_eq!(gov.hold_secs, 12);
+        assert_eq!(gov.hold_until, base + Duration::from_secs(12));
+        // 1 ms before hold expiry must not release.
+        assert_eq!(gov.update(0, base + Duration::from_millis(11_999)), 60);
+        // Step down after hold expiry: 60 -> 35 (<= 45‰) stamps last_release_at.
+        let r1 = base + Duration::from_secs(12);
+        assert_eq!(gov.update(0, r1), 35);
+        assert_eq!(gov.last_release_at, Some(r1));
+
+        // Episode 2 inside rearm window (< 75 s): 12 -> 36 s.
+        let a2 = r1 + Duration::from_secs(10);
+        gov.update(60, a2);
+        assert_eq!(gov.hold_secs, 36);
+        assert_eq!(gov.hold_until, a2 + Duration::from_secs(36));
+        let r2 = a2 + Duration::from_secs(36);
+        assert_eq!(gov.update(0, r2), 35);
+
+        // Episode 3 inside rearm window: 36 -> 90 s (capped from 108 s).
+        let a3 = r2 + Duration::from_secs(10);
+        gov.update(60, a3);
+        assert_eq!(gov.hold_secs, 90);
+        assert_eq!(gov.hold_until, a3 + Duration::from_secs(90));
+        let r3 = a3 + Duration::from_secs(90);
+        assert_eq!(gov.update(0, r3), 35);
+
+        // Episode 4 inside rearm window: stays capped at 90 s.
+        let a4 = r3 + Duration::from_secs(10);
+        gov.update(60, a4);
+        assert_eq!(gov.hold_secs, 90);
+        let r4 = a4 + Duration::from_secs(90);
+        assert_eq!(gov.update(0, r4), 35);
+
+        // 89,999 ms uninterrupted sub-threshold keeps escalated 90 s hold.
+        gov.update(0, r4 + Duration::from_millis(89_999));
+        assert_eq!(gov.hold_secs, 90);
+
+        // 90,000 ms uninterrupted sub-threshold resets hold back to 12 s.
+        gov.update(0, r4 + Duration::from_millis(90_000));
+        assert_eq!(gov.hold_secs, 12);
+    }
+
+    #[test]
+    fn high_loss_gate_sustained_high_jitter_arms_and_disarms_cleanly() {
+        let t0 = Instant::now();
+        let mut gate = HighLossWindowGate::new();
+
+        // Moderate home Wi-Fi jitter (25 ms < 45 ms threshold) must NEVER arm 4 sf.
+        for i in 0..10u64 {
+            let t = t0 + Duration::from_millis(i * 500);
+            assert!(!gate.observe_with_jitter(0, 0, 25_000, t));
+            assert!(!gate.is_jitter_armed());
+        }
+
+        let t_clump = t0 + Duration::from_millis(10 * 500);
+        // 5 consecutive windows at 50 ms p95 jitter with 0% loss must NOT arm yet.
+        for i in 0..5u64 {
+            let t = t_clump + Duration::from_millis(i * 500);
+            assert!(
+                !gate.observe_with_jitter(0, 0, 50_000, t),
+                "must not arm on jitter window {}",
+                i + 1
+            );
+            assert!(!gate.is_jitter_armed());
+        }
+
+        // Duplicate report inside the same 350 ms window must NOT count as window 6.
+        assert!(!gate.observe_with_jitter(0, 0, 50_000, t_clump + Duration::from_millis(2_100)));
+        assert!(!gate.is_jitter_armed());
+
+        // 6th distinct consecutive window at >= 45 ms p95 jitter arms jitter_armed (sf=4)
+        // even though raw and governed loss stay at 0%.
+        assert!(gate.observe_with_jitter(0, 0, 50_000, t_clump + Duration::from_millis(2_500)));
+        assert!(gate.is_jitter_armed());
+        assert!(gate.allows_four_subframes());
+
+        // sync_governor with low loss MUST NOT wipe jitter_armed.
+        gate.sync_governor(0);
+        assert!(gate.is_jitter_armed());
+        assert!(gate.allows_four_subframes());
+
+        // Moderate jitter (10 ms >= 8 ms clean-release ceiling) keeps jitter_armed held.
+        for i in 1..=14u64 {
+            let t = t_clump + Duration::from_millis(2_500 + i * 500);
+            assert!(gate.observe_with_jitter(0, 0, 10_000, t));
+            assert!(gate.is_jitter_armed());
+        }
+
+        // First 11 clean windows (< 8 ms jitter, <= 15‰ loss) still hold jitter_armed.
+        let t_clean = t_clump + Duration::from_millis(2_500 + 14 * 500);
+        for i in 1..=11u64 {
+            let t = t_clean + Duration::from_millis(i * 500);
+            assert!(gate.observe_with_jitter(0, 0, 4_000, t));
+            assert!(gate.is_jitter_armed());
+        }
+
+        // sync_governor(0) during clean release MUST NOT reset clean-release progress.
+        gate.sync_governor(0);
+        assert!(gate.is_jitter_armed());
+
+        // 12th clean window disarms jitter_armed cleanly back to sf=2.
+        assert!(!gate.observe_with_jitter(0, 0, 4_000, t_clean + Duration::from_millis(12 * 500)));
+        assert!(!gate.is_jitter_armed());
+        assert!(!gate.allows_four_subframes());
+    }
+
+    #[test]
+    fn high_loss_gate_single_window_jitter_spike_does_not_arm() {
+        let t0 = Instant::now();
+        let mut gate = HighLossWindowGate::new();
+
+        // Single severe jitter spike (e.g. 250 ms Wi-Fi scan) must NOT arm 4 sf.
+        assert!(!gate.observe_with_jitter(0, 0, 55_000, t0));
+        assert!(!gate.is_jitter_armed());
+        assert!(!gate.allows_four_subframes());
+
+        // Followed by clean jitter resets the counter.
+        assert!(!gate.observe_with_jitter(0, 0, 3_000, t0 + Duration::from_millis(500)));
+        assert_eq!(gate.consecutive_jitter_windows, 0);
+        assert!(!gate.is_jitter_armed());
+    }
+
+    #[test]
+    fn clean_wifi_jitter_never_arms_4sf_or_blocks_probe_dwell() {
+        let t0 = Instant::now();
+        let mut gate = HighLossWindowGate::new();
+        for i in 0..30u64 {
+            let jitter_us = 2_000 + ((i % 4) as u16) * 1_000; // 2..=5 ms
+            assert!(!gate.observe_with_jitter(0, 0, jitter_us, t0 + Duration::from_millis(i * 500)));
+        }
+        assert!(!gate.is_jitter_armed());
+        assert!(!gate.allows_four_subframes());
+
+        // Clean jitter (4 ms < 12 ms) must not delay SmartAutoProbeGate dwell.
+        let mut gov = LossGovernor::new(t0);
+        let mut probe = SmartAutoProbeGate::new();
+        gov.value = SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE + 10;
+        gov.hold_until = t0;
+
+        let (floor0, _) = probe.release_floor_with_jitter(0, 4_000, &gov, t0);
+        assert_eq!(floor0, SMART_AUTO_PROBE_HOLD_FLOOR_PERMILLE);
+        assert_eq!(probe.dwell_since, Some(t0));
+
+        let (floor_ready, _) =
+            probe.release_floor_with_jitter(0, 4_000, &gov, t0 + SMART_AUTO_PROBE_DWELL);
+        assert_eq!(floor_ready, 0);
+    }
+
+    #[test]
+    fn elevated_jitter_blocks_probe_gate_lossless_unlock_until_cleared() {
+        let t0 = Instant::now();
+        let mut gov = LossGovernor::new(t0);
+        let mut probe = SmartAutoProbeGate::new();
+        gov.value = SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE + 10;
+        gov.hold_until = t0;
+
+        // Clean dwell starts normally at t0.
+        update_smart_auto_governor_with_jitter(
+            0,
+            4_000,
+            QualityProfile::SmartAuto,
+            false,
+            &mut gov,
+            &mut probe,
+            t0,
+        );
+        assert_eq!(probe.dwell_since, Some(t0));
+
+        // 10 s into dwell, p95 jitter jumps to 14 ms (>= 12 ms) -> clears dwell.
+        let t_clump = t0 + Duration::from_secs(10);
+        update_smart_auto_governor_with_jitter(
+            0,
+            14_000,
+            QualityProfile::SmartAuto,
+            false,
+            &mut gov,
+            &mut probe,
+            t_clump,
+        );
+        assert_eq!(probe.dwell_since, None);
+
+        // Even after 20 s of 0% loss, staying at >= 12 ms jitter keeps Lossless locked.
+        let t_still_clumpy = t0 + Duration::from_secs(20);
+        update_smart_auto_governor_with_jitter(
+            0,
+            12_000,
+            QualityProfile::SmartAuto,
+            false,
+            &mut gov,
+            &mut probe,
+            t_still_clumpy,
+        );
+        assert_eq!(probe.dwell_since, None);
+        assert!(gov.value > SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE);
+
+        // Once jitter clears below 12 ms, dwell restarts fresh from t_clear.
+        let t_clear = t0 + Duration::from_secs(25);
+        update_smart_auto_governor_with_jitter(
+            0,
+            5_000,
+            QualityProfile::SmartAuto,
+            false,
+            &mut gov,
+            &mut probe,
+            t_clear,
+        );
+        assert_eq!(probe.dwell_since, Some(t_clear));
+
+        // After a full clean SMART_AUTO_PROBE_DWELL from t_clear, release_floor opens.
+        let (floor, _) = probe.release_floor_with_jitter(
+            0,
+            5_000,
+            &gov,
+            t_clear + SMART_AUTO_PROBE_DWELL,
+        );
+        assert_eq!(floor, 0);
+    }
+
+    #[test]
+    fn usb_bypasses_probe_gate_even_with_high_jitter() {
+        let t0 = Instant::now();
+        let mut gov = LossGovernor::new(t0);
+        let mut probe = SmartAutoProbeGate::new();
+        gov.value = SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE + 10;
+        gov.hold_until = t0;
+        probe.fast_collapses = 2;
+        probe.lockout_until = Some(t0 + SMART_AUTO_LOSSLESS_LOCKOUT);
+
+        update_smart_auto_governor_with_jitter(
+            0,
+            30_000,
+            QualityProfile::SmartAuto,
+            true,
+            &mut gov,
+            &mut probe,
+            t0,
+        );
+        assert_eq!(probe.lockout_until, None);
+        assert_eq!(probe.dwell_since, None);
+        assert_eq!(probe.fast_collapses, 0);
+
+        // LossGovernor paces down immediately without any probe-gate floor or jitter hold.
+        update_smart_auto_governor_with_jitter(
+            0,
+            30_000,
+            QualityProfile::SmartAuto,
+            true,
+            &mut gov,
+            &mut probe,
+            t0 + SMART_AUTO_RELEASE_INTERVAL,
+        );
+        assert_eq!(gov.value, 30);
+        assert_eq!(probe.dwell_since, None);
+    }
+
+    #[test]
+    fn smart_auto_jitter_exact_boundaries_and_all_usb_reset() {
+        let t0 = Instant::now();
+        let mut gov = LossGovernor::new(t0);
+        let mut probe = SmartAutoProbeGate::new();
+        gov.value = SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE + 10;
+        gov.hold_until = t0;
+
+        // Probe gate boundary: 11_999 us allows dwell; 12_000 us blocks dwell.
+        let (f_below, _) = probe.release_floor_with_jitter(0, 11_999, &gov, t0);
+        assert!(probe.dwell_since.is_some());
+        assert_eq!(f_below, SMART_AUTO_PROBE_HOLD_FLOOR_PERMILLE);
+        let (f_at, _) = probe.release_floor_with_jitter(0, 12_000, &gov, t0);
+        assert!(probe.dwell_since.is_none());
+        assert_eq!(f_at, SMART_AUTO_PROBE_HOLD_FLOOR_PERMILLE);
+
+        // HighLossWindowGate boundary: 44_999 us never arms even at 0% loss.
+        let mut gate = HighLossWindowGate::new();
+        for w in 0..8u64 {
+            gate.observe_with_jitter(0, 0, 44_999, t0 + Duration::from_millis(w * 500));
+        }
+        assert!(!gate.is_jitter_armed());
+
+        // 45_000 us arms after exactly 6 windows even when raw_loss == 0 and gov == 0.
+        let base = t0 + Duration::from_secs(10);
+        for w in 0..5u64 {
+            gate.observe_with_jitter(0, 0, 45_000, base + Duration::from_millis(w * 500));
+            assert!(!gate.is_jitter_armed(), "must not arm before window 6 (w={w})");
+        }
+        gate.observe_with_jitter(0, 0, 45_000, base + Duration::from_millis(5 * 500));
+        assert!(gate.is_jitter_armed(), "must arm on window 6 at 45_000 us and 0% loss");
+
+        // Release boundary: 8_000 us keeps clean counter at 0; 7_999 us counts up and disarms at 12.
+        let rel = base + Duration::from_secs(10);
+        for w in 0..15u64 {
+            gate.observe_with_jitter(0, 0, 8_000, rel + Duration::from_millis(w * 500));
+        }
+        assert!(gate.is_jitter_armed(), "8_000 us must hold jitter_armed");
+        assert_eq!(gate.consecutive_clean_windows, 0);
+
+        let clr = rel + Duration::from_secs(10);
+        for w in 0..11u64 {
+            gate.observe_with_jitter(0, 0, 7_999, clr + Duration::from_millis(w * 500));
+            assert!(gate.is_jitter_armed(), "must stay armed before clean window 12 (w={w})");
+        }
+        gate.observe_with_jitter(0, 0, 7_999, clr + Duration::from_millis(11 * 500));
+        assert!(!gate.is_jitter_armed(), "must disarm on clean window 12 at 7_999 us");
+
+        // u16::MAX jitter saturates cleanly and arms; reset_governors_on_all_usb_transition clears it.
+        let hi = clr + Duration::from_secs(10);
+        for w in 0..6u64 {
+            gate.observe_with_jitter(0, 0, u16::MAX, hi + Duration::from_millis(w * 500));
+        }
+        assert!(gate.is_jitter_armed());
+        let mut bt_gate = BtCoex10msGate::new();
+        let tel = HostTelemetry::new();
+        reset_governors_on_all_usb_transition(
+            0,
+            hi + Duration::from_secs(5),
+            &mut gov,
+            &mut gate,
+            &mut bt_gate,
+            &mut probe,
+            &tel,
+        );
+        assert!(!gate.is_jitter_armed());
+        assert_eq!(gate.consecutive_jitter_windows, 0);
+    }
+
+    #[test]
+    fn test_he03_jitter_forced_exit_engages_lockout_and_preserves_bt_guard() {
+        let base = Instant::now();
+        // BT-earbud switch (0% loss, jitter_forced_exit = false) must NOT trip fast-collapse lockout (P-03).
+        let mut bt_gate = SmartAutoProbeGate::new();
+        assert!(!bt_gate.observe_tx_mode_with_jitter(CodecMode::StudioLosslessLpc, 0, false, base));
+        assert!(!bt_gate.observe_tx_mode_with_jitter(
+            CodecMode::CompressedLowDelay,
+            0,
+            false,
+            base + Duration::from_secs(3),
+        ));
+        assert!(!bt_gate.observe_tx_mode_with_jitter(
+            CodecMode::StudioLosslessLpc,
+            0,
+            false,
+            base + Duration::from_secs(6),
+        ));
+        assert!(!bt_gate.observe_tx_mode_with_jitter(
+            CodecMode::CompressedLowDelay,
+            0,
+            false,
+            base + Duration::from_secs(9),
+        ));
+        assert_eq!(bt_gate.fast_collapses, 0);
+        assert!(bt_gate.lockout_until.is_none());
+
+        // Off-BT jitter-forced exit (0% loss, jitter_forced_exit = true) MUST count fast collapses and lock out.
+        let mut jitter_gate = SmartAutoProbeGate::new();
+        assert!(!jitter_gate.observe_tx_mode_with_jitter(CodecMode::StudioLosslessLpc, 0, false, base));
+        assert!(!jitter_gate.observe_tx_mode_with_jitter(
+            CodecMode::CompressedLowDelay,
+            0,
+            true,
+            base + Duration::from_secs(3),
+        ));
+        assert_eq!(jitter_gate.fast_collapses, 1);
+        assert!(!jitter_gate.observe_tx_mode_with_jitter(
+            CodecMode::StudioLosslessLpc,
+            0,
+            false,
+            base + Duration::from_secs(6),
+        ));
+        assert!(jitter_gate.observe_tx_mode_with_jitter(
+            CodecMode::CompressedLowDelay,
+            0,
+            true,
+            base + Duration::from_secs(9),
+        ));
+        assert_eq!(jitter_gate.fast_collapses, 2);
+        assert!(jitter_gate.lockout_until.is_some());
+    }
+}
+
+#[cfg(kani)]
+mod kani_smart_auto_governors {
+    use super::*;
+
+    /// Safe deterministic starting timestamp for Kani (zero `unsafe`, zero FFI).
+    #[inline]
+    fn kani_epoch() -> Duration {
+        Duration::ZERO
+    }
+
+    #[inline]
+    fn release_via_steps(
+        gov: &mut LossGovernorGeneric<Duration>,
+        raw_quiet: u16,
+        start: Duration,
+    ) -> (u16, Duration) {
+        let mut t = start;
+        let mut v_rel = gov.update_with_floor(raw_quiet, 0, t);
+        for _ in 0..2 {
+            if v_rel <= SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE {
+                break;
+            }
+            t += SMART_AUTO_RELEASE_INTERVAL;
+            v_rel = gov.update_with_floor(raw_quiet, 0, t);
+        }
+        (v_rel, t)
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_loss_governor_hold_backoff_and_no_premature_release() {
+        let base = kani_epoch();
+        let raw_attack: u16 = kani::any();
+        let raw_quiet: u16 = kani::any();
+        let dt_before_hold_ms: u64 = kani::any();
+        let dt_rearm_s: u64 = kani::any();
+        let dt_reset_s: u64 = kani::any();
+
+        // Bounded to <= 120‰ so at most 3 real 500 ms release steps of 25‰
+        // cross <= 45‰ without direct `gov.value` mutation.
+        kani::assume(
+            raw_attack > SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE
+                && raw_attack <= SMART_AUTO_HIGH_LOSS_THRESHOLD_PERMILLE,
+        );
+        kani::assume(raw_quiet <= SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE);
+        kani::assume(dt_before_hold_ms < SMART_AUTO_LOSS_HOLD.as_millis() as u64);
+        kani::assume(dt_rearm_s < SMART_AUTO_RELEASE_REARM_WINDOW.as_secs());
+        kani::assume(dt_reset_s < 200);
+
+        let mut gov = LossGovernorGeneric::new(base);
+        assert_eq!(gov.hold_secs, 12);
+
+        // Initial attack sets hold_until = base + 12 s and keeps value >= raw_attack.
+        let v1 = gov.update_with_floor(raw_attack, 0, base);
+        assert_eq!(v1, raw_attack);
+        assert_eq!(gov.hold_secs, 12);
+        assert_eq!(gov.hold_until, base + Duration::from_secs(12));
+        assert!(gov.last_release_at.is_none());
+
+        // No premature release before hold deadline.
+        let t_hold = base + Duration::from_millis(dt_before_hold_ms);
+        let v_hold = gov.update_with_floor(raw_quiet, 0, t_hold);
+        assert!(v_hold >= v1);
+        assert!(gov.last_release_at.is_none());
+
+        // Real multi-step release after hold expiry (500 ms / 25‰ per step).
+        let (v_rel, mut t) = release_via_steps(&mut gov, raw_quiet, base + Duration::from_secs(12));
+        assert!(v_rel <= SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE);
+        assert_eq!(gov.last_release_at, Some(t));
+
+        // Escalation 1: 12 -> 36 s on re-arm within 75 s.
+        t += Duration::from_secs(dt_rearm_s);
+        let prev_hold = gov.hold_secs;
+        gov.update_with_floor(raw_attack, 0, t);
+        assert_eq!(gov.hold_secs, 36);
+        assert!(gov.hold_secs >= prev_hold);
+        assert!(gov.hold_secs <= SMART_AUTO_MAX_HOLD_SECS);
+        assert_eq!(gov.hold_until, t + Duration::from_secs(36));
+
+        // Release again via real steps and escalate 2: 36 -> 90 s (cap).
+        let (v_rel2, t2) = release_via_steps(&mut gov, raw_quiet, t + Duration::from_secs(36));
+        assert!(v_rel2 <= SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE);
+        assert_eq!(gov.last_release_at, Some(t2));
+        t = t2;
+
+        t += Duration::from_secs(dt_rearm_s);
+        let prev_hold = gov.hold_secs;
+        gov.update_with_floor(raw_attack, 0, t);
+        assert_eq!(gov.hold_secs, 90);
+        assert!(gov.hold_secs >= prev_hold);
+        assert!(gov.hold_secs <= SMART_AUTO_MAX_HOLD_SECS);
+
+        // Release again via real steps and verify clean reset iff uninterrupted quiet >= 90 s.
+        let (v_rel3, t_rel) = release_via_steps(&mut gov, raw_quiet, t + Duration::from_secs(90));
+        assert!(v_rel3 <= SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE);
+        assert_eq!(gov.last_release_at, Some(t_rel));
+
+        let t_check = t_rel + Duration::from_secs(dt_reset_s);
+        let _ = gov.update_with_floor(raw_quiet, 0, t_check);
+        if dt_reset_s >= SMART_AUTO_HOLD_RESET_AFTER.as_secs() {
+            assert_eq!(gov.hold_secs, SMART_AUTO_LOSS_HOLD.as_secs());
+            kani::cover!(true, "hold_reset_reached");
+        } else {
+            assert_eq!(gov.hold_secs, SMART_AUTO_MAX_HOLD_SECS);
+            kani::cover!(true, "hold_preserved_before_reset");
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_loss_governor_release_floor_blocks_lossless_and_release_stamp() {
+        let base = kani_epoch();
+        let raw_attack: u16 = kani::any();
+        let raw_quiet: u16 = kani::any();
+        let dt_after_hold_s: u64 = kani::any();
+
+        kani::assume(raw_attack > SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE && raw_attack <= 1000);
+        kani::assume(raw_quiet <= SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE);
+        kani::assume(dt_after_hold_s >= SMART_AUTO_LOSS_HOLD.as_secs() && dt_after_hold_s < 120);
+
+        let mut gov = LossGovernorGeneric::new(base);
+        gov.update_with_floor(raw_attack, 0, base);
+
+        let t_after = base + Duration::from_secs(dt_after_hold_s);
+        let out = gov.update_with_floor(raw_quiet, SMART_AUTO_PROBE_HOLD_FLOOR_PERMILLE, t_after);
+
+        // Floor keeps governor strictly above lossless threshold and never stamps last_release_at.
+        assert!(out >= SMART_AUTO_PROBE_HOLD_FLOOR_PERMILLE);
+        assert!(out > SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE);
+        assert!(gov.last_release_at.is_none());
+        kani::cover!(out == SMART_AUTO_PROBE_HOLD_FLOOR_PERMILLE, "clamped_to_floor");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_smart_auto_probe_gate_dwell_and_no_premature_unlock() {
+        let base = kani_epoch();
+        let gov_value: u16 = kani::any();
+        let raw_loss: u16 = kani::any();
+        let hold_secs: u64 = kani::any();
+        let dwell_elapsed_s: u64 = kani::any();
+        let fast_collapses: u8 = kani::any();
+        let lockout_active: bool = kani::any();
+        let lockout_remaining_s: u64 = kani::any();
+
+        kani::assume(gov_value > SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE && gov_value <= 1000);
+        kani::assume(raw_loss <= 1000);
+        kani::assume(hold_secs <= SMART_AUTO_LOSS_HOLD.as_secs());
+        kani::assume(dwell_elapsed_s <= 45);
+        kani::assume(lockout_remaining_s <= 300);
+
+        let mut gov = LossGovernorGeneric::new(base);
+        gov.value = gov_value;
+        gov.hold_until = base + Duration::from_secs(hold_secs);
+
+        let mut gate = SmartAutoProbeGateGeneric::new();
+        gate.dwell_since = Some(base);
+        gate.fast_collapses = fast_collapses;
+        let now = base + Duration::from_secs(dwell_elapsed_s);
+        if lockout_active {
+            gate.lockout_until = Some(now + Duration::from_secs(lockout_remaining_s));
+        }
+
+        let (floor, expired) = gate.release_floor(raw_loss, &gov, now);
+
+        // Lockout expiry check.
+        if lockout_active && lockout_remaining_s == 0 {
+            assert!(expired);
+            assert!(gate.lockout_until.is_none());
+            kani::cover!(true, "lockout_expired");
+        } else {
+            assert!(!expired);
+        }
+
+        let required_dwell_s = if fast_collapses >= 1 {
+            SMART_AUTO_PROBE_DWELL_BACKOFF.as_secs()
+        } else {
+            SMART_AUTO_PROBE_DWELL.as_secs()
+        };
+
+        // Open lockout, active hold window, or high loss must never unlock Lossless.
+        if lockout_active && lockout_remaining_s > 0 {
+            assert_eq!(floor, SMART_AUTO_PROBE_HOLD_FLOOR_PERMILLE);
+            kani::cover!(true, "lockout_blocks_probe");
+        } else if now < gov.hold_until {
+            assert!(gate.dwell_since.is_none());
+            assert_eq!(floor, SMART_AUTO_PROBE_HOLD_FLOOR_PERMILLE);
+            kani::cover!(true, "hold_window_blocks_probe");
+        } else if raw_loss > SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE
+            || gov_value > SMART_AUTO_HIGH_LOSS_THRESHOLD_PERMILLE
+        {
+            assert!(gate.dwell_since.is_none());
+            assert_eq!(floor, SMART_AUTO_PROBE_HOLD_FLOOR_PERMILLE);
+            kani::cover!(true, "high_loss_clears_dwell");
+        } else if dwell_elapsed_s < required_dwell_s {
+            assert_eq!(floor, SMART_AUTO_PROBE_HOLD_FLOOR_PERMILLE);
+            if fast_collapses >= 1 && dwell_elapsed_s >= SMART_AUTO_PROBE_DWELL.as_secs() {
+                kani::cover!(true, "backoff_dwell_blocks_after_15s");
+            } else {
+                kani::cover!(true, "dwell_not_yet_met");
+            }
+        } else {
+            assert_eq!(floor, 0);
+            if fast_collapses >= 1 {
+                kani::cover!(true, "backoff_dwell_met_unlocks");
+            } else {
+                kani::cover!(true, "base_dwell_met_unlocks");
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_smart_auto_probe_gate_fast_collapse_lockout_and_reset() {
+        let base = kani_epoch();
+        let prior_collapses: u8 = kani::any();
+        let prior_suppress: bool = kani::any();
+        let elapsed_s: u64 = kani::any();
+        let worst_loss: u16 = kani::any();
+        let collapse_to_opus: bool = kani::any();
+
+        kani::assume(elapsed_s <= 90);
+        kani::assume(worst_loss <= 1000);
+
+        let mut gate = SmartAutoProbeGateGeneric::new();
+        gate.was_lossless = true;
+        gate.last_entered_lossless = Some(base);
+        gate.fast_collapses = prior_collapses;
+        gate.suppress_pair_fec = prior_suppress;
+
+        let now = base + Duration::from_secs(elapsed_s);
+        let next_mode = if collapse_to_opus {
+            CodecMode::OpusRld
+        } else {
+            CodecMode::StudioLosslessLpc
+        };
+
+        let locked_out = gate.observe_tx_mode(next_mode, worst_loss, now);
+
+        if !collapse_to_opus {
+            assert!(gate.was_lossless);
+            assert!(!locked_out);
+            if elapsed_s >= SMART_AUTO_COLLAPSE_RESET_AFTER.as_secs() {
+                assert_eq!(gate.fast_collapses, 0);
+                assert!(!gate.suppress_pair_fec);
+                kani::cover!(true, "lossless_resets_collapses_at_60s");
+            } else {
+                assert_eq!(gate.fast_collapses, prior_collapses);
+                assert_eq!(gate.suppress_pair_fec, prior_suppress);
+                kani::cover!(true, "lossless_preserves_before_60s");
+            }
+        } else {
+            assert!(!gate.was_lossless);
+            assert!(gate.last_entered_lossless.is_none());
+            if worst_loss <= SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE {
+                // BT-switch guard: must not count as fast collapse.
+                assert_eq!(gate.fast_collapses, prior_collapses);
+                assert_eq!(gate.suppress_pair_fec, prior_suppress);
+                assert!(!locked_out);
+                kani::cover!(true, "bt_guard_ignores_low_loss");
+            } else if elapsed_s < SMART_AUTO_FAST_COLLAPSE_WINDOW.as_secs() {
+                let expected = prior_collapses.saturating_add(1);
+                assert_eq!(gate.fast_collapses, expected);
+                assert!(gate.suppress_pair_fec);
+                if expected >= SMART_AUTO_LOCKOUT_COLLAPSE_COUNT {
+                    assert!(locked_out);
+                    assert_eq!(gate.lockout_until, Some(now + SMART_AUTO_LOSSLESS_LOCKOUT));
+                    kani::cover!(true, "fast_collapse_triggers_lockout");
+                } else {
+                    assert!(!locked_out);
+                    assert!(gate.lockout_until.is_none());
+                    kani::cover!(true, "first_fast_collapse_no_lockout");
+                }
+            } else {
+                // 25..60 s (and >= 60 s) collapses intentionally preserve fast_collapses.
+                assert_eq!(gate.fast_collapses, prior_collapses);
+                assert_eq!(gate.suppress_pair_fec, prior_suppress);
+                assert!(!locked_out);
+                kani::cover!(true, "non_fast_collapse_preserves_count");
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_smart_auto_probe_gate_dtx_silence_pauses_timers() {
+        let base = kani_epoch();
+        let pre_dtx_s: u64 = kani::any();
+        let dtx1_s: u64 = kani::any();
+        let dtx2_s: u64 = kani::any();
+        let active_s: u64 = kani::any();
+        kani::assume(pre_dtx_s > 0 && pre_dtx_s <= 20);
+        kani::assume(dtx1_s <= 60);
+        kani::assume(dtx2_s <= 60);
+        kani::assume(active_s <= 90);
+
+        // Initial silence before any TX tick (`last_tick == None`) is a clean no-op
+        // that only seeds `last_tick`.
+        let mut fresh = SmartAutoProbeGateGeneric::new();
+        fresh.observe_dtx_silence(base);
+        assert_eq!(fresh.last_tick, Some(base));
+        assert_eq!(fresh.last_entered_lossless, None);
+        assert_eq!(fresh.dwell_since, None);
+
+        let mut gate = SmartAutoProbeGateGeneric::new();
+        assert!(!gate.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, base));
+        // Advance active time before DTX starts.
+        let t_pre = base + Duration::from_secs(pre_dtx_s);
+        assert!(!gate.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, t_pre));
+
+        // Two consecutive DTX silence ticks accumulate pause duration.
+        let t_dtx1 = t_pre + Duration::from_secs(dtx1_s);
+        gate.observe_dtx_silence(t_dtx1);
+        let t_dtx2 = t_dtx1 + Duration::from_secs(dtx2_s);
+        gate.observe_dtx_silence(t_dtx2);
+        let total_dtx = Duration::from_secs(dtx1_s + dtx2_s);
+
+        // Active Lossless duration must shift forward by exact accumulated DTX duration.
+        assert_eq!(gate.last_entered_lossless, Some(base + total_dtx));
+        assert_eq!(gate.last_tick, Some(t_dtx2));
+
+        // Rollback guard: timestamps earlier than last_tick must be ignored by both methods.
+        gate.observe_dtx_silence(base);
+        assert!(!gate.observe_tx_mode(
+            CodecMode::OpusRld,
+            SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE + 1,
+            base,
+        ));
+        assert_eq!(gate.last_tick, Some(t_dtx2));
+        assert_eq!(gate.last_entered_lossless, Some(base + total_dtx));
+        assert_eq!(gate.fast_collapses, 0);
+
+        let t_collapse = t_dtx2 + Duration::from_secs(active_s);
+        let _ = gate.observe_tx_mode(
+            CodecMode::OpusRld,
+            SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE + 1,
+            t_collapse,
+        );
+        if pre_dtx_s + active_s < SMART_AUTO_FAST_COLLAPSE_WINDOW.as_secs() {
+            assert_eq!(gate.fast_collapses, 1);
+            kani::cover!(true, "dtx_gap_preserves_fast_collapse");
+        } else {
+            assert_eq!(gate.fast_collapses, 0);
+            kani::cover!(true, "active_lossless_past_25s_not_fast");
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_smart_auto_probe_gate_dtx_silence_pauses_release_floor_dwell() {
+        let base = kani_epoch();
+        let pre_dwell_s: u64 = kani::any();
+        let dtx1_s: u64 = kani::any();
+        let dtx2_s: u64 = kani::any();
+        let post_dwell_s: u64 = kani::any();
+        kani::assume(pre_dwell_s <= 10);
+        kani::assume(dtx1_s <= 60);
+        kani::assume(dtx2_s <= 60);
+        kani::assume(post_dwell_s <= 25);
+
+        let mut gate = SmartAutoProbeGateGeneric::new();
+        // Governor in Tier-1 compressed band (46..=90‰) with hold already expired.
+        let mut gov = LossGovernorGeneric::new(base);
+        gov.value = SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE + 10;
+        gov.hold_until = base;
+        // Arm dwell_since legitimately through release_floor (while was_lossless == false).
+        let (floor0, _) = gate.release_floor(0, &gov, base);
+        assert_eq!(floor0, SMART_AUTO_PROBE_HOLD_FLOOR_PERMILLE);
+        assert_eq!(gate.dwell_since, Some(base));
+        assert!(!gate.observe_tx_mode(CodecMode::OpusRld, 0, base));
+
+        // Advance active pre-DTX time, then pause across two DTX silence ticks.
+        let t_pre = base + Duration::from_secs(pre_dwell_s);
+        assert!(!gate.observe_tx_mode(CodecMode::OpusRld, 0, t_pre));
+        let t_dtx1 = t_pre + Duration::from_secs(dtx1_s);
+        gate.observe_dtx_silence(t_dtx1);
+        let t_dtx2 = t_dtx1 + Duration::from_secs(dtx2_s);
+        gate.observe_dtx_silence(t_dtx2);
+        let total_dtx = Duration::from_secs(dtx1_s + dtx2_s);
+        assert_eq!(gate.dwell_since, Some(base + total_dtx));
+
+        // Evaluate release_floor after post_dwell_s of active audio: only active
+        // time (pre_dwell_s + post_dwell_s) counts toward SMART_AUTO_PROBE_DWELL.
+        let t_eval = t_dtx2 + Duration::from_secs(post_dwell_s);
+        let (floor_after, _) = gate.release_floor(0, &gov, t_eval);
+        if pre_dwell_s + post_dwell_s >= SMART_AUTO_PROBE_DWELL.as_secs() {
+            assert_eq!(floor_after, 0);
+            kani::cover!(true, "dwell_met_after_active_time");
+        } else {
+            assert_eq!(floor_after, SMART_AUTO_PROBE_HOLD_FLOOR_PERMILLE);
+            kani::cover!(true, "dtx_gap_does_not_satisfy_dwell");
+        }
+    }
+}
+
 

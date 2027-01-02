@@ -3,7 +3,6 @@ package com.audioshare.ultra.service
 import com.audioshare.ultra.service.AudioEngineService.Companion.BT_DELAY_OVERRIDE_AUTO_MS
 import com.audioshare.ultra.service.AudioEngineService.Companion.BT_DELAY_OVERRIDE_MAX_MS
 import com.audioshare.ultra.service.AudioEngineService.Companion.BT_DELAY_OVERRIDE_MIN_MS
-import com.audioshare.ultra.service.AudioEngineService.Companion.MEDIA_MUSIC_ATTRS
 import com.audioshare.ultra.service.AudioEngineService.Companion.classifyOutputRoute
 import com.audioshare.ultra.service.AudioEngineService.Companion.extractHostAddress
 import com.audioshare.ultra.service.AudioEngineService.Companion.getMediaOutputDevices
@@ -47,11 +46,13 @@ import android.view.KeyEvent
 import androidx.annotation.RequiresApi
 import com.audioshare.ultra.ui.AudioOutputRoute
 import com.audioshare.ultra.ui.RouteAudioProfile
+import com.audioshare.ultra.widget.QuickConnectWidgetProvider
 
-internal fun AudioEngineService.updateNowPlayingMetadata(title: String, artist: String, isPlaying: Boolean) {
+internal fun AudioEngineService.updateNowPlayingMetadata(title: String, artist: String, isPlaying: Boolean?) {
     val cleanTitle = sanitizeMetadataText(title)
     val cleanArtist = sanitizeMetadataText(artist)
-    val playbackStateChanged = isPlaying != remoteMediaPlaying
+    val effectiveIsPlaying = isPlaying ?: remoteMediaPlaying
+    val playbackStateChanged = effectiveIsPlaying != remoteMediaPlaying
     if (cleanTitle == currentTrackTitle &&
         cleanArtist == currentTrackArtist &&
         !playbackStateChanged
@@ -60,6 +61,8 @@ internal fun AudioEngineService.updateNowPlayingMetadata(title: String, artist: 
     }
     currentTrackTitle = cleanTitle
     currentTrackArtist = cleanArtist
+    AudioEngineService.activeTrackTitle = cleanTitle
+    AudioEngineService.activeTrackArtist = cleanArtist
 
     val displayTitle = cleanTitle.ifBlank { "AudioShare Ultra" }
     val displayArtist = cleanArtist.ifBlank { "PC Audio" }
@@ -69,7 +72,8 @@ internal fun AudioEngineService.updateNowPlayingMetadata(title: String, artist: 
             .putString(MediaMetadata.METADATA_KEY_ARTIST, displayArtist)
             .build()
     )
-    updateMediaSessionPlaybackState(isPlaying)
+    updateMediaSessionPlaybackState(effectiveIsPlaying)
+    QuickConnectWidgetProvider.requestWidgetUpdate(this)
 
     if (foregroundStarted && (isStreaming || isClientConnecting)) {
         val nowMs = SystemClock.elapsedRealtime()
@@ -197,7 +201,7 @@ internal fun AudioEngineService.setupHardwareBluetoothMediaSession() {
         })
         isActive = true
         }
-        updateMediaSessionPlaybackState(true)
+        updateMediaSessionPlaybackState(remoteMediaPlaying)
     }.onFailure { err ->
         Log.w("AudioEngineService", "MediaSession setup skipped: ${err.message}")
         runCatching { mediaSession?.release() }
@@ -258,6 +262,11 @@ internal fun AudioEngineService.hasActiveWifiAudioSession(): Boolean =
 internal fun AudioEngineService.hasFailoverEligibleUsbSession(): Boolean =
     isStreaming && currentIsUsb
 
+internal fun shouldTrackLinkPropertiesChange(
+    handle: Long,
+    lastActiveNetworkHandle: Long
+): Boolean = (handle == lastActiveNetworkHandle) || (lastActiveNetworkHandle == -1L)
+
 
 internal fun AudioEngineService.startNetworkMonitoring() {
     if (networkCallback != null) return
@@ -310,10 +319,10 @@ internal fun AudioEngineService.startNetworkMonitoring() {
                 val handle = networkHandleOf(network)
                 val currentAddresses = extractNonLoopbackLinkAddresses(linkProperties)
                 val previousAddresses = lastNetworkLinkAddresses
-                val isTrackedNetwork = (handle == lastActiveNetworkHandle) || previousAddresses.isNotEmpty()
-                if (currentAddresses.isNotEmpty() && previousAddresses != currentAddresses) {
+                val isTrackedNetwork = shouldTrackLinkPropertiesChange(handle, lastActiveNetworkHandle)
+                if (isTrackedNetwork && currentAddresses.isNotEmpty() && previousAddresses != currentAddresses) {
                     lastNetworkLinkAddresses = currentAddresses
-                    if (isTrackedNetwork && previousAddresses.isNotEmpty()) {
+                    if (previousAddresses.isNotEmpty()) {
                         val nowMs = SystemClock.elapsedRealtime()
                         if (!serviceDestroyed &&
                             (nowMs - lastLinkChangeRebindElapsedMs) >= 1000L &&
@@ -339,7 +348,7 @@ internal fun AudioEngineService.startNetworkMonitoring() {
                         }
                     }
                 }
-                if (lastActiveNetworkHandle == -1L) {
+                if (lastActiveNetworkHandle == -1L && currentAddresses.isNotEmpty()) {
                     lastActiveNetworkHandle = handle
                 }
             }
@@ -347,10 +356,11 @@ internal fun AudioEngineService.startNetworkMonitoring() {
             override fun onLost(network: Network) {
                 val handle = networkHandleOf(network)
                 if (handle == lastActiveNetworkHandle) {
+                    lastActiveNetworkHandle = -1L
                     lastNetworkLinkAddresses = emptySet()
-                }
-                runCatching {
-                    nativeLogEvent(1, "net-roam", "Active network lost during stream")
+                    runCatching {
+                        nativeLogEvent(1, "net-roam", "Active network lost during stream")
+                    }
                 }
             }
         }
@@ -374,32 +384,75 @@ internal fun AudioEngineService.stopNetworkMonitoring() {
 }
 
 
+internal data class SelectedBluetoothRoute(
+    val index: Int,
+    val delayMs: Int,
+    val mode: String,
+)
+
+internal fun selectPreferredBluetoothRoute(
+    deviceTypes: List<Int>,
+    apiLevel: Int = Build.VERSION.SDK_INT,
+): SelectedBluetoothRoute? {
+    var best: SelectedBluetoothRoute? = null
+    var bestPriority = Int.MAX_VALUE
+    for ((index, type) in deviceTypes.withIndex()) {
+        val candidatePriority: Int
+        val delayMs: Int
+        val mode: String
+        when {
+            type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> {
+                candidatePriority = 0
+                delayMs = 145
+                mode = "A2DP"
+            }
+            (apiLevel >= Build.VERSION_CODES.S &&
+                (type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+                    type == AudioDeviceInfo.TYPE_BLE_SPEAKER)) ||
+                (apiLevel >= Build.VERSION_CODES.TIRAMISU &&
+                    type == AudioDeviceInfo.TYPE_BLE_BROADCAST) -> {
+                candidatePriority = 1
+                delayMs = 50
+                mode = "BLE-Audio"
+            }
+            apiLevel >= Build.VERSION_CODES.P && type == AudioDeviceInfo.TYPE_HEARING_AID -> {
+                candidatePriority = 2
+                delayMs = 65
+                mode = "Hearing-Aid"
+            }
+            type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> {
+                candidatePriority = 3
+                delayMs = 60
+                mode = "SCO"
+            }
+            else -> continue
+        }
+        if (candidatePriority < bestPriority) {
+            bestPriority = candidatePriority
+            best = SelectedBluetoothRoute(index = index, delayMs = delayMs, mode = mode)
+            if (bestPriority == 0) break
+        }
+    }
+    return best
+}
+
+
 internal fun AudioEngineService.reportBluetoothRoute(forceSync: Boolean = false) {
     runCatching {
     val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
     var matchedDevice: AudioDeviceInfo? = null
     val (fallbackBtDelayMs, routeMode) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        var matched: Pair<Int, String> = 0 to "None"
-        for (device in am.getAudioDevicesForAttributes(MEDIA_MUSIC_ATTRS)) {
-            val candidate = when (device.type) {
-                AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> 145 to "A2DP"
-                AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> 60 to "SCO"
-                AudioDeviceInfo.TYPE_BLE_HEADSET,
-                AudioDeviceInfo.TYPE_BLE_SPEAKER -> 50 to "BLE-Audio"
-                AudioDeviceInfo.TYPE_HEARING_AID -> 65 to "Hearing-Aid"
-                else -> if (device.type == AudioDeviceInfo.TYPE_BLE_BROADCAST) {
-                    50 to "BLE-Audio"
-                } else {
-                    null
-                }
-            }
-            if (candidate != null) {
-                matched = candidate
-                matchedDevice = device
-                break
-            }
+        val devices = AudioEngineService.getMediaOutputDevices(am)
+        val selected = selectPreferredBluetoothRoute(
+            deviceTypes = devices.map { it.type },
+            apiLevel = Build.VERSION.SDK_INT,
+        )
+        if (selected != null) {
+            matchedDevice = devices[selected.index]
+            selected.delayMs to selected.mode
+        } else {
+            0 to "None"
         }
-        matched
     } else {
         @Suppress("DEPRECATION")
         val a2dpRouted = am.isBluetoothA2dpOn
@@ -617,17 +670,38 @@ internal fun AudioEngineService.requestAudioFocus(@Suppress("UNUSED_PARAMETER") 
  * no `ASULHST3` packet has been received yet.
  */
 
-internal fun AudioEngineService.needsWifiLock(): Boolean =
-    ((isStreaming || isClientConnecting) && !currentIsUsb) ||
+internal fun AudioEngineService.needsWifiLock(): Boolean {
+    val isPureUsbListen = currentIsUsb || isLoopbackHost(currentHostAddr)
+    return ((isStreaming || isClientConnecting) && !isPureUsbListen && !idleDtxWifiRelaxed) ||
         isPartyCasting ||
         projectionActive ||
         (micCaptureActive && !micIsUsb)
+}
 
 
 internal fun AudioEngineService.releaseWifiLockIfUnused() {
     if (!needsWifiLock()) {
         runCatching { wifiLock?.let { if (it.isHeld) it.release() } }
         runCatching { highPerfWifiLock?.let { if (it.isHeld) it.release() } }
+    }
+}
+
+
+internal fun AudioEngineService.updateIdleDtxPowerState(relaxed: Boolean) {
+    val allowRelax = relaxed &&
+        isStreaming &&
+        !isPartyCasting &&
+        !projectionActive &&
+        !isPhoneMicActive
+    if (idleDtxWifiRelaxed == allowRelax) return
+    idleDtxWifiRelaxed = allowRelax
+    if (allowRelax) {
+        releaseWifiLockIfUnused()
+    } else {
+        if (!serviceDestroyed && !serviceStopped) {
+            acquireRealtimeHardwareLocks()
+            reschedulePowerAwarePollsNow()
+        }
     }
 }
 

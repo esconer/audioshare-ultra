@@ -227,11 +227,11 @@ impl SidetoneProcessor {
         self.ring.capacity()
     }
 
-    /// Process `input` into `out` and enqueue into the bounded `<10 ms` ring.
+    /// Process `input` into `out` without touching the internal `ring`.
     ///
-    /// Immediately outputs silence and clears any buffered audio when
-    /// `!cfg.is_active()` (disabled or no headset connected) or `muted`.
-    pub fn process_frame(
+    /// Used by real-time TX paths that push directly into `SharedSidetoneQueue`
+    /// so each subframe avoids redundant `push_drop_oldest` writes into an unused ring.
+    pub fn process_frame_into(
         &mut self,
         input: &[f32],
         out: &mut [f32],
@@ -242,7 +242,6 @@ impl SidetoneProcessor {
         if !cfg.is_active() || muted {
             out[..n].fill(0.0);
             self.smoothed_gain = 0.0;
-            self.ring.clear();
             return n;
         }
 
@@ -265,7 +264,26 @@ impl SidetoneProcessor {
             };
             out[n - 1] = sanitize_and_soft_clip(tail * self.smoothed_gain);
         }
-        self.ring.push_drop_oldest(&out[..n]);
+        n
+    }
+
+    /// Process `input` into `out` and enqueue into the bounded `<10 ms` ring.
+    ///
+    /// Immediately outputs silence and clears any buffered audio when
+    /// `!cfg.is_active()` (disabled or no headset connected) or `muted`.
+    pub fn process_frame(
+        &mut self,
+        input: &[f32],
+        out: &mut [f32],
+        cfg: &SidetoneConfig,
+        muted: bool,
+    ) -> usize {
+        let n = self.process_frame_into(input, out, cfg, muted);
+        if !cfg.is_active() || muted {
+            self.ring.clear();
+        } else {
+            self.ring.push_drop_oldest(&out[..n]);
+        }
         n
     }
 

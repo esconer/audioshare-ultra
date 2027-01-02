@@ -1,8 +1,10 @@
+#![allow(unexpected_cfgs)]
+
 use std::cell::UnsafeCell;
 use std::collections::HashMap;
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI8, AtomicU16, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -20,10 +22,14 @@ use audioshare_protocol::lpc_lossless::{
     encode_fec_subframe, encode_lossless_subframe, encode_vbr_subframe, ADPCM_FEC_BYTES,
     MAX_LOSSLESS_SUBFRAME_BYTES,
 };
+use audioshare_protocol::net_qos::{apply_udp_dscp, DscpClass};
 use audioshare_protocol::opus_codec::{OpusRedHistory, OpusStreamEncoder};
+use audioshare_protocol::sync_and_eq::{
+    MIC_GATE_THRESHOLD_DEFAULT_DB, MIC_GATE_THRESHOLD_MAX_DB, MIC_GATE_THRESHOLD_MIN_DB,
+};
 use audioshare_protocol::wire::{
-    pack_datagram_with_key, ClientFeedbackPacket, CodecMode, FeedbackReplayWindow, WireHeader,
-    CONTROL_FEEDBACK_MAGIC,
+    pack_datagram_with_key, ClientFeedbackPacket, CodecMode, FeedbackReplayWindow, MicConfigPacket,
+    WireHeader, CONTROL_FEEDBACK_MAGIC, MIC_CONFIG_LEN, MIC_CONFIG_MAGIC,
 };
 use audioshare_protocol::{MAX_SAFE_UDP_PAYLOAD, SUBFRAME_STEREO_SAMPLES};
 
@@ -33,6 +39,145 @@ use audioshare_protocol::{MAX_SAFE_UDP_PAYLOAD, SUBFRAME_STEREO_SAMPLES};
 pub(crate) static PARTY_DESIRED_CODEC_PROFILE: AtomicU8 = AtomicU8::new(0);
 /// User-selected Party compressed bitrate in kbps (64..=320, default 256).
 pub(crate) static PARTY_DESIRED_BITRATE_KBPS: AtomicU16 = AtomicU16::new(256);
+
+/// Phone -> PC Virtual Mic processing config synced over port 65532 (`ASULMIC1`).
+pub(crate) static PHONE_MIC_CFG_PICKUP_MODE: AtomicU8 = AtomicU8::new(0);
+pub(crate) static PHONE_MIC_CFG_GATE_DB: AtomicI8 = AtomicI8::new(MIC_GATE_THRESHOLD_DEFAULT_DB);
+pub(crate) static PHONE_MIC_CFG_RNNOISE: AtomicBool = AtomicBool::new(false);
+/// Incremented when Android UI changes mic processing config (triggers TX to PC).
+pub(crate) static PHONE_MIC_CFG_TX_GEN: AtomicU64 = AtomicU64::new(0);
+/// Incremented when PC host echoes an updated mic processing config (triggers Android UI sync).
+pub(crate) static PHONE_MIC_CFG_HOST_GEN: AtomicU64 = AtomicU64::new(0);
+/// Monotonic epoch for lock-free local-edit debounce across UDP and USB TCP echo readers.
+static PHONE_MIC_CFG_EPOCH: OnceLock<Instant> = OnceLock::new();
+/// Timestamp (ms since `PHONE_MIC_CFG_EPOCH`, +1 so 0 means none) of the last local Android edit.
+pub(crate) static PHONE_MIC_CFG_LAST_LOCAL_EDIT_MS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn mic_cfg_now_ms() -> u64 {
+    let epoch = PHONE_MIC_CFG_EPOCH.get_or_init(Instant::now);
+    (epoch.elapsed().as_millis() as u64).saturating_add(1)
+}
+
+/// Update desired Virtual Mic processing config from Android UI and wake the TX loop.
+pub fn android_set_phone_mic_processing_config(
+    pickup_mode: u8,
+    gate_threshold_db: i8,
+    rnnoise_enabled: bool,
+) {
+    let clamped_mode = pickup_mode.min(3);
+    let clamped_db = gate_threshold_db.clamp(MIC_GATE_THRESHOLD_MIN_DB, MIC_GATE_THRESHOLD_MAX_DB);
+    PHONE_MIC_CFG_PICKUP_MODE.store(clamped_mode, Ordering::Relaxed);
+    PHONE_MIC_CFG_GATE_DB.store(clamped_db, Ordering::Relaxed);
+    PHONE_MIC_CFG_RNNOISE.store(rnnoise_enabled, Ordering::Relaxed);
+    PHONE_MIC_CFG_LAST_LOCAL_EDIT_MS.store(mic_cfg_now_ms(), Ordering::Release);
+    PHONE_MIC_CFG_TX_GEN.fetch_add(1, Ordering::Release);
+    if let Ok(guard) = crate::GLOBAL_PHONE_MIC_TX.read() {
+        if let Some(ref tx) = *guard {
+            if let Some(ref h) = tx.handle {
+                h.thread().unpark();
+            }
+        }
+    }
+}
+
+/// Pack active Virtual Mic processing config + host sync generation into a single `i64`
+/// for zero-allocation JNI polling:
+/// bits 0..8 = pickup_mode (0..=3), bits 8..16 = gate_db (i8 as u8),
+/// bit 16 = rnnoise_enabled, bits 24..56 = host_gen (low 32 bits).
+pub fn android_get_phone_mic_processing_config() -> i64 {
+    let host_gen = PHONE_MIC_CFG_HOST_GEN.load(Ordering::Acquire) & 0xFFFF_FFFF;
+    let mode = (PHONE_MIC_CFG_PICKUP_MODE.load(Ordering::Relaxed) & 0x03) as u64;
+    let gate_u8 = (PHONE_MIC_CFG_GATE_DB.load(Ordering::Relaxed) as u8) as u64;
+    let rnn = if PHONE_MIC_CFG_RNNOISE.load(Ordering::Relaxed) { 1u64 } else { 0u64 };
+    ((host_gen << 24) | (rnn << 16) | (gate_u8 << 8) | mode) as i64
+}
+
+/// Apply a verified PC -> Phone `ASULMIC1` state echo from either UDP or USB ADB TCP.
+pub(crate) fn apply_hw_mic_host_config_bytes(
+    buf: &[u8],
+    session_key: Option<&audioshare_protocol::crypto::SessionKey>,
+    last_host_seq: &mut u32,
+    last_host_rx_at: &mut Instant,
+) -> bool {
+    if buf.len() != MIC_CONFIG_LEN || &buf[..8] != MIC_CONFIG_MAGIC {
+        return false;
+    }
+    let Some(cfg) = MicConfigPacket::decode_verified(buf, session_key) else {
+        return false;
+    };
+    if !cfg.from_host || cfg.config_seq == 0 {
+        return false;
+    }
+    if last_host_rx_at.elapsed() >= Duration::from_secs(3) {
+        *last_host_seq = 0;
+    }
+    let fresh = *last_host_seq == 0
+        || (cfg.config_seq.wrapping_sub(*last_host_seq) as i32) > 0;
+    if !fresh {
+        return false;
+    }
+    *last_host_seq = cfg.config_seq;
+    *last_host_rx_at = Instant::now();
+
+    let next_mode = cfg.pickup_mode.min(3);
+    let next_db = cfg
+        .gate_threshold_db
+        .clamp(MIC_GATE_THRESHOLD_MIN_DB, MIC_GATE_THRESHOLD_MAX_DB);
+    let next_rnn = cfg.rnnoise_enabled;
+
+    // Suppress stale in-flight PC echoes for 500 ms after a local Android tap/drag
+    // unless the echo already matches our local target state (confirming ACK).
+    let last_edit = PHONE_MIC_CFG_LAST_LOCAL_EDIT_MS.load(Ordering::Acquire);
+    if last_edit != 0 {
+        let elapsed_ms = mic_cfg_now_ms().saturating_sub(last_edit);
+        if elapsed_ms < 500 {
+            let matches_local = PHONE_MIC_CFG_PICKUP_MODE.load(Ordering::Relaxed) == next_mode
+                && PHONE_MIC_CFG_GATE_DB.load(Ordering::Relaxed) == next_db
+                && PHONE_MIC_CFG_RNNOISE.load(Ordering::Relaxed) == next_rnn;
+            if !matches_local {
+                return false;
+            }
+            PHONE_MIC_CFG_LAST_LOCAL_EDIT_MS.store(0, Ordering::Release);
+        }
+    }
+
+    PHONE_MIC_CFG_PICKUP_MODE.store(next_mode, Ordering::Relaxed);
+    PHONE_MIC_CFG_GATE_DB.store(next_db, Ordering::Relaxed);
+    PHONE_MIC_CFG_RNNOISE.store(next_rnn, Ordering::Relaxed);
+    PHONE_MIC_CFG_HOST_GEN.fetch_add(1, Ordering::Release);
+    true
+}
+
+pub(crate) fn drain_hw_mic_host_config(
+    socket: &UdpSocket,
+    ctrl_buf: &mut [u8; 64],
+    static_targets: &[SocketAddr],
+    session_key: &Option<ZeroizingSessionKey>,
+    last_host_seq: &mut u32,
+    last_host_rx_at: &mut Instant,
+) -> bool {
+    let mut updated = false;
+    let mut processed = 0usize;
+    while processed < 16 {
+        let Ok((len, src_addr)) = socket.recv_from(ctrl_buf) else {
+            break;
+        };
+        processed += 1;
+        if !static_targets.is_empty() && !static_targets.iter().any(|t| t.ip() == src_addr.ip()) {
+            continue;
+        }
+        if apply_hw_mic_host_config_bytes(
+            &ctrl_buf[..len],
+            session_key.as_deref(),
+            last_host_seq,
+            last_host_rx_at,
+        ) {
+            updated = true;
+        }
+    }
+    updated
+}
 
 /// Per-peer Party gain (dB) and delay trim (ms) keyed by peer IP so user trims
 /// survive brief reconnects and can be updated from JNI without blocking the RT TX thread.
@@ -933,6 +1078,116 @@ pub(crate) fn party_dtx_heartbeat_due(last: Instant, now: Instant) -> bool {
         >= Duration::from_micros(PARTY_DTX_HEARTBEAT_INTERVAL as u64 * 2_500)
 }
 
+/// Holdoff before Phone Mic DTX suspends audio packets (600 x 2.5 ms = 1.5 s).
+pub(crate) const HW_MIC_DTX_SILENT_SUBFRAMES: u32 = 600;
+/// Keepalive interval while Phone Mic is in DTX (200 ms = 5 pps).
+pub(crate) const HW_MIC_DTX_HEARTBEAT_INTERVAL_MS: u64 = 200;
+
+/// Select WMM DSCP traffic class for the transmitter's UDP socket:
+/// - Hardware mic (`use_hardware_mic == true`): `DscpClass::VoiceEf` (`0xB8`, `AC_VO`).
+/// - Party Cast (`use_hardware_mic == false`): `DscpClass::MediaCs5` (`0xA0`, `AC_VI`).
+#[inline]
+pub(crate) const fn phone_mic_dscp_class(use_hardware_mic: bool) -> DscpClass {
+    if use_hardware_mic {
+        DscpClass::VoiceEf
+    } else {
+        DscpClass::MediaCs5
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HwMicDtxDecision {
+    /// True when audio encoding/sending should be suppressed for this tick.
+    pub(crate) dtx_active: bool,
+    /// True when this tick should transmit a `CodecMode::SilenceHeartbeat`.
+    pub(crate) send_heartbeat: bool,
+}
+
+/// Pure, allocation-free discontinuous transmission (DTX) state machine for
+/// hardware Phone Mic streaming (`use_hardware_mic == true`).
+///
+/// `PhoneMicReceiver` handles `CodecMode::SilenceHeartbeat` cleanly on both
+/// Wi-Fi UDP and USB ADB TCP: entry resets the denoiser without disturbing PTT
+/// state, keepalives advance sequence and refresh `last_packet_arrival`, and
+/// the first non-silent audio packet rebases immediately.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HwMicDtxState {
+    pub(crate) silent_subframes: u32,
+    pub(crate) in_dtx: bool,
+    pub(crate) last_heartbeat_ms: u64,
+}
+
+impl HwMicDtxState {
+    pub(crate) const fn new() -> Self {
+        Self {
+            silent_subframes: 0,
+            in_dtx: false,
+            last_heartbeat_ms: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn reset(&mut self) {
+        self.silent_subframes = 0;
+        self.in_dtx = false;
+        self.last_heartbeat_ms = 0;
+    }
+
+    /// Advance the Phone Mic DTX state by one packet of `subframes` (1 or 2).
+    ///
+    /// - `muted == true`: enter DTX immediately (no 1.5 s hangover) and emit
+    ///   an immediate entry heartbeat followed by 5 pps keepalives.
+    /// - `!muted && !packet_is_silent`: exit DTX immediately and reset
+    ///   `silent_subframes` to `0` so zero speech onsets are clipped.
+    /// - `!muted && packet_is_silent`: accumulate bounded silent subframes and
+    ///   enter DTX once `silent_subframes > HW_MIC_DTX_SILENT_SUBFRAMES` (1.5 s).
+    #[inline]
+    pub(crate) fn step(
+        &mut self,
+        muted: bool,
+        packet_is_silent: bool,
+        subframes: u32,
+        now_ms: u64,
+    ) -> HwMicDtxDecision {
+        let was_in_dtx = self.in_dtx;
+        let max_count = HW_MIC_DTX_SILENT_SUBFRAMES + 1;
+        if muted {
+            self.silent_subframes = max_count;
+            self.in_dtx = true;
+        } else if !packet_is_silent {
+            self.silent_subframes = 0;
+            self.in_dtx = false;
+            return HwMicDtxDecision {
+                dtx_active: false,
+                send_heartbeat: false,
+            };
+        } else {
+            self.silent_subframes = self
+                .silent_subframes
+                .saturating_add(subframes)
+                .min(max_count);
+            self.in_dtx = self.silent_subframes > HW_MIC_DTX_SILENT_SUBFRAMES;
+        }
+
+        if !self.in_dtx {
+            return HwMicDtxDecision {
+                dtx_active: false,
+                send_heartbeat: false,
+            };
+        }
+
+        let due = !was_in_dtx
+            || now_ms.saturating_sub(self.last_heartbeat_ms) >= HW_MIC_DTX_HEARTBEAT_INTERVAL_MS;
+        if due {
+            self.last_heartbeat_ms = now_ms;
+        }
+        HwMicDtxDecision {
+            dtx_active: true,
+            send_heartbeat: due,
+        }
+    }
+}
+
 pub(crate) fn party_beacon_port(use_hardware_mic: bool, bound_port: u16) -> Option<u16> {
     (!use_hardware_mic).then_some(bound_port)
 }
@@ -1064,18 +1319,32 @@ pub(crate) struct AdbMicTcpSender {
     pub(crate) handle: Option<std::thread::JoinHandle<()>>,
 }
 
+fn try_read_tcp_short(mut stream: &TcpStream, buf: &mut [u8]) -> std::io::Result<usize> {
+    use std::io::Read;
+    stream.read(buf)
+}
+
 impl AdbMicTcpSender {
-    pub(crate) fn spawn(target: SocketAddr) -> Option<Self> {
+    pub(crate) fn spawn(
+        target: SocketAddr,
+        session_key: Option<audioshare_protocol::crypto::SessionKey>,
+    ) -> Option<Self> {
         let queue = Arc::new(AdbMicTxQueue::new());
         let running = Arc::new(AtomicBool::new(true));
         let q = Arc::clone(&queue);
         let r = Arc::clone(&running);
+        let key_opt = session_key;
         let handle = std::thread::Builder::new()
             .name("as-ultra-adb-mic-tx".into())
             .spawn(move || {
                 let mut stream: Option<TcpStream> = None;
                 let mut last_attempt: Option<Instant> = None;
                 let mut frame_buf = [0u8; 2 + MAX_SAFE_UDP_PAYLOAD];
+                let mut rx_buf = [0u8; 2 + MAX_SAFE_UDP_PAYLOAD];
+                let mut rx_len: usize = 0;
+                let mut last_host_seq: u32 = 0;
+                let mut last_host_rx_at = Instant::now() - Duration::from_secs(5);
+                let mut last_rx_poll = Instant::now() - Duration::from_millis(25);
                 while r.load(Ordering::Relaxed) {
                     if stream.is_none()
                         && last_attempt
@@ -1086,6 +1355,7 @@ impl AdbMicTcpSender {
                         if let Ok(s) = connect_adb_mic_tcp_filtered(target, Duration::from_millis(250)) {
                             let _ = s.set_nodelay(true);
                             let _ = s.set_write_timeout(Some(Duration::from_millis(250)));
+                            let _ = s.set_read_timeout(Some(Duration::from_millis(1)));
                             #[cfg(target_os = "android")]
                             {
                                 use std::os::unix::io::AsRawFd;
@@ -1101,13 +1371,77 @@ impl AdbMicTcpSender {
                                 };
                             }
                             q.clear_stale();
+                            rx_len = 0;
+                            last_host_seq = 0;
                             stream = Some(s);
+                        }
+                    }
+                    // Drain any PC -> Phone length-prefixed frames (e.g. ASULMIC1 echoes)
+                    // so the TCP receive buffer never fills and USB stays in two-way sync.
+                    if let Some(ref s) = stream {
+                        let mut drop_stream = false;
+                        if last_rx_poll.elapsed() >= Duration::from_millis(20) {
+                            last_rx_poll = Instant::now();
+                        for _ in 0..8 {
+                            if rx_len >= rx_buf.len() {
+                                drop_stream = true;
+                                break;
+                            }
+                            match try_read_tcp_short(s, &mut rx_buf[rx_len..]) {
+                                Ok(0) => {
+                                    drop_stream = true;
+                                    break;
+                                }
+                                Ok(n) => {
+                                    rx_len += n;
+                                    while rx_len >= 2 {
+                                        let payload_len =
+                                            u16::from_be_bytes([rx_buf[0], rx_buf[1]]) as usize;
+                                        if payload_len == 0 || payload_len > MAX_SAFE_UDP_PAYLOAD {
+                                            drop_stream = true;
+                                            break;
+                                        }
+                                        let total = 2 + payload_len;
+                                        if rx_len < total {
+                                            break;
+                                        }
+                                        apply_hw_mic_host_config_bytes(
+                                            &rx_buf[2..total],
+                                            key_opt.as_ref(),
+                                            &mut last_host_seq,
+                                            &mut last_host_rx_at,
+                                        );
+                                        rx_buf.copy_within(total..rx_len, 0);
+                                        rx_len -= total;
+                                    }
+                                    if drop_stream {
+                                        break;
+                                    }
+                                }
+                                Err(e)
+                                    if e.kind() == std::io::ErrorKind::WouldBlock
+                                        || e.kind() == std::io::ErrorKind::TimedOut
+                                        || e.kind() == std::io::ErrorKind::Interrupted =>
+                                {
+                                    break;
+                                }
+                                Err(_) => {
+                                    drop_stream = true;
+                                    break;
+                                }
+                            }
+                        }
+                        }
+                        if drop_stream {
+                            stream = None;
+                            rx_len = 0;
                         }
                     }
                     if let Some(len) = q.pop_into(&mut frame_buf) {
                         if let Some(ref mut s) = stream {
                             if s.write_all(&frame_buf[..len]).is_err() {
                                 stream = None;
+                                rx_len = 0;
                             }
                         }
                     } else {
@@ -1149,10 +1483,11 @@ pub(crate) fn derive_phone_mic_session_key(pin: Option<&str>) -> Option<Zeroizin
         .map(ZeroizingSessionKey::from_pin)
 }
 
-pub(crate) fn bind_ipv6_udp_socket() -> Option<UdpSocket> {
+pub(crate) fn bind_ipv6_udp_socket_for_mode(use_hardware_mic: bool) -> Option<UdpSocket> {
     UdpSocket::bind("[::]:0").ok().inspect(|s| {
         let _ = s.set_nonblocking(true);
         let _ = configure_realtime_udp_socket(s);
+        let _ = apply_udp_dscp(s, phone_mic_dscp_class(use_hardware_mic));
     })
 }
 
@@ -1354,17 +1689,18 @@ pub(crate) fn send_single_datagram(
     socket_v6: &mut Option<UdpSocket>,
     use_hardware_mic: bool,
     adb_mic_sender: &mut Option<AdbMicTcpSender>,
+    session_key: Option<&audioshare_protocol::crypto::SessionKey>,
 ) {
     if use_hardware_mic && target.ip().is_loopback() {
         if adb_mic_sender.is_none() {
-            *adb_mic_sender = AdbMicTcpSender::spawn(target);
+            *adb_mic_sender = AdbMicTcpSender::spawn(target, session_key.cloned());
         }
         if let Some(ref sender) = *adb_mic_sender {
             sender.enqueue(packet);
         }
     } else if target.is_ipv6() {
         if socket_v6.is_none() {
-            *socket_v6 = bind_ipv6_udp_socket();
+            *socket_v6 = bind_ipv6_udp_socket_for_mode(use_hardware_mic);
         }
         if let Some(ref s6) = *socket_v6 {
             let _ = s6.send_to(packet, target);
@@ -1372,6 +1708,46 @@ pub(crate) fn send_single_datagram(
     } else {
         let _ = socket.send_to(packet, target);
     }
+}
+
+/// Last Phone Mic `stream_epoch` emitted by this process so consecutive stream
+/// restarts never collide on the same non-zero byte (eliminating the 1/255 chance).
+pub(crate) static LAST_MIC_STREAM_EPOCH: AtomicU8 = AtomicU8::new(0);
+
+/// Pure, zero-allocation mapping from `(prev_epoch, random_byte)` to a non-zero
+/// `stream_epoch` in `1..=255`. When `prev_epoch != 0`, maps `random_byte % 254`
+/// bijectively onto `{1..=255} \ {prev_epoch}` so consecutive restarts never collide.
+#[inline]
+pub(crate) const fn next_unique_stream_epoch(prev_epoch: u8, random_byte: u8) -> u8 {
+    if prev_epoch == 0 {
+        (random_byte % 255) + 1
+    } else {
+        let base = (random_byte % 254) + 1;
+        if base >= prev_epoch {
+            base + 1
+        } else {
+            base
+        }
+    }
+}
+
+/// Generates a non-zero per-session random `stream_epoch` (`1..=255`) from the
+/// protocol's OS CSPRNG-backed `SessionHandshakeSalt`. Avoiding `0` preserves
+/// backwards compatibility with legacy senders/receivers where `stream_id == 0`
+/// falls back to the 1.5 s idle-standby timeout, and tracking
+/// `LAST_MIC_STREAM_EPOCH` guarantees consecutive restarts never collide.
+#[inline]
+pub(crate) fn generate_hw_mic_stream_epoch() -> u8 {
+    let salt = audioshare_protocol::crypto::SessionHandshakeSalt::generate();
+    let bytes = salt.as_bytes();
+    let folded = bytes.iter().fold(0u8, |acc, &b| acc ^ b);
+    let mut selected = 1u8;
+    let _ = LAST_MIC_STREAM_EPOCH.try_update(Ordering::Relaxed, Ordering::Relaxed, |prev| {
+        let next = next_unique_stream_epoch(prev, folded);
+        selected = next;
+        Some(next)
+    });
+    selected
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1390,18 +1766,12 @@ pub(crate) fn send_datagram_to_peers(
     use_hardware_mic: bool,
     adb_mic_sender: &mut Option<AdbMicTcpSender>,
 ) {
-    // Fast path: when all peers are at unity gain and zero delay trim,
-    // broadcast the single shared datagram with zero extra packing or HMAC work.
-    if party_peers_all_unity(peers) {
+    // Fast path: in hardware-mic mode (where `base_hdr.stream_id` carries the
+    // per-start random `stream_epoch`) or when all Party peers are at unity gain
+    // and zero delay trim, send the single shared datagram without re-packing.
+    if use_hardware_mic || party_peers_all_unity(peers) {
         for &target in peers.keys() {
-            send_single_datagram(
-                shared_packet,
-                target,
-                socket,
-                socket_v6,
-                use_hardware_mic,
-                adb_mic_sender,
-            );
+            send_single_datagram(shared_packet, target, socket, socket_v6, use_hardware_mic, adb_mic_sender, session_key);
         }
         return;
     }
@@ -1412,14 +1782,7 @@ pub(crate) fn send_datagram_to_peers(
         let peer_vol = gain_db_to_host_volume(state.gain_db);
         let peer_stream_id = party_peer_stream_id(base_group_delay_ms, state.delay_trim_ms);
         if peer_vol == base_hdr.host_volume && peer_stream_id == base_hdr.stream_id {
-            send_single_datagram(
-                shared_packet,
-                target,
-                socket,
-                socket_v6,
-                use_hardware_mic,
-                adb_mic_sender,
-            );
+            send_single_datagram(shared_packet, target, socket, socket_v6, use_hardware_mic, adb_mic_sender, session_key);
         } else if let Ok(peer_len) = pack_party_peer_datagram(
             base_hdr,
             state.gain_db,
@@ -1431,14 +1794,7 @@ pub(crate) fn send_datagram_to_peers(
             session_key,
             peer_dgram,
         ) {
-            send_single_datagram(
-                &peer_dgram[..peer_len],
-                target,
-                socket,
-                socket_v6,
-                use_hardware_mic,
-                adb_mic_sender,
-            );
+            send_single_datagram(&peer_dgram[..peer_len], target, socket, socket_v6, use_hardware_mic, adb_mic_sender, session_key);
         }
     }
 }
@@ -1473,6 +1829,7 @@ impl PhoneMicTransmitter {
         let _ = socket.set_broadcast(true);
         let _ = socket.set_nonblocking(true);
         configure_realtime_udp_socket(&socket).map_err(|e| e.to_string())?;
+        let _ = apply_udp_dscp(&socket, phone_mic_dscp_class(use_hardware_mic));
 
         let running = Arc::new(AtomicBool::new(true));
         let mic_input_ring = Arc::new(BurstDecouplerRing::new());
@@ -1598,6 +1955,11 @@ impl PhoneMicTransmitter {
                 let mut last_mic_open_attempt = Instant::now();
                 let start = Instant::now();
                 let mut seq: u16 = 0;
+                let hw_mic_stream_epoch: u8 = if use_hardware_mic {
+                    generate_hw_mic_stream_epoch()
+                } else {
+                    0
+                };
                 // Newest-first ADPCM FEC history: hist[0] = N-1 ... hist[3] = N-4.
                 let mut fec_hist = [[0u8; ADPCM_FEC_BYTES]; 4];
                 let mut fec_hist_len = 0usize;
@@ -1675,12 +2037,22 @@ impl PhoneMicTransmitter {
                 let mut last_tx: Option<Instant> = None;
                 let mut last_vu_update = Instant::now();
                 let mut last_party_dtx_heartbeat = Instant::now();
+                let mut hw_mic_dtx = HwMicDtxState::new();
+                let mut last_mic_cfg_tx_gen = PHONE_MIC_CFG_TX_GEN.load(Ordering::Acquire);
+                let mut mic_cfg_seq: u32 = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| (d.as_millis() as u32).max(1))
+                    .unwrap_or(1);
+                let mut last_host_mic_cfg_seq: u32 = 0;
+                let mut last_host_mic_cfg_rx_at = Instant::now() - Duration::from_secs(5);
+                let mut pending_mic_cfg_retry_at: Option<Instant> = None;
+                let mut pending_mic_cfg_host_gen: u64 = 0;
                 // Separate IPv6 socket when any target is IPv6 (the primary
                 // socket binds `0.0.0.0`, which cannot send to IPv6 peers).
                 let mut socket_v6: Option<UdpSocket> = static_targets
                     .iter()
                     .any(|t| t.is_ipv6())
-                    .then(bind_ipv6_udp_socket)
+                    .then(|| bind_ipv6_udp_socket_for_mode(use_hardware_mic))
                     .flatten();
                 // Offloaded TCP_NODELAY helper thread for USB ADB reverse
                 // (`127.0.0.1:65532`) hardware-mic mode so blocking connects and
@@ -1689,7 +2061,7 @@ impl PhoneMicTransmitter {
                     static_targets
                         .iter()
                         .find(|t| t.ip().is_loopback())
-                        .and_then(|&t| AdbMicTcpSender::spawn(t))
+                        .and_then(|&t| AdbMicTcpSender::spawn(t, session_key.as_deref().cloned()))
                 } else {
                     None
                 };
@@ -1711,6 +2083,67 @@ impl PhoneMicTransmitter {
                                 Some(std::thread::current()),
                                 SUBFRAME_STEREO_SAMPLES * hw_mic_subframes,
                             );
+                        }
+                    }
+
+                    if use_hardware_mic {
+                        // Drain PC -> Phone Virtual Mic config state echoes (ASULMIC1).
+                        let mut host_updated = drain_hw_mic_host_config(
+                            &socket,
+                            &mut ctrl_buf,
+                            &static_targets,
+                            &session_key,
+                            &mut last_host_mic_cfg_seq,
+                            &mut last_host_mic_cfg_rx_at,
+                        );
+                        if let Some(ref s6) = socket_v6 {
+                            host_updated |= drain_hw_mic_host_config(
+                                s6,
+                                &mut ctrl_buf,
+                                &static_targets,
+                                &session_key,
+                                &mut last_host_mic_cfg_seq,
+                                &mut last_host_mic_cfg_rx_at,
+                            );
+                        }
+                        if host_updated {
+                            pending_mic_cfg_retry_at = None;
+                        }
+
+                        // Send Phone -> PC Virtual Mic config command when user taps Pickup/Gate/RNNoise.
+                        let cur_tx_gen = PHONE_MIC_CFG_TX_GEN.load(Ordering::Acquire);
+                        let retry_due = pending_mic_cfg_retry_at
+                            .map(|at| {
+                                Instant::now() >= at
+                                    && PHONE_MIC_CFG_HOST_GEN.load(Ordering::Acquire)
+                                        == pending_mic_cfg_host_gen
+                            })
+                            .unwrap_or(false);
+                        if cur_tx_gen != last_mic_cfg_tx_gen || retry_due {
+                            let is_new = cur_tx_gen != last_mic_cfg_tx_gen;
+                            if is_new {
+                                last_mic_cfg_tx_gen = cur_tx_gen;
+                                mic_cfg_seq = mic_cfg_seq.wrapping_add(1).max(1);
+                                pending_mic_cfg_host_gen =
+                                    PHONE_MIC_CFG_HOST_GEN.load(Ordering::Acquire);
+                                pending_mic_cfg_retry_at =
+                                    Some(Instant::now() + Duration::from_millis(80));
+                            } else {
+                                pending_mic_cfg_retry_at = None;
+                            }
+                            let pkt = MicConfigPacket {
+                                pickup_mode: PHONE_MIC_CFG_PICKUP_MODE.load(Ordering::Relaxed),
+                                gate_threshold_db: PHONE_MIC_CFG_GATE_DB.load(Ordering::Relaxed),
+                                rnnoise_enabled: PHONE_MIC_CFG_RNNOISE.load(Ordering::Relaxed),
+                                from_host: false,
+                                config_seq: mic_cfg_seq,
+                                auth_tag: [0u8; 16],
+                            };
+                            let mut out = [0u8; MIC_CONFIG_LEN];
+                            pkt.encode_signed(session_key.as_deref(), &mut out);
+                            for &target in &static_targets {
+                                send_single_datagram(&out, target, &socket, &mut socket_v6, true, &mut adb_mic_sender, session_key.as_deref());
+                            }
                         }
                     }
 
@@ -1851,6 +2284,7 @@ impl PhoneMicTransmitter {
                             .work_duration_p95_us
                             .store(0, Ordering::Relaxed);
                         silent_subframes = 0;
+                        hw_mic_dtx.reset();
                         has_prev_subframe = false;
                         prev_f32_subframe.fill(0.0);
                         wake_threshold_clone.store(SUBFRAME_STEREO_SAMPLES, Ordering::Relaxed);
@@ -1916,7 +2350,7 @@ impl PhoneMicTransmitter {
                                 let want_sidetone =
                                     !muted && crate::sidetone::GLOBAL_SIDETONE_CONFIG.is_active();
                                 if want_sidetone {
-                                    let n = sidetone_proc.process_frame(
+                                    let n = sidetone_proc.process_frame_into(
                                         frame,
                                         &mut sidetone_buf,
                                         &crate::sidetone::GLOBAL_SIDETONE_CONFIG,
@@ -1949,35 +2383,64 @@ impl PhoneMicTransmitter {
 
                         seq = seq.wrapping_add(subframes_per_pkt as u16);
 
-                        // After 3.0 s of silence, keep only a 200 ms
-                        // heartbeat. Evaluate DTX before touching the encoder
-                        // or encoding any payload, so silence cycles never
-                        // allocate an Opus encoder or run LPC/VBR + ADPCM FEC.
-                        // Every heartbeat advances the sequence and wakes the
-                        // receiver's jitter buffer; audio resumes on the next
-                        // non-silent packet.
-                        let dtx = !use_hardware_mic
-                            && party_dtx_active(packet_is_silent, silent_subframes);
-                        if dtx {
-                            reset_tx_inactive_state(
-                                &opus_encoder,
-                                &mut opus_needs_reset,
-                                &mut tx_work_tracker,
-                                &party_telem_clone,
-                                &mut fec_hist_len,
-                                &mut has_prev_subframe,
-                                &mut prev_f32_subframe,
-                                &mut opus_red,
+                        // - Phone Mic (`use_hardware_mic == true`): immediate
+                        //   DTX on mute, 1.5 s (600 subframe) hangover on
+                        //   silence, 200 ms (5 pps) SilenceHeartbeat keepalive,
+                        //   and instant wake on speech onset.
+                        // - Party Mode (`use_hardware_mic == false`): existing
+                        //   3.0 s (1200 subframe) silence holdoff + 200 ms
+                        //   keepalive.
+                        let dtx = if use_hardware_mic {
+                            let now_ms = start.elapsed().as_millis() as u64;
+                            let decision = hw_mic_dtx.step(
+                                muted,
+                                packet_is_silent,
+                                subframes_per_pkt as u32,
+                                now_ms,
                             );
-                            let now = Instant::now();
-                            if !party_dtx_heartbeat_due(last_party_dtx_heartbeat, now) {
-                                // Nothing goes out: leave last_tx at the last
-                                // real transmission so anti-burst pacing tracks
-                                // actual sends, not silent skips.
-                                continue;
+                            if decision.dtx_active {
+                                reset_tx_inactive_state(
+                                    &opus_encoder,
+                                    &mut opus_needs_reset,
+                                    &mut tx_work_tracker,
+                                    &party_telem_clone,
+                                    &mut fec_hist_len,
+                                    &mut has_prev_subframe,
+                                    &mut prev_f32_subframe,
+                                    &mut opus_red,
+                                );
+                                if !decision.send_heartbeat {
+                                    // Nothing goes out: leave last_tx at the last
+                                    // real transmission so anti-burst pacing tracks
+                                    // actual sends, not silent skips.
+                                    continue;
+                                }
                             }
-                            last_party_dtx_heartbeat = now;
-                        }
+                            decision.dtx_active
+                        } else {
+                            let party_dtx = party_dtx_active(packet_is_silent, silent_subframes);
+                            if party_dtx {
+                                reset_tx_inactive_state(
+                                    &opus_encoder,
+                                    &mut opus_needs_reset,
+                                    &mut tx_work_tracker,
+                                    &party_telem_clone,
+                                    &mut fec_hist_len,
+                                    &mut has_prev_subframe,
+                                    &mut prev_f32_subframe,
+                                    &mut opus_red,
+                                );
+                                let now = Instant::now();
+                                if !party_dtx_heartbeat_due(last_party_dtx_heartbeat, now) {
+                                    // Nothing goes out: leave last_tx at the last
+                                    // real transmission so anti-burst pacing tracks
+                                    // actual sends, not silent skips.
+                                    continue;
+                                }
+                                last_party_dtx_heartbeat = now;
+                            }
+                            party_dtx
+                        };
 
                         // Strictly honor the user-locked Party codec/bitrate so
                         // Party Mode never flips codecs mid-stream unless the
@@ -2120,7 +2583,7 @@ impl PhoneMicTransmitter {
                         party_telem_clone
                             .active_codec_mode
                             .store(wire_mode as u8, Ordering::Relaxed);
-                        let hdr = build_party_header(
+                        let mut hdr = build_party_header(
                             wire_mode,
                             if dtx { 0 } else { subframes_per_pkt as u8 },
                             session_key.is_some(),
@@ -2128,6 +2591,9 @@ impl PhoneMicTransmitter {
                             start,
                             max_peer_delay_ms,
                         );
+                        if use_hardware_mic {
+                            hdr.stream_id = hw_mic_stream_epoch;
+                        }
 
                         let primary = if dtx {
                             &[][..]
@@ -2715,4 +3181,95 @@ mod party_peer_bug_hunter_tests {
         assert!(peers.contains_key(&spoofed));
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn kani_hw_mic_dtx_invariants() {
+        let initial_silent: u32 = kani::any();
+        kani::assume(initial_silent <= HW_MIC_DTX_SILENT_SUBFRAMES + 1);
+        let initial_in_dtx: bool = kani::any();
+        let last_hb: u64 = kani::any();
+
+        let mut st = HwMicDtxState {
+            silent_subframes: initial_silent,
+            in_dtx: initial_in_dtx,
+            last_heartbeat_ms: last_hb,
+        };
+
+        let muted: bool = kani::any();
+        let packet_is_silent: bool = kani::any();
+        let subframes: u32 = kani::any();
+        let now_ms: u64 = kani::any();
+        kani::assume(subframes == 1 || subframes == 2);
+
+        let dec = st.step(muted, packet_is_silent, subframes, now_ms);
+
+        // 1. Bounded counter invariant (never overflows or exceeds max).
+        assert!(st.silent_subframes <= HW_MIC_DTX_SILENT_SUBFRAMES + 1);
+
+        // 2. State consistency: decision.dtx_active matches st.in_dtx.
+        assert!(dec.dtx_active == st.in_dtx);
+
+        // 3. Mute invariant: muted always enters DTX immediately.
+        if muted {
+            assert!(dec.dtx_active);
+            assert!(st.silent_subframes == HW_MIC_DTX_SILENT_SUBFRAMES + 1);
+        }
+
+        // 4. Instant wake invariant: unmuted non-silent audio always exits DTX immediately.
+        if !muted && !packet_is_silent {
+            assert!(!dec.dtx_active);
+            assert!(!dec.send_heartbeat);
+            assert!(st.silent_subframes == 0);
+        }
+
+        // 5. Heartbeat only emitted when DTX is active.
+        if dec.send_heartbeat {
+            assert!(dec.dtx_active);
+            assert!(st.last_heartbeat_ms == now_ms);
+        }
+
+        // Anti-vacuity witnesses.
+        kani::cover!(muted && dec.dtx_active && dec.send_heartbeat, "mute immediate entry");
+        kani::cover!(
+            !muted && packet_is_silent && !initial_in_dtx && dec.dtx_active && dec.send_heartbeat,
+            "silence hangover entry"
+        );
+        kani::cover!(
+            !muted && packet_is_silent && initial_in_dtx && dec.dtx_active && !dec.send_heartbeat,
+            "dtx packet suppressed"
+        );
+        kani::cover!(
+            !muted && !packet_is_silent && initial_in_dtx && !dec.dtx_active,
+            "instant speech wake from dtx"
+        );
+    }
+
+    #[kani::proof]
+    fn kani_next_unique_stream_epoch() {
+        let prev_epoch: u8 = kani::any();
+        let random_byte: u8 = kani::any();
+
+        let out = next_unique_stream_epoch(prev_epoch, random_byte);
+
+        // 1. Always non-zero in 1..=255.
+        assert!(out >= 1);
+        // 2. When prev_epoch != 0, never collides with the immediately preceding epoch.
+        if prev_epoch != 0 {
+            assert!(out != prev_epoch);
+        }
+
+        // Anti-vacuity witnesses for key branches and wrap-around boundaries.
+        kani::cover!(prev_epoch == 0 && out == 1, "initial epoch maps to 1");
+        kani::cover!(prev_epoch == 0 && out == 255, "initial epoch maps to 255");
+        kani::cover!(prev_epoch == 1 && out == 2, "skip prev=1 lower bound");
+        kani::cover!(prev_epoch == 1 && out == 255, "skip prev=1 upper bound");
+        kani::cover!(prev_epoch == 255 && out == 1, "skip prev=255 lower bound");
+        kani::cover!(prev_epoch == 255 && out == 254, "skip prev=255 upper bound");
+    }
+}
+
 

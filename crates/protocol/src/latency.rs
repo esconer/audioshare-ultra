@@ -160,3 +160,77 @@ mod tests {
         assert_eq!(codec_mode_name(99), "Unknown");
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn kani_downstream_stage_dominates_components() {
+        let hw: u16 = kani::any();
+        let bt: u16 = kani::any();
+        let out_ms: f32 = kani::any();
+        kani::assume(out_ms.is_finite() && out_ms >= 0.0 && out_ms <= 10_000.0);
+
+        let snap = ClientLatencySnapshot {
+            hardware_delay_ms: hw,
+            bluetooth_delay_ms: bt,
+            output_buffer_ms: out_ms,
+            ..Default::default()
+        };
+        let stage = snap.downstream_stage_ms();
+        assert!(stage.is_finite());
+        assert!(stage >= hw as f32);
+        assert!(stage >= bt as f32);
+        assert!(stage >= out_ms);
+        assert!(stage == hw as f32 || stage == bt as f32 || stage == out_ms);
+    }
+
+    #[kani::proof]
+    fn kani_estimated_one_way_ms_finite_and_bounded() {
+        let pkt_ms: f32 = kani::any();
+        let target_ms: f32 = kani::any();
+        let out_ms: f32 = kani::any();
+        let lookahead_ms: f32 = kani::any();
+        let hw: u16 = kani::any();
+        let bt: u16 = kani::any();
+
+        kani::assume(pkt_ms.is_finite() && pkt_ms >= 0.0 && pkt_ms <= 1_000.0);
+        kani::assume(target_ms.is_finite() && target_ms >= 0.0 && target_ms <= 5_000.0);
+        kani::assume(out_ms.is_finite() && out_ms >= 0.0 && out_ms <= 1_000.0);
+        kani::assume(lookahead_ms.is_finite() && lookahead_ms >= 0.0 && lookahead_ms <= 100.0);
+
+        let snap = ClientLatencySnapshot {
+            packet_interval_ms: pkt_ms,
+            target_buffer_ms: target_ms,
+            hardware_delay_ms: hw,
+            bluetooth_delay_ms: bt,
+            output_buffer_ms: out_ms,
+            codec_lookahead_ms: lookahead_ms,
+            ..Default::default()
+        };
+        let est = snap.estimated_one_way_ms();
+        let stage = snap.downstream_stage_ms();
+        assert!(est.is_finite());
+        assert!(est >= 0.0);
+        assert!(est >= stage);
+        assert!(est <= 1_000.0 + 5_000.0 + 65_535.0 + 100.0);
+    }
+
+    #[kani::proof]
+    fn kani_codec_mode_name_total_no_panic() {
+        let mode: u8 = kani::any();
+        let name = codec_mode_name(mode);
+        let bytes = name.as_bytes();
+        assert!(!bytes.is_empty());
+        match mode {
+            0 => assert!(bytes.len() == 12 && bytes[0] == b'L'),
+            1 => assert!(bytes.len() == 9 && bytes[0] == b'R'),
+            2 => assert!(bytes.len() == 14 && bytes[0] == b'V'),
+            3 => assert!(bytes.len() == 11 && bytes[0] == b'D'),
+            4 => assert!(bytes.len() == 8 && bytes[0] == b'O'),
+            _ => assert!(bytes.len() == 7 && bytes[0] == b'U'),
+        }
+    }
+}
+

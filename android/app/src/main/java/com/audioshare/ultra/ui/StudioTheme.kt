@@ -73,9 +73,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.setProgress
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlin.math.abs
@@ -116,6 +119,10 @@ data class StudioThemeTokens(
     /** Translucent unselected pill fill (`bg-white/5`) inside elevated cards. */
     val unselectedPill: Color
         get() = Color.White.copy(alpha = 0.05f)
+
+    /** High-contrast foreground ink on amber/warning chips and buttons. */
+    val onWarn: Color
+        get() = Color(0xFF1A1000)
 }
 
 enum class MaterialYouSeed(
@@ -138,31 +145,31 @@ enum class MaterialYouSeed(
 }
 
 val StudioObsidianTokens = StudioThemeTokens(
-    phoneBg = Color(0xFF080B10),
-    surface1 = Color(0xFF10151E),
-    surface2 = Color(0xFF171E2B),
-    surface3 = Color(0xFF20293A),
-    borderHair = Color(0x13FFFFFF),
-    borderStrong = Color(0x29FFFFFF),
-    specular = Color(0x24FFFFFF),
-    textPrimary = Color(0xFFF5F8FC),
-    textSecondary = Color(0xFF9AA7BD),
-    textMuted = Color(0xFF627086),
-    accent = Color(0xFF10B981),
+    phoneBg = Color(0xFF07080A),
+    surface1 = Color(0xFF12151A),
+    surface2 = Color(0xFF191D24),
+    surface3 = Color(0xFF212730),
+    borderHair = Color(0x18FFFFFF),
+    borderStrong = Color(0x2BFFFFFF),
+    specular = Color(0x1EFFFFFF),
+    textPrimary = Color(0xFFF2F4F7),
+    textSecondary = Color(0xFF9BA3B0),
+    textMuted = Color(0xFF8A94A3),
+    accent = Color(0xFF16C784),
     onAccent = Color(0xFF05100B),
-    accentSoft = Color(0x2410B981),
-    accentGlow = Color(0x6110B981),
-    accent2 = Color(0xFF38BDF8),
-    party = Color(0xFFA855F7),
-    partySoft = Color(0x29A855F7),
+    accentSoft = Color(0x2416C784),
+    accentGlow = Color(0x6116C784),
+    accent2 = Color(0xFF29B6F6),
+    party = Color(0xFFA78BFA),
+    partySoft = Color(0x29A78BFA),
     partyText = Color(0xFFD8B4FE),
-    warn = Color(0xFFF59E0B),
-    warnSoft = Color(0x26F59E0B),
-    danger = Color(0xFFF43F5E),
-    dangerSoft = Color(0x26F43F5E),
-    dangerText = Color(0xFFFDA4AF),
-    cardRadius = 22.dp,
-    innerRadius = 16.dp
+    warn = Color(0xFFF5A623),
+    warnSoft = Color(0x26F5A623),
+    danger = Color(0xFFEF4444),
+    dangerSoft = Color(0x26EF4444),
+    dangerText = Color(0xFFFCA5A5),
+    cardRadius = 20.dp,
+    innerRadius = 14.dp
 )
 
 private val M3SageTokens = StudioThemeTokens(
@@ -614,6 +621,12 @@ fun StudioSlider(
             .height(48.dp)
             .alpha(if (enabled) 1f else 0.45f)
             .semantics {
+                val coercedValue = value.coerceIn(valueRange.start, valueRange.endInclusive)
+                progressBarRangeInfo = ProgressBarRangeInfo(
+                    current = coercedValue,
+                    range = valueRange
+                )
+                stateDescription = "${coercedValue.roundToInt()}"
                 setProgress { target ->
                     if (!enabled) return@setProgress false
                     val clamped = target.coerceIn(currentRange.start, currentRange.endInclusive)

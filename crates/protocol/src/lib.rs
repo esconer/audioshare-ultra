@@ -1,23 +1,27 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 
+pub mod bundle;
 pub mod crypto;
 pub mod diagnostics;
 pub mod dsp;
 pub mod latency;
 pub mod lpc_lossless;
+pub mod net_qos;
 pub mod opus_codec;
 pub mod sequencer;
 pub mod sync_and_eq;
 pub mod transport;
 pub mod wire;
 
+pub use net_qos::{apply_udp_dscp, DscpClass};
 pub use sync_and_eq::{SonarCalibrationSession, SonarLagEstimate};
 pub use transport::{MockPacketTransport, PacketTransport};
 pub use wire::{
     negotiate_capabilities, CapabilityPacket, HostStatePacket, StreamPreset, CAPABILITY_BODY_LEN,
     CAPABILITY_LEN, CAPABILITY_PROTOCOL_VERSION, CAPABILITY_ROLE_ACK, CAPABILITY_ROLE_HOST,
     CAP_ASULVID1, CAP_EXT_NEGOTIATION, CAP_GOLOMB_RICE_LPC, CAP_SPAKE2, CONTROL_MAGIC_CAPABILITY,
-    HOST_STATE_LEN, HOST_STATE_MAGIC, LOCAL_SUPPORTED_CAPS,
+    HOST_STATE_LEN, HOST_STATE_MAGIC, LOCAL_SUPPORTED_CAPS, NowPlayingPacket,
+    NOW_PLAYING_HEADER_LEN, NOW_PLAYING_MAGIC,
 };
 
 /// Standard real-time operating sample rate (48,000 Hz)

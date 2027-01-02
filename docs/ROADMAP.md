@@ -1,6 +1,6 @@
 # AudioShare Ultra Roadmap (`v1.0.0` → `v2.0`)
 
-Consolidated engineering roadmap for **AudioShare Ultra** (`esconer/audioshare-ultra`), tracking shipped baselines (`v1.0.0` → `v1.1.1`), **stable `v1.2.0` (`87aa453`, Android `versionCode 31` — released on `main`, incorporating all `v1.2-dev`, `v1.3-dev`, and completed `v1.4` prep work below)**, planned future backlog items, `v2.0`, and explicitly rejected designs.
+Consolidated engineering roadmap for **AudioShare Ultra** (`esconer/audioshare-ultra`), tracking shipped baselines (`v1.0.0` → `v1.2.0`), **stable `v1.3.0` (Android `versionCode 34` — released on `main`, incorporating `exp/audio-peak`, `v1.3.0-beta.1`/`beta.2`, Session 5, Cinema Mode RTT/2 + VLC HTTP bridge, wake-rebind gating, OnePlus AAudio/BT hardening, and `0` actionable CVEs)**, planned future backlog items, `v2.0`, and explicitly rejected designs.
 
 ---
 
@@ -151,19 +151,32 @@ Derived from the full 3-branch `--release` benchmark sweep and Round 4 security/
 - [ ] **3-Copy Adaptive Opus RED Tier (`wifi_loss_30pct`):** At 30% Gilbert-Elliott loss (`239.83 ms` p50, `732` PLC frames, `537.5 ms` silence gaps), evaluate a low-bitrate (`64–96 kbps`) primary + wider redundancy stride (`[N-2, N-4]` or `[N-3, N-6]`) tier to convert multi-packet bursts into FEC recoveries *(respecting the rejected `> 2–4` packet block RS / NACK boundaries below)*.
 
 ### CPU & Battery Hotpath Optimizations
-- [ ] **Hardware-Accelerated AEAD (`AES-128-GCM` Negotiation):** Current `ChaCha20-Poly1305` baseline is `1,651.3 ns` enc / `1,621.3 ns` dec per `240 B` packet. Negotiate `AES-128-GCM` (AES-NI / ARMv8-CE) via capability negotiation when both peers support it, keeping `ChaCha20-Poly1305` as fallback (target `~250–350 ns/pkt`, `4–6×` faster).
-- [ ] **Opus RLD Battery / Multi-Peer Complexity Tier:** Current `256 kbps` Enc+Dec is `29.59 µs/frame`. Add a configurable complexity tier (e.g., complexity `5` vs `10`) for mobile and Party Mode sessions to cut CPU `30–50%` with negligible perceptual impact.
-- [ ] **Polyphase Sinc Resampler Table:** Current SIMD sinc resampler runs at `1,192.6 ns/sf` (`1,449.0 ns/sf` for `48 → 44.1 kHz`). Pre-compute polyphase tables (`256–512` phases × `16` taps) for common rational ratios with AVX-512/NEON 4-frame unrolling (target `~400–600 ns/sf`, `2–3×` faster).
-- [ ] **Vectorized `NightModeCompressor` & Branchless Stereo `NSQ`:** Current baselines are `528.3 ns/sf` and `558.9 ns/sf`. Vectorize envelope smoothing and remove branches in stereo noise-shaped quantization to save `~200–300 ns/sf` when Studio DSP is enabled.
+- [x] **Hardware-Accelerated AEAD (`AES-128-GCM` Negotiation — Implemented on `exp/audio-peak`):** Negotiated via `ASULCAP1` (`CAP_CIPHER_AES128_GCM`) with automatic `ChaCha20-Poly1305` fallback. Measured `282.1 ns` enc / `298.3 ns` dec per `240 B` packet (`7.3×` / `6.8×` faster than ChaCha20).
+- [x] **Opus RLD Battery / Multi-Peer Complexity Tier (Implemented on `exp/audio-peak`):** Added `OpusComplexity` (`LowPower(5)`, `Balanced(8)`, `HighQuality(10)`). Measured `25.1 µs` (`HighQuality(10)`) → `20.2 µs` (`LowPower(5)`, `-19.4%`) / `15.2 µs` (`c0`, `-39.6%`).
+- [x] **Polyphase Sinc Resampler Table (Implemented on `exp/audio-peak`):** Pre-computed polyphase Kaiser-sinc tables with SIMD acceleration cut `sinc_resampler_simd` from `1,465.0 ns` (`v1.2.0`) to `938.9 ns` (`-35.9%`, `-47.0%` vs `v1.1.1`) and `resamp_48_44k1` from `1,699.6 ns` to `1,240.0 ns` (`-27.0%`).
+- [ ] **Vectorized `NightModeCompressor` & Branchless Stereo `NSQ`:** Stereo `NSQ` improved (`1,808.3 → 1,308.0 ns` scalar `-27.7%`, `714.4 → 662.4 ns` SIMD `-7.3%`) on `exp/audio-peak`; further `NightModeCompressor` vectorization remains open.
 
 ### Protocol & Security Upgrades (Next Wire Revision)
 - [ ] **Per-Connection Salt for `ASULBYE1`:** Bind `SessionKey::sign_bye` to a handshake-negotiated session nonce (complementing the Round 4 per-`SocketAddr` `consumed_byes` guard from `aaac816`) to close the residual cross-peer spoof window when two Party peers share the same `feedback_seq`.
-- [ ] **Random `stream_epoch` for Phone Mic (`virtual_mic.rs`):** Include a per-start random epoch in phone-mic headers so restarted phone streams starting at `seq = 0` work without resetting `ReplayWindow` after `1.5 s` idle gaps.
+- [x] **Collision-Free `stream_epoch` for Phone Mic (`virtual_mic.rs`, `party_tx.rs` — Implemented on `exp/audio-peak`):** Bijective `next_unique_stream_epoch` guarantees `0%` consecutive-restart collisions so restarted phone streams starting at `seq = 0` reconnect immediately without waiting for `1.5 s` idle `ReplayWindow` resets.
+- **Verification Rollup (`exp/audio-peak`):** See [exp-audio-peak-experiments.md](exp-audio-peak-experiments.md) for the full wave-by-wave log: `1,287` default (`1,310` total) workspace tests, `62` Kani formal proofs, `0` clippy warnings, `29/29` `sim_probe` presets with `0` xruns / `0` major clicks / `0` clipped.
 - [x] **Ephemeral QR Token for `WebListenerHub` (`ebf4fc6`, `0662d2c`):** Generates a 64-bit OS CSPRNG `?token=<16-hex-char>` per listener start validated via `subtle::ConstantTimeEq` (`ct_eq_bytes`) on `GET /`, `/index.html`, and `/ws`, with `Referrer-Policy: no-referrer`, `Connection: close` on errors, and no tokenless fallback URLs in GUI/CLI.
 
 ### Cross-Platform CI & Quality Gates
-- [ ] **Android JVM & `aarch64` NEON CI Coverage:** Add Gradle JVM unit tests for `MainActivity.isValidDeepLinkHostPort`, `QrScannerDialog`, and `AudioEngineService` host-state transitions, plus an ARM64/NEON test job so Kotlin and NEON WSOLA/sinc paths are continuously verified alongside Linux `x86_64`.
+- [x] **Android JVM Unit Tests & Faster Windows Release CI (`6bebb8b`, `cc7ecc3`):** Wired `:app:testDebugUnitTest` into `android-kotlin-check` CI and switched Windows release tests to `--release --locked` (~`11–16 m` vs `~21 m`, full gates intact). *(ARM64/NEON hardware CI test execution remains open.)*
 - [ ] **Automated Benchmark & `sim_probe` CI Thresholds:** Wire `as-ultra benchmark --json` and `sim_probe --csv` into CI to assert CPU `µs/frame`, `click_major == 0`, `xruns == 0`, and p95 latency ceilings against silent regressions.
+
+---
+
+## `v1.3.0` — Hardware Crypto, Cinema Sync RTT/2, OnePlus/BT Hardening & Zero CVEs (**Released on `main`, Android `versionCode 34`**)
+
+Everything shipped across `exp/audio-peak`, `v1.3.0-beta.1` (`versionCode 32`), `v1.3.0-beta.2` (`versionCode 33`), Session 5 audits, Cinema Mode RTT/2 + coalesced VLC HTTP bridge, wake-rebind gating, and OnePlus AAudio/Bluetooth field hardening is released as stable **`v1.3.0`** on `main`:
+
+- [x] **`AES-128-GCM` (`ASULCAP1`), Adaptive `0xB3` Bundling, `OpusComplexity` Tiers & Batched Sockets (`recvmmsg`/`SO_TIMESTAMPNS`, `sendmmsg`, `ADPF`, `10 ms` USB floor).**
+- [x] **Issue #5 (`Muxamed241`) & Session 4 AP-Clump Fixes:** Bounded live-edge PLC anchor offset, in-place Opus trim reuse, `sf=2` deep-cushion clump absorption (`wifi_ap_clump_184` trims halved `4 → 2`, `session4_sf2_clump_regression` `trims=0, xruns=0`), jitter-gated Smart Auto probes, and `usb_coalesce_stall` / `wifi_track_switch_short_gap` cleanups (`0` xruns / `0` major clicks / `0` clips across all `29/29` `sim_probe` presets).
+- [x] **Cinema Mode RTT/2 & VLC HTTP Bridge:** Live `RTT/2` estimation with dwell guard + 3 s freshness tracking, EMA capture smoothing, coalesced `VlcHttpBridge`, and `10 Hz` background ticker.
+- [x] **OnePlus AAudio Stall Watchdog, BT Reopen Skip & Route Precedence:** Cooldown-preserving callback stall watchdog, one-shot `750 ms` BT route-change reopen skip, explicit **`A2DP > BLE > Hearing-Aid > SCO`** precedence (`selectPreferredBluetoothRoute`), and `1500 ms` DTX wake-rebind gating with drain deferral.
+- [x] **Zero Actionable CVEs & Verification Gate:** Bumped `zbus 5.19.2` & `zvariant 5.15.2` (`0` actionable CVEs); verified **`1,381` default + `23` `#[ignore]` = `1,404` total Rust tests**, **`42/42` Bun tests**, **`86` Kani proofs** (`41` `protocol`, `20` `host-engine`, `23` `client-engine`, `2` `android-jni`), and **`21` sim integration suites**.
 
 ---
 
@@ -212,7 +225,7 @@ Derived from the full 3-branch `--release` benchmark sweep and Round 4 security/
 
 ## Related Documentation
 
-- **[Changelog](../CHANGELOG.md)** — Verified release notes for **`v1.2.0` (released on `main`, `87aa453`)**, prior `v1.2.0-beta.1`/`beta.2` pre-releases, and `v1.1.1`.
+- **[Changelog](../CHANGELOG.md)** — Verified release notes for **stable `v1.3.0` (`versionCode 34`)**, `v1.3.0-beta.1`/`beta.2`, `v1.2.0`, and `v1.1.1`.
 - **[Architecture & Audio Engine](architecture.md)** — `wire v3`, Dual-Tier TX, resilience engines, Studio DSP, and security model.
 - **[CLI & Diagnostics Reference](cli-and-diagnostics.md)** — `as-ultra` flags, telemetry summaries, and CI gates.
 - **[v1.1-exp Experiments Log](v1.1-exp-experiments.md)** — Verified Cycles 1–12 benchmarks, sim gates, and reverted hypotheses.

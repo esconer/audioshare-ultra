@@ -1,10 +1,14 @@
+#![allow(unexpected_cfgs)]
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicI16, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI8, AtomicI16, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use audioshare_protocol::crypto::{SessionKey, RECOMMENDED_SALT_ROTATION_SECS};
+use audioshare_protocol::bundle::{
+    pack_bundle, BundleMode, MAX_BUNDLE_PAYLOAD, MAX_BUNDLE_SUBFRAMES,
+};
+use audioshare_protocol::crypto::{CipherSuite, SessionKey, RECOMMENDED_SALT_ROTATION_SECS};
 use audioshare_protocol::dsp::BurstDecouplerRing;
 use audioshare_protocol::lpc_lossless::{
     encode_fec_subframe, encode_lossless_pcm24_subframe, encode_lossless_subframe,
@@ -14,10 +18,11 @@ use audioshare_protocol::lpc_lossless::{
 use audioshare_protocol::opus_codec::{
     OpusRedHistory, OpusStreamEncoder, OPUS_FRAME_10MS_STEREO_SAMPLES,
 };
+pub use audioshare_protocol::opus_codec::OpusComplexity;
 use audioshare_protocol::wire::{
-    is_legacy_v2_feedback, is_legacy_v2_packet, ClientFeedbackPacket, CodecMode,
-    FeedbackReplayWindow, StreamPreset, WireHeader, CONTROL_FEEDBACK_MAGIC,
-    CONTROL_MAGIC_CAPABILITY,
+    is_legacy_v2_feedback, is_legacy_v2_packet, local_supported_caps, negotiate_subframe_bundle,
+    ClientFeedbackPacket, CodecMode, FeedbackReplayWindow, StreamPreset, WireHeader,
+    CONTROL_FEEDBACK_MAGIC, CONTROL_MAGIC_CAPABILITY,
 };
 use audioshare_protocol::{
     MAX_SAFE_UDP_PAYLOAD, SAMPLE_RATE, SUBFRAME_FRAMES, SUBFRAME_STEREO_SAMPLES,
@@ -32,6 +37,7 @@ mod control_plane;
 pub mod discovery_and_os;
 mod dual_tier;
 pub mod hal;
+pub mod lipsync_sync;
 pub mod media_metadata;
 mod telemetry;
 pub mod virtual_mic;
@@ -56,8 +62,18 @@ pub use dual_tier::{
     DUAL_TIER_CLEAN_MAX_LOSS_PERMILLE,
 };
 pub use telemetry::{
-    is_usb_subnet_ip, list_valid_host_interfaces, HostConfig, HostTelemetry, NetworkInterfaceInfo,
+    classify_usb_transport, classify_usb_transport_from_flags, is_usb_subnet_ip,
+    list_valid_host_interfaces, HostConfig, HostTelemetry, NetworkInterfaceInfo, UsbTransportKind,
 };
+
+impl ConnectedClient {
+    /// Classifies this client's wired USB transport without changing
+    /// [`ConnectedClient`]'s public struct layout.
+    #[inline]
+    pub fn usb_transport(&self) -> UsbTransportKind {
+        classify_usb_transport(self.addr.ip())
+    }
+}
 
 // Re-export crate-internal items for sibling modules, `sim_internals`, and unit tests.
 #[allow(unused_imports)]
@@ -72,6 +88,313 @@ pub const DEFAULT_PORT: u16 = 65530;
 pub const MANUAL_LIPSYNC_TRIM_MIN_MS: i16 = -200;
 /// Maximum manual video lip-sync trim offset in milliseconds.
 pub const MANUAL_LIPSYNC_TRIM_MAX_MS: i16 = 400;
+
+/// Pre-keyed ChaCha20-Poly1305 and AES-128-GCM session key pair created once at
+/// key derivation / rotation so TX cipher switching has zero heap allocation
+/// and zero key-schedule work on the real-time audio path.
+pub(crate) struct SessionKeyPair {
+    chacha: SessionKey,
+    aes: SessionKey,
+}
+
+impl SessionKeyPair {
+    #[inline]
+    pub(crate) fn from_base(key: SessionKey) -> Self {
+        let chacha = key.with_cipher_suite(CipherSuite::ChaCha20Poly1305);
+        let aes = chacha.with_cipher_suite(CipherSuite::Aes128Gcm);
+        Self { chacha, aes }
+    }
+
+    #[inline]
+    pub(crate) fn for_suite(&self, suite: CipherSuite) -> &SessionKey {
+        match suite {
+            CipherSuite::ChaCha20Poly1305 => &self.chacha,
+            CipherSuite::Aes128Gcm => &self.aes,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn zeroize(&mut self) {
+        self.chacha.zeroize();
+        self.aes.zeroize();
+    }
+}
+
+#[inline]
+fn batch_cipher_suites(
+    host_caps: u32,
+    map: &HashMap<SocketAddr, ConnectedClient>,
+    all_targets: &[SocketAddr],
+    clean_wired_targets: &[SocketAddr],
+    adaptive_wireless_targets: &[SocketAddr],
+) -> (CipherSuite, CipherSuite, CipherSuite) {
+    (
+        effective_batch_cipher_suite(host_caps, map, all_targets),
+        effective_batch_cipher_suite(host_caps, map, clean_wired_targets),
+        effective_batch_cipher_suite(host_caps, map, adaptive_wireless_targets),
+    )
+}
+
+/// Compute the effective subframe bundle depth (`1`, `2`, or `4`) for a target batch.
+///
+/// Mixed-fleet safe: returns `1` (unbundled legacy wire output) if `desired_depth <= 1`,
+/// `targets` is empty, the host lacks `CAP_SUBFRAME_BUNDLE`, or **any** target in
+/// `targets` is untracked or did not negotiate `CAP_SUBFRAME_BUNDLE` via `ASULCAP1`.
+#[inline]
+pub(crate) fn effective_batch_bundle_depth(
+    desired_depth: u8,
+    host_caps: u32,
+    map: &HashMap<SocketAddr, ConnectedClient>,
+    targets: &[SocketAddr],
+) -> u8 {
+    let clamped = BundleMode::clamp_u8(desired_depth).as_u8();
+    if clamped <= 1 || targets.is_empty() {
+        return 1;
+    }
+    let all_capable = targets.iter().all(|addr| {
+        map.get(addr)
+            .is_some_and(|c| negotiate_subframe_bundle(host_caps, c.negotiated_caps))
+    });
+    if all_capable {
+        clamped
+    } else {
+        1
+    }
+}
+
+/// Sentinel stored in `opus_complexity` before any explicit caller override.
+/// `OpusComplexity::try_from_u8(0)` returns `None` (auto), while
+/// `OpusComplexity::from_u8(0)` still reports `OpusComplexity::Balanced`.
+const AUTO_OPUS_COMPLEXITY_RAW: u8 = 0;
+
+/// Compute the context-aware target subframe bundle depth (`1`, `2`, or `4`).
+///
+/// - If the caller explicitly set `explicit_depth > 1`, honors it (clamped to `2 | 4`).
+/// - Otherwise (`explicit_depth <= 1`, auto mode):
+///   - `cinema_sync_active` (65 ms floor) -> `4` (10 ms quad bundle)
+///   - `all_peers_bt_a2dp` (~150 ms floor) -> `2` (5 ms dual bundle)
+///   - otherwise -> `1` (ultra-low-latency 2.5 ms unbundled)
+///
+/// Always pass the returned value through [`effective_batch_bundle_depth`] so legacy
+/// peers without `CAP_SUBFRAME_BUNDLE` safely remain on unbundled depth `1`.
+#[inline]
+pub const fn recommended_context_bundle_depth(
+    explicit_depth: u8,
+    cinema_sync_active: bool,
+    all_peers_bt_a2dp: bool,
+) -> u8 {
+    if explicit_depth > 1 {
+        return BundleMode::clamp_u8(explicit_depth).as_u8();
+    }
+    if cinema_sync_active {
+        4
+    } else if all_peers_bt_a2dp {
+        2
+    } else {
+        1
+    }
+}
+
+/// Disable subframe bundling (`depth > 1` -> `1`) when observed client true
+/// loss reaches or exceeds 4.5% (45‰). S1 simulations showed `depth = 4`
+/// produces 20 ms bursts at 5% loss and up to 190 ms gaps at 10% burst loss,
+/// whereas `depth = 1` keeps `>= 20 ms` bursts at 0.
+pub const BUNDLE_LOSS_DISABLE_PERMILLE: u16 = 45;
+
+/// Re-enable subframe bundling only once observed client true loss recovers
+/// to 1.5% (15‰) or lower. Readings in `16..=44` hold the previous state to
+/// prevent oscillation.
+pub const BUNDLE_LOSS_REENABLE_PERMILLE: u16 = 15;
+
+/// Pure hysteresis transition for loss-gated subframe bundling.
+///
+/// Returns `true` when bundling above `depth = 1` must be suppressed:
+/// - `loss_permille >= BUNDLE_LOSS_DISABLE_PERMILLE` (45‰) -> `true`
+/// - `loss_permille <= BUNDLE_LOSS_REENABLE_PERMILLE` (15‰) -> `false`
+/// - `16..=44` -> holds `currently_tripped`
+#[inline]
+pub const fn bundle_loss_gate_step(currently_tripped: bool, loss_permille: u16) -> bool {
+    if loss_permille >= BUNDLE_LOSS_DISABLE_PERMILLE {
+        true
+    } else if loss_permille <= BUNDLE_LOSS_REENABLE_PERMILLE {
+        false
+    } else {
+        currently_tripped
+    }
+}
+
+/// Apply the loss-gated bundling decision to a target bundle depth.
+///
+/// When `loss_gate_tripped` is `true`, always caps the returned depth to `1`
+/// (overriding `explicit_depth > 1`, `cinema_sync_active`, and `bt_active`) so
+/// harsh Wi-Fi loss cannot turn into 190 ms gaps.
+#[inline]
+pub const fn apply_bundle_loss_gate(target_depth: u8, loss_gate_tripped: bool) -> u8 {
+    if loss_gate_tripped {
+        1
+    } else {
+        target_depth
+    }
+}
+
+/// Zero-alloc hysteresis gate tracking whether subframe bundling is suppressed
+/// due to elevated client packet loss.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BundleLossGate {
+    tripped: bool,
+}
+
+impl BundleLossGate {
+    #[inline]
+    pub const fn new() -> Self {
+        Self { tripped: false }
+    }
+
+    /// Advance the hysteresis state with the latest loss reading (in permille)
+    /// and return `true` if bundling above `depth = 1` is currently suppressed.
+    #[inline]
+    pub fn update(&mut self, loss_permille: u16) -> bool {
+        self.tripped = bundle_loss_gate_step(self.tripped, loss_permille);
+        self.tripped
+    }
+
+    /// Whether bundling above `depth = 1` is currently suppressed.
+    #[inline]
+    pub const fn is_tripped(&self) -> bool {
+        self.tripped
+    }
+
+    /// Reset the gate to the untripped (bundling allowed) state.
+    #[inline]
+    pub fn reset(&mut self) {
+        self.tripped = false;
+    }
+}
+
+/// Returns `true` when `targets` is non-empty and every tracked target reports
+/// an active Bluetooth A2DP output delay (`bluetooth_delay_ms > 0`).
+#[inline]
+pub(crate) fn all_targets_bt_a2dp(
+    map: &HashMap<SocketAddr, ConnectedClient>,
+    targets: &[SocketAddr],
+) -> bool {
+    !targets.is_empty()
+        && targets
+            .iter()
+            .all(|addr| map.get(addr).is_some_and(|c| c.bluetooth_delay_ms > 0))
+}
+
+/// Compute the context-aware Opus encoder complexity tier.
+///
+/// When no explicit override is set and `active_peer_count >= 3` (multi-peer
+/// Party Mode), automatically steps down to [`OpusComplexity::LowPower`] to
+/// reduce host CPU usage; otherwise returns [`OpusComplexity::Balanced`].
+#[inline]
+pub const fn recommended_context_opus_complexity(
+    explicit_override: Option<OpusComplexity>,
+    active_peer_count: usize,
+) -> OpusComplexity {
+    match explicit_override {
+        Some(tier) => tier,
+        None if active_peer_count >= 3 => OpusComplexity::LowPower,
+        None => OpusComplexity::Balanced,
+    }
+}
+
+
+/// Pack legacy `[u16 BE len][payload]` subframes into a `bundle.rs` (`0xB3`) payload
+/// with zero heap allocation when `effective_depth > 1`.
+///
+/// Returns `(written_bytes, true)` when `out_bundle` holds a valid packed `0xB3` bundle,
+/// or `(0, false)` when bundling is disabled (`effective_depth <= 1`) or packing fails
+/// (caller should send the original unbundled `raw_primary_bundle` unchanged).
+#[inline]
+pub(crate) fn pack_primary_with_bundle_policy(
+    raw_primary_bundle: &[u8],
+    subframe_ranges: &[(usize, usize)],
+    effective_depth: u8,
+    out_bundle: &mut [u8],
+) -> (usize, bool) {
+    if effective_depth <= 1
+        || subframe_ranges.is_empty()
+        || subframe_ranges.len() > MAX_BUNDLE_SUBFRAMES
+    {
+        return (0, false);
+    }
+    let mut slices: [&[u8]; MAX_BUNDLE_SUBFRAMES] = [&[]; MAX_BUNDLE_SUBFRAMES];
+    let count = subframe_ranges.len();
+    for (i, &(start, end)) in subframe_ranges.iter().enumerate() {
+        let payload_start = match start.checked_add(2) {
+            Some(s) if s <= end && end <= raw_primary_bundle.len() => s,
+            _ => return (0, false),
+        };
+        slices[i] = &raw_primary_bundle[payload_start..end];
+    }
+    match pack_bundle(&slices[..count], out_bundle) {
+        Ok(n) => (n, true),
+        Err(_) => (0, false),
+    }
+}
+
+/// Select either the packed `0xB3` bundle payload or the original unbundled
+/// payload, falling back to unbundled whenever adding the 2-byte bundle header
+/// would push the full datagram past `MAX_SAFE_UDP_PAYLOAD`.
+#[inline]
+pub(crate) fn select_primary_bundle_payload<'a>(
+    raw_primary_bundle: &'a [u8],
+    subframe_ranges: &[(usize, usize)],
+    effective_depth: u8,
+    encrypted: bool,
+    fec_bytes: usize,
+    out_bundle: &'a mut [u8],
+) -> &'a [u8] {
+    let (n, packed) = pack_primary_with_bundle_policy(
+        raw_primary_bundle,
+        subframe_ranges,
+        effective_depth,
+        out_bundle,
+    );
+    if packed && datagram_fits(n, encrypted, fec_bytes) {
+        &out_bundle[..n]
+    } else {
+        raw_primary_bundle
+    }
+}
+
+/// Maximum plausible LAN/Wi-Fi RTT sample accepted from echoed `tx_timestamp_us`
+/// (250 ms). Higher deltas come from stale echoes after DTX silence or stalls.
+pub(crate) const MAX_PLAUSIBLE_CLIENT_RTT_US: u32 = 250_000;
+
+/// Smooth per-client RTT (µs) with a 1/4 EMA, rejecting zero or implausibly
+/// stale samples (> 250 ms) while subtracting half a packet interval of mean
+/// client dwell time.
+#[inline]
+pub(crate) fn update_client_rtt_ema_us(
+    prev_ema_us: u32,
+    raw_rtt_us: u32,
+    tx_packet_interval_us: u32,
+) -> u32 {
+    if raw_rtt_us == 0 || raw_rtt_us > MAX_PLAUSIBLE_CLIENT_RTT_US {
+        return prev_ema_us;
+    }
+    let adjusted = raw_rtt_us.saturating_sub(tx_packet_interval_us / 2).max(1);
+    if prev_ema_us == 0 {
+        adjusted
+    } else {
+        ((u64::from(prev_ema_us) * 3 + u64::from(adjusted)) / 4) as u32
+    }
+}
+
+/// Smooth host capture-ring backlog (µs) with a 1/16 EMA so OS capture-callback
+/// sawtooth oscillations do not reset lip-sync hysteresis hold timers.
+#[inline]
+pub(crate) fn update_capture_buffer_ema_us(prev_ema_us: u32, sample_us: u32) -> u32 {
+    if prev_ema_us == 0 {
+        sample_us
+    } else {
+        ((u64::from(prev_ema_us) * 15 + u64::from(sample_us)) / 16) as u32
+    }
+}
 
 /// Disable Winsock's legacy `SIO_UDP_CONNRESET` behavior on Windows so an
 /// ICMP Port Unreachable from a momentarily restarting peer cannot make
@@ -115,12 +438,12 @@ pub(crate) fn disable_windows_udp_connreset(socket: &UdpSocket) {
 
 pub fn configure_realtime_udp_socket(socket: &UdpSocket) -> std::io::Result<()> {
     let sock_ref = socket2::SockRef::from(socket);
-    // DSCP CS5 (0xA0) -> 802.11e WMM AC_VI (High-Priority Media Queue with full 802.11n/ax MCS & Block-ACK on 2.4GHz!)
-    let _ = sock_ref.set_tos(0xA0);
-    #[cfg(not(target_os = "windows"))]
-    if socket.local_addr().is_ok_and(|a| a.is_ipv6()) {
-        let _ = sock_ref.set_tclass_v6(0xA0);
-    }
+    // Best-effort DSCP / 802.11e WMM tagging (default CS5 = 0xA0 -> AC_VI with
+    // full 802.11n/ax MCS & Block-ACK on 2.4 GHz; IP_TOS / IPV6_TCLASS).
+    let _ = audioshare_protocol::net_qos::apply_udp_dscp(
+        socket,
+        audioshare_protocol::net_qos::DscpClass::default(),
+    );
     // 1 MB send & receive buffers absorb 5+ Mbps 24-bit Master bursts and
     // 250-350 ms Wi-Fi driver TXOP/A-MPDU aggregation stalls without silent
     // non-blocking `send_to` drops or kernel RX queue overflows.
@@ -140,6 +463,18 @@ pub fn configure_realtime_udp_socket(socket: &UdpSocket) -> std::io::Result<()> 
             &prio as *const _ as *const libc::c_void,
             std::mem::size_of_val(&prio) as libc::socklen_t,
         );
+        // Set DF (Don't Fragment) on IPv4 sockets so Path MTU violations
+        // surface as EMSGSIZE rather than silent kernel IP fragmentation.
+        if socket.local_addr().is_ok_and(|a| a.is_ipv4()) {
+            let pmtu: libc::c_int = libc::IP_PMTUDISC_DO;
+            let _ = libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::IPPROTO_IP,
+                libc::IP_MTU_DISCOVER,
+                &pmtu as *const _ as *const libc::c_void,
+                std::mem::size_of_val(&pmtu) as libc::socklen_t,
+            );
+        }
     }
     Ok(())
 }
@@ -266,6 +601,59 @@ pub fn promote_thread_realtime() {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    unsafe {
+        #[repr(C)]
+        struct MachTimebaseInfo {
+            numer: u32,
+            denom: u32,
+        }
+        #[repr(C)]
+        struct ThreadTimeConstraintPolicy {
+            period: u32,
+            computation: u32,
+            constraint: u32,
+            preemptible: i32, // boolean_t (c_int)
+        }
+        const THREAD_TIME_CONSTRAINT_POLICY: i32 = 2;
+        const THREAD_TIME_CONSTRAINT_POLICY_COUNT: u32 =
+            (core::mem::size_of::<ThreadTimeConstraintPolicy>() / core::mem::size_of::<i32>())
+                as u32;
+        extern "C" {
+            static mach_task_self_: u32;
+            fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
+            fn mach_thread_self() -> u32;
+            fn mach_port_deallocate(task: u32, name: u32) -> i32;
+            fn thread_policy_set(
+                thread: u32,
+                flavor: i32,
+                policy_info: *const ThreadTimeConstraintPolicy,
+                count: u32,
+            ) -> i32;
+        }
+        let mut info = MachTimebaseInfo { numer: 0, denom: 0 };
+        if mach_timebase_info(&mut info) == 0 && info.numer > 0 && info.denom > 0 {
+            let ns_to_ticks = |ns: u64| -> u32 {
+                ((ns as u128 * info.denom as u128) / info.numer as u128)
+                    .min(u32::MAX as u128) as u32
+            };
+            let policy = ThreadTimeConstraintPolicy {
+                period: ns_to_ticks(2_500_000),      // 2.5 ms subframe cadence
+                computation: ns_to_ticks(1_000_000), // 1.0 ms work budget
+                constraint: ns_to_ticks(2_000_000),  // 2.0 ms deadline
+                preemptible: 1,
+            };
+            let thread = mach_thread_self();
+            let _ = thread_policy_set(
+                thread,
+                THREAD_TIME_CONSTRAINT_POLICY,
+                &policy,
+                THREAD_TIME_CONSTRAINT_POLICY_COUNT,
+            );
+            let _ = mach_port_deallocate(mach_task_self_, thread);
+        }
+    }
+
     #[cfg(target_os = "windows")]
     {
         let _ = promote_thread_realtime_windows();
@@ -288,6 +676,16 @@ pub struct HostEngine {
     /// Bumped whenever `session_key` is swapped (or its nonce salt rotated).
     /// The real-time TX loop only re-locks the key mutex when this changes.
     key_version: Arc<AtomicU64>,
+    /// Runtime Opus encoder complexity tier (`OpusComplexity::as_u8()`, or `0` for auto).
+    /// Auto selects `LowPower` on 3+ active peers and `Balanced` otherwise.
+    opus_complexity: Arc<AtomicU8>,
+    /// Runtime subframe bundle depth (`1` = auto/unbundled, `2` = 5 ms, `4` = 10 ms).
+    /// In auto mode (`1`), cinema sync promotes to `4` and all-BT-A2DP peers promote to `2`.
+    /// Bundling only activates on the wire when every active target negotiated
+    /// `CAP_SUBFRAME_BUNDLE` via `ASULCAP1`.
+    bundle_depth: Arc<AtomicU8>,
+    /// External media player cinema-sync mode flag (65 ms jitter-buffer floor).
+    cinema_sync_active: Arc<AtomicBool>,
     worker_handle: Option<std::thread::JoinHandle<()>>,
     volume_monitor: Option<HostVolumeMonitor>,
     web_listener: Arc<WebListenerHub>,
@@ -342,12 +740,17 @@ impl HostEngine {
             volume_mirror_enabled: AtomicBool::new(false),
             volume_mirror_resync_needed: AtomicBool::new(false),
             virtual_speaker_active: AtomicBool::new(false),
+            capture_endpoint_missing: AtomicBool::new(false),
+            os_output_muted: AtomicBool::new(false),
             host_mac_address: Mutex::new(discovery_and_os::detect_primary_mac_address()),
             now_playing: Mutex::new(None),
+            now_playing_version: AtomicU64::new(0),
             host_vu_peak_pct: AtomicU8::new(0),
             active_clients_count: AtomicU8::new(initial_targets.len().min(u8::MAX as usize) as u8),
             max_client_bt_delay_ms: AtomicU16::new(0),
             max_client_downstream_delay_ms: AtomicU16::new(0),
+            max_client_non_bt_downstream_delay_ms: AtomicU16::new(0),
+            max_client_downstream_hyst_streak: AtomicI8::new(0),
             hotplug_rebinds: AtomicU16::new(0),
             trigger_sonar_ping: AtomicBool::new(false),
             sonar_tx_timestamp_us: AtomicU64::new(0),
@@ -356,6 +759,8 @@ impl HostEngine {
                 (config.subframes_per_packet.clamp(1, 4) as u32) * 2500,
             ),
             capture_buffer_us: AtomicU32::new(0),
+            capture_buffer_ema_us: AtomicU32::new(0),
+            max_client_rtt_us: AtomicU32::new(0),
             rejected_handshakes: AtomicU64::new(0),
             capture_cb_max_gap_ms: AtomicU16::new(0),
             capture_cb_gaps_over_20ms: AtomicU64::new(0),
@@ -412,6 +817,9 @@ impl HostEngine {
         let clients_version = Arc::new(AtomicU64::new(0));
         let session_key = Arc::new(Mutex::new(initial_key));
         let key_version = Arc::new(AtomicU64::new(0));
+        let opus_complexity = Arc::new(AtomicU8::new(AUTO_OPUS_COMPLEXITY_RAW));
+        let bundle_depth = Arc::new(AtomicU8::new(BundleMode::Single.as_u8()));
+        let cinema_sync_active = Arc::new(AtomicBool::new(false));
 
         // Poll the OS master sink volume/mute state on a dedicated, non-RT
         // thread so physical PC keyboard Vol+/Vol-/Mute keys propagate to the
@@ -439,6 +847,9 @@ impl HostEngine {
         let clients_version_clone = Arc::clone(&clients_version);
         let key_clone = Arc::clone(&session_key);
         let key_version_clone = Arc::clone(&key_version);
+        let opus_complexity_clone = Arc::clone(&opus_complexity);
+        let bundle_depth_clone = Arc::clone(&bundle_depth);
+        let cinema_sync_active_clone = Arc::clone(&cinema_sync_active);
         let web_listener = Arc::new(WebListenerHub::new());
         let web_listener_clone = Arc::clone(&web_listener);
 
@@ -459,6 +870,9 @@ impl HostEngine {
                     clients_version_clone,
                     key_clone,
                     key_version_clone,
+                    opus_complexity_clone,
+                    bundle_depth_clone,
+                    cinema_sync_active_clone,
                     web_listener_clone,
                 );
             })
@@ -484,6 +898,9 @@ impl HostEngine {
             clients_version,
             session_key,
             key_version,
+            opus_complexity,
+            bundle_depth,
+            cinema_sync_active,
             worker_handle: Some(worker_handle),
             volume_monitor,
             web_listener,
@@ -630,31 +1047,38 @@ impl HostEngine {
         map: &HashMap<SocketAddr, ConnectedClient>,
         telemetry: &HostTelemetry,
     ) {
+        let now = Instant::now();
         let mut max_bt = 0u16;
         let mut max_downstream = 0u16;
+        let mut max_non_bt_downstream = 0u16;
         let mut max_true_loss = 0u16;
         let mut max_late_drop = 0u16;
         let mut max_jitter_p95 = 0u16;
         let mut max_owd_grad = i16::MIN;
-        let mut any_unmuted = false;
+        let mut any_fresh = false;
         for c in map.values() {
             if c.muted {
                 continue;
             }
-            any_unmuted = true;
             max_bt = max_bt.max(c.bluetooth_delay_ms);
             max_downstream = max_downstream.max(c.bluetooth_delay_ms.max(c.hardware_delay_ms));
-            max_true_loss = max_true_loss.max(c.true_loss_permille);
-            max_late_drop = max_late_drop.max(c.late_drop_permille);
-            max_jitter_p95 = max_jitter_p95.max(c.jitter_p95_us);
-            max_owd_grad = max_owd_grad.max(c.owd_gradient_ms_x10);
+            max_non_bt_downstream =
+                max_non_bt_downstream.max(c.hardware_delay_ms.saturating_sub(c.bluetooth_delay_ms));
+            if now.saturating_duration_since(c.last_seen) < Duration::from_secs(3) {
+                any_fresh = true;
+                max_true_loss = max_true_loss.max(c.true_loss_permille);
+                max_late_drop = max_late_drop.max(c.late_drop_permille);
+                max_jitter_p95 = max_jitter_p95.max(c.jitter_p95_us);
+                max_owd_grad = max_owd_grad.max(c.owd_gradient_ms_x10);
+            }
         }
         telemetry
             .max_client_bt_delay_ms
             .store(max_bt, Ordering::Relaxed);
+        telemetry.update_max_client_downstream_delay_ms(max_downstream);
         telemetry
-            .max_client_downstream_delay_ms
-            .store(max_downstream, Ordering::Relaxed);
+            .max_client_non_bt_downstream_delay_ms
+            .store(max_non_bt_downstream, Ordering::Relaxed);
         telemetry
             .max_client_true_loss_permille
             .store(max_true_loss, Ordering::Relaxed);
@@ -665,7 +1089,7 @@ impl HostEngine {
             .max_client_jitter_p95_us
             .store(max_jitter_p95, Ordering::Relaxed);
         telemetry.max_client_owd_gradient_ms_x10.store(
-            if any_unmuted { max_owd_grad } else { 0 },
+            if any_fresh { max_owd_grad } else { 0 },
             Ordering::Relaxed,
         );
     }
@@ -713,13 +1137,52 @@ impl HostEngine {
         map.values().any(|c| !c.muted && c.gaming_lock)
     }
 
+    /// Refresh an existing client's liveness timestamp on `HELLO`. If the peer
+    /// has been silent for >= 3 s, clear its stale feedback metrics first so
+    /// the empty `HELLO` cannot revive expired loss/jitter/OWD telemetry.
+    pub(crate) fn refresh_client_on_hello(entry: &mut ConnectedClient, now: Instant) {
+        if now.saturating_duration_since(entry.last_seen) >= Duration::from_secs(3) {
+            entry.fec_rate_permille = 0;
+            entry.true_loss_permille = 0;
+            entry.late_drop_permille = 0;
+            entry.jitter_p95_us = 0;
+            entry.owd_gradient_ms_x10 = 0;
+        }
+        entry.last_seen = now;
+        entry.consecutive_send_errors = 0;
+    }
+
+    /// Recompute `telemetry.max_client_rtt_us` across unmuted clients heard
+    /// within the last 3 s so stale/expired peers cannot inflate lip-sync RTT/2.
+    #[inline]
+    pub(crate) fn recompute_max_client_rtt_us(
+        map: &HashMap<SocketAddr, ConnectedClient>,
+        client_rtt_us: &HashMap<SocketAddr, u32>,
+        telemetry: &HostTelemetry,
+        now: Instant,
+    ) {
+        let max_rtt_us = map
+            .values()
+            .filter(|c| {
+                !c.muted && now.saturating_duration_since(c.last_seen) < Duration::from_secs(3)
+            })
+            .filter_map(|c| client_rtt_us.get(&c.addr).copied())
+            .max()
+            .unwrap_or(0);
+        telemetry
+            .max_client_rtt_us
+            .store(max_rtt_us, Ordering::Relaxed);
+    }
+
     /// Fused single-pass synchronization of all client-derived telemetry
     /// atomics, target lists, transport-tier partitions, and (optionally)
     /// fresh-feedback worst loss while holding the `clients` mutex.
     ///
     /// Replaces 9+ separate `HashMap::values()` scans with one pass over
-    /// `map.values()`, preserving identical outputs for every telemetry atomic,
-    /// delay maximum, USB/Wi-Fi flag, target list, and fresh worst-loss value.
+    /// `map.values()`, preserving identical outputs for every telemetry atomic
+    /// (with the 3 s freshness guard applied to loss, late-drop, jitter, and
+    /// OWD-gradient feedback), delay maximum, USB/Wi-Fi flag, target list, and
+    /// fresh worst-loss value.
     pub(crate) fn sync_targets_and_telemetry(
         map: &HashMap<SocketAddr, ConnectedClient>,
         telemetry: &HostTelemetry,
@@ -734,16 +1197,19 @@ impl HostEngine {
         cached_adaptive_wireless_targets.clear();
 
         let mut any_unmuted = false;
+        let mut any_fresh = false;
         let mut all_usb = true;
         let mut any_wifi = false;
         let mut any_gaming_lock = false;
         let mut max_bt = 0u16;
         let mut max_downstream = 0u16;
+        let mut max_non_bt_downstream = 0u16;
         let mut max_true_loss = 0u16;
         let mut max_late_drop = 0u16;
         let mut max_jitter_p95 = 0u16;
         let mut max_owd_grad = i16::MIN;
         let mut worst_loss_permille = 0u16;
+        let jitter_now = now_for_loss.unwrap_or_else(Instant::now);
 
         for c in map.values() {
             if c.muted {
@@ -762,18 +1228,21 @@ impl HostEngine {
 
             max_bt = max_bt.max(c.bluetooth_delay_ms);
             max_downstream = max_downstream.max(c.bluetooth_delay_ms.max(c.hardware_delay_ms));
-            max_true_loss = max_true_loss.max(c.true_loss_permille);
-            max_late_drop = max_late_drop.max(c.late_drop_permille);
-            max_jitter_p95 = max_jitter_p95.max(c.jitter_p95_us);
-            max_owd_grad = max_owd_grad.max(c.owd_gradient_ms_x10);
+            max_non_bt_downstream =
+                max_non_bt_downstream.max(c.hardware_delay_ms.saturating_sub(c.bluetooth_delay_ms));
 
             match classify_peer_transport_tier(c) {
                 TxTransportTier::CleanWired => cached_clean_wired_targets.push(c.addr),
                 TxTransportTier::AdaptiveWireless => cached_adaptive_wireless_targets.push(c.addr),
             }
 
-            if let Some(now) = now_for_loss {
-                if now.saturating_duration_since(c.last_seen) < Duration::from_secs(3) {
+            if jitter_now.saturating_duration_since(c.last_seen) < Duration::from_secs(3) {
+                any_fresh = true;
+                max_true_loss = max_true_loss.max(c.true_loss_permille);
+                max_late_drop = max_late_drop.max(c.late_drop_permille);
+                max_jitter_p95 = max_jitter_p95.max(c.jitter_p95_us);
+                max_owd_grad = max_owd_grad.max(c.owd_gradient_ms_x10);
+                if now_for_loss.is_some() {
                     let eff = effective_client_loss_permille(
                         c.fec_rate_permille,
                         c.true_loss_permille,
@@ -790,9 +1259,10 @@ impl HostEngine {
         telemetry
             .max_client_bt_delay_ms
             .store(max_bt, Ordering::Relaxed);
+        telemetry.update_max_client_downstream_delay_ms(max_downstream);
         telemetry
-            .max_client_downstream_delay_ms
-            .store(max_downstream, Ordering::Relaxed);
+            .max_client_non_bt_downstream_delay_ms
+            .store(max_non_bt_downstream, Ordering::Relaxed);
         telemetry
             .max_client_true_loss_permille
             .store(max_true_loss, Ordering::Relaxed);
@@ -803,7 +1273,7 @@ impl HostEngine {
             .max_client_jitter_p95_us
             .store(max_jitter_p95, Ordering::Relaxed);
         telemetry.max_client_owd_gradient_ms_x10.store(
-            if any_unmuted { max_owd_grad } else { 0 },
+            if any_fresh { max_owd_grad } else { 0 },
             Ordering::Relaxed,
         );
         telemetry
@@ -925,6 +1395,56 @@ impl HostEngine {
         self.web_listener.client_count()
     }
 
+    /// Set the runtime Opus encoder complexity tier (`LowPower(5)`,
+    /// `Balanced(8)`, or `HighQuality(10)`). Changes take effect on the next
+    /// TX tick without reallocating the encoder.
+    #[inline]
+    pub fn set_opus_complexity(&self, tier: OpusComplexity) {
+        self.opus_complexity.store(tier.as_u8(), Ordering::Release);
+    }
+
+    /// Return the currently configured runtime Opus encoder complexity tier.
+    #[inline]
+    pub fn opus_complexity(&self) -> OpusComplexity {
+        OpusComplexity::from_u8(self.opus_complexity.load(Ordering::Acquire))
+    }
+
+    /// Set the runtime adaptive subframe bundle depth (`1` = unbundled
+    /// ultra-low-latency, `2` = 5 ms battery-saver, `4` = 10 ms max Wi-Fi/battery
+    /// efficiency). Arbitrary values are clamped to `1 | 2 | 4`.
+    ///
+    /// Bundling only activates on the wire when `depth > 1` **and** every active
+    /// target in the batch negotiated `CAP_SUBFRAME_BUNDLE` via `ASULCAP1`.
+    #[inline]
+    pub fn set_bundle_depth(&self, depth: u8) {
+        self.bundle_depth
+            .store(BundleMode::clamp_u8(depth).as_u8(), Ordering::Release);
+    }
+
+    /// Return the currently configured runtime subframe bundle depth (`1`, `2`, or `4`).
+    #[inline]
+    pub fn bundle_depth(&self) -> u8 {
+        BundleMode::clamp_u8(self.bundle_depth.load(Ordering::Acquire)).as_u8()
+    }
+
+    /// Notify the host TX loop whether external media-player cinema sync is active.
+    /// In auto `bundle_depth` mode (`1`), active cinema sync promotes bundling to `4`
+    /// (gated safely on `CAP_SUBFRAME_BUNDLE` for every active target).
+    #[inline]
+    pub fn set_cinema_sync_active(&self, active: bool) {
+        self.cinema_sync_active.store(active, Ordering::Release);
+    }
+
+    /// Return whether cinema sync mode is currently flagged active on the host.
+    #[inline]
+    pub fn cinema_sync_active(&self) -> bool {
+        self.cinema_sync_active.load(Ordering::Acquire)
+    }
+
+    pub fn cinema_sync_active_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cinema_sync_active)
+    }
+
     pub fn stop(&mut self) {
         self.running.store(false, Ordering::Release);
         self.web_listener.stop();
@@ -964,6 +1484,9 @@ impl HostEngine {
         clients_version: Arc<AtomicU64>,
         session_key: Arc<Mutex<Option<SessionKey>>>,
         key_version: Arc<AtomicU64>,
+        opus_complexity: Arc<AtomicU8>,
+        bundle_depth: Arc<AtomicU8>,
+        cinema_sync_active: Arc<AtomicBool>,
         web_listener: Arc<WebListenerHub>,
     ) {
         #[cfg(target_os = "android")]
@@ -980,16 +1503,40 @@ impl HostEngine {
         #[cfg(target_os = "windows")]
         use crate::hal::EndpointChangeMonitor as _;
         #[cfg(not(target_os = "android"))]
+        let last_loopback_err = std::cell::RefCell::new(Option::<String>::None);
+        #[cfg(not(target_os = "android"))]
         let spawn_loopback = || {
-            Self::spawn_loopback_capture(
+            match Self::spawn_loopback_capture(
                 Arc::clone(&ring),
                 Arc::clone(&capture_wakeup),
                 Arc::clone(&capture_heartbeat_ms),
                 Arc::clone(&capture_stream_error),
                 Arc::clone(&running),
                 start_instant,
-            )
-            .ok()
+            ) {
+                Ok(stream) => {
+                    *last_loopback_err.borrow_mut() = None;
+                    telemetry
+                        .capture_endpoint_missing
+                        .store(false, Ordering::Relaxed);
+                    Some(stream)
+                }
+                Err(err) => {
+                    telemetry.capture_endpoint_missing.store(
+                        is_missing_capture_endpoint_error(&err),
+                        Ordering::Relaxed,
+                    );
+                    let mut prev = last_loopback_err.borrow_mut();
+                    if prev.as_deref() != Some(err.as_str()) {
+                        audioshare_protocol::diagnostics::warn(
+                            "host-capture",
+                            format!("loopback capture init failed: {err}"),
+                        );
+                        *prev = Some(err);
+                    }
+                    None
+                }
+            }
         };
         #[cfg(target_os = "windows")]
         let mut bound_output_generation = _output_monitor.generation();
@@ -1009,7 +1556,12 @@ impl HostEngine {
                     Arc::clone(&running),
                     start_instant,
                 ) {
-                    Ok(proc_stream) => Some(HostCaptureStream::WindowsProcess(proc_stream)),
+                    Ok(proc_stream) => {
+                        telemetry
+                            .capture_endpoint_missing
+                            .store(false, Ordering::Relaxed);
+                        Some(HostCaptureStream::WindowsProcess(proc_stream))
+                    }
                     Err(err) => {
                         app_routing::clear_windows_target_capture_pid();
                         app_routing::set_windows_app_isolation_error(Some(format!(
@@ -1070,6 +1622,7 @@ impl HostEngine {
         // escalation. Session-local (single TX thread), so no atomic needed.
         let mut high_loss_gate = HighLossWindowGate::new();
         let mut bt_coex_10ms_gate = BtCoex10msGate::new();
+        let mut bundle_loss_gate = BundleLossGate::new();
         let mut probe_gate = SmartAutoProbeGate::new();
         let mut opus_retry = OpusEncoderRetry::new(loop_started_at);
         let mut clean_link_promoter = CleanLinkPromoter::new();
@@ -1079,6 +1632,8 @@ impl HostEngine {
         // entering the compressed tier does not emit lookahead silence.
         // Other lossless profiles drop it so a later switch starts clean.
         let mut opus_encoder: Option<OpusStreamEncoder> = None;
+        let mut applied_opus_complexity = OpusComplexity::default();
+        let mut wire_bundle_buf = [0u8; MAX_BUNDLE_PAYLOAD];
         let mut opus_last_active_at: Option<Instant> = None;
         let mut apply_overflow_fade_in = false;
         // Retain the most recently transmitted live f32 subframe so switching
@@ -1096,7 +1651,15 @@ impl HostEngine {
         let mut cached_clean_wired_targets: Vec<SocketAddr> = Vec::with_capacity(8);
         let mut cached_adaptive_wireless_targets: Vec<SocketAddr> = Vec::with_capacity(8);
         let mut cached_all_usb = false;
-        let (mut cached_all_cap_ext, mut cached_clean_wired_cap_ext, mut cached_adaptive_wireless_cap_ext) = {
+        let host_caps = local_supported_caps();
+        let (
+            mut cached_all_cap_ext,
+            mut cached_clean_wired_cap_ext,
+            mut cached_adaptive_wireless_cap_ext,
+            mut cached_all_cipher_suite,
+            mut cached_clean_wired_cipher_suite,
+            mut cached_adaptive_wireless_cipher_suite,
+        ) = {
             let map = clients.lock().unwrap_or_else(|e| e.into_inner());
             Self::sync_targets_and_telemetry(
                 &map,
@@ -1107,10 +1670,20 @@ impl HostEngine {
                 &mut cached_adaptive_wireless_targets,
                 None,
             );
+            let (all_cs, cw_cs, aw_cs) = batch_cipher_suites(
+                host_caps,
+                &map,
+                &cached_targets,
+                &cached_clean_wired_targets,
+                &cached_adaptive_wireless_targets,
+            );
             (
                 batch_has_capability_ext(&map, &cached_targets),
                 batch_has_capability_ext(&map, &cached_clean_wired_targets),
                 batch_has_capability_ext(&map, &cached_adaptive_wireless_targets),
+                all_cs,
+                cw_cs,
+                aw_cs,
             )
         };
         // Cache the session key locally. The UI swaps it through
@@ -1118,6 +1691,7 @@ impl HostEngine {
         // loop only re-locks the key mutex when the version actually changes.
         let mut key_version_seen = key_version.load(Ordering::Acquire);
         let mut active_key_cache = session_key.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut active_key_pair = active_key_cache.clone().map(SessionKeyPair::from_base);
         let mut last_salt_rotation = Instant::now();
         const SALT_ROTATION_INTERVAL: Duration = Duration::from_secs(RECOMMENDED_SALT_ROTATION_SECS);
         let mut last_client_sweep = Instant::now();
@@ -1132,6 +1706,8 @@ impl HostEngine {
         // joining a session that already has another active receiver.
         let mut join_override_grace: HashMap<IpAddr, Instant> = HashMap::new();
         let mut client_last_feedback_seq: HashMap<SocketAddr, u32> = HashMap::new();
+        let mut client_rtt_us: HashMap<SocketAddr, u32> = HashMap::new();
+        let mut capture_buf_ema_us: u32 = 0;
         let mut client_seen_cap_salts: HashMap<SocketAddr, std::collections::VecDeque<[u8; 16]>> =
             HashMap::new();
         let mut consumed_byes: std::collections::VecDeque<(
@@ -1162,6 +1738,9 @@ impl HostEngine {
             telemetry.host_gaming_lock.load(Ordering::Relaxed),
         );
         let mut host_state_repeat_at: Option<Instant> = None;
+        let mut now_playing_seq: u32 = 0;
+        let mut last_now_playing_version: u64 = 0;
+        let mut now_playing_repeat_at: Option<Instant> = None;
         let mut legacy_gaming_lock_suppress_until: Option<Instant> = None;
 
         // Hoist large RT TX scratch buffers outside the 2.5-5 ms tick loop so
@@ -1191,9 +1770,15 @@ impl HostEngine {
                 if let Some(ref mut old_key) = active_key_cache {
                     old_key.zeroize();
                 }
+                if let Some(ref mut old_pair) = active_key_pair {
+                    old_pair.zeroize();
+                }
                 active_key_cache = session_key.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                active_key_pair = active_key_cache.clone().map(SessionKeyPair::from_base);
                 key_version_seen = current_key_version;
                 client_last_feedback_seq.clear();
+                client_rtt_us.clear();
+                telemetry.max_client_rtt_us.store(0, Ordering::Relaxed);
                 client_seen_cap_salts.clear();
                 consumed_byes.clear();
             }
@@ -1242,6 +1827,35 @@ impl HostEngine {
                 }
             }
 
+            let cur_np_ver = telemetry.now_playing_version();
+            if cur_np_ver != last_now_playing_version {
+                last_now_playing_version = cur_np_ver;
+                now_playing_seq = now_playing_seq.wrapping_add(1).max(1);
+                if !cached_targets.is_empty() {
+                    let np = telemetry.now_playing();
+                    send_now_playing_packet(
+                        &socket,
+                        &cached_targets,
+                        active_key_cache.as_ref(),
+                        np.as_ref(),
+                        now_playing_seq,
+                    );
+                    now_playing_repeat_at = Some(tick_now + Duration::from_millis(120));
+                }
+            } else if now_playing_repeat_at.is_some_and(|at| tick_now >= at) {
+                now_playing_repeat_at = None;
+                if !cached_targets.is_empty() && now_playing_seq > 0 {
+                    let np = telemetry.now_playing();
+                    send_now_playing_packet(
+                        &socket,
+                        &cached_targets,
+                        active_key_cache.as_ref(),
+                        np.as_ref(),
+                        now_playing_seq,
+                    );
+                }
+            }
+
             let current_clients_version = clients_version.load(Ordering::Acquire);
             if current_clients_version != clients_version_seen {
                 prev_targets.clear();
@@ -1258,11 +1872,23 @@ impl HostEngine {
                     &mut cached_adaptive_wireless_targets,
                     Some(now_cv),
                 );
+                client_rtt_us.retain(|addr, _| map.contains_key(addr));
+                Self::recompute_max_client_rtt_us(&map, &client_rtt_us, &telemetry, now_cv);
                 cached_all_cap_ext = batch_has_capability_ext(&map, &cached_targets);
                 cached_clean_wired_cap_ext =
                     batch_has_capability_ext(&map, &cached_clean_wired_targets);
                 cached_adaptive_wireless_cap_ext =
                     batch_has_capability_ext(&map, &cached_adaptive_wireless_targets);
+                let (all_cs, cw_cs, aw_cs) = batch_cipher_suites(
+                    host_caps,
+                    &map,
+                    &cached_targets,
+                    &cached_clean_wired_targets,
+                    &cached_adaptive_wireless_targets,
+                );
+                cached_all_cipher_suite = all_cs;
+                cached_clean_wired_cipher_suite = cw_cs;
+                cached_adaptive_wireless_cipher_suite = aw_cs;
                 if map.is_empty() {
                     loss_governor = LossGovernor::new(now_cv);
                     high_loss_gate = HighLossWindowGate::new();
@@ -1323,7 +1949,12 @@ impl HostEngine {
                 let mut guard = session_key.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(key) = guard.as_mut() {
                     key.rotate_session_salt();
-                    active_key_cache = Some(key.clone());
+                    let cloned = key.clone();
+                    if let Some(ref mut old_pair) = active_key_pair {
+                        old_pair.zeroize();
+                    }
+                    active_key_pair = Some(SessionKeyPair::from_base(cloned.clone()));
+                    active_key_cache = Some(cloned);
                 }
                 drop(guard);
                 // Advance `key_version_seen` past our own salt-rotation bump
@@ -1390,7 +2021,12 @@ impl HostEngine {
                             Arc::clone(&running),
                             start_instant,
                         ) {
-                            Ok(proc_stream) => Some(HostCaptureStream::WindowsProcess(proc_stream)),
+                            Ok(proc_stream) => {
+                                telemetry
+                                    .capture_endpoint_missing
+                                    .store(false, Ordering::Relaxed);
+                                Some(HostCaptureStream::WindowsProcess(proc_stream))
+                            }
                             Err(err) => {
                                 // Never silently fall back to full system audio
                                 // while leaving `WINDOWS_TARGET_CAPTURE_PID` set
@@ -1501,9 +2137,21 @@ impl HostEngine {
                             continue;
                         }
                     }
+                    let preserved_bt_delay_ms = if src_addr.ip().is_loopback() {
+                        0
+                    } else {
+                        map.iter()
+                            .filter(|(addr, _)| {
+                                addr.ip() == src_addr.ip() && addr.port() != src_addr.port()
+                            })
+                            .map(|(_, c)| c.bluetooth_delay_ms)
+                            .max()
+                            .unwrap_or(0)
+                    };
                     let evicted_stale = Self::evict_same_ip_stale_ports(&mut map, src_addr);
                     for stale in &evicted_stale {
                         client_last_feedback_seq.remove(stale);
+                        client_rtt_us.remove(stale);
                         client_seen_cap_salts.remove(stale);
                     }
                     if !Self::can_admit_client(&map, src_addr) {
@@ -1532,9 +2180,10 @@ impl HostEngine {
                         false
                     };
                     {
+                        let now = Instant::now();
                         let entry = map.entry(src_addr).or_insert(ConnectedClient {
                             addr: src_addr,
-                            last_seen: Instant::now(),
+                            last_seen: now,
                             is_usb,
                             muted: false,
                             fec_rate_permille: 0,
@@ -1542,7 +2191,7 @@ impl HostEngine {
                             late_drop_permille: 0,
                             jitter_p95_us: 0,
                             owd_gradient_ms_x10: 0,
-                            bluetooth_delay_ms: 0,
+                            bluetooth_delay_ms: preserved_bt_delay_ms,
                             hardware_delay_ms: 0,
                             client_volume: 100,
                             gaming_lock: false,
@@ -1550,8 +2199,14 @@ impl HostEngine {
                             consecutive_send_errors: 0,
                             negotiated_caps: 0,
                         });
-                        entry.last_seen = Instant::now();
-                        entry.consecutive_send_errors = 0;
+                        if newly_joined
+                            || now.saturating_duration_since(entry.last_seen)
+                                >= Duration::from_secs(3)
+                        {
+                            client_rtt_us.remove(&src_addr);
+                        }
+                        Self::refresh_client_on_hello(entry, now);
+                        Self::recompute_max_client_rtt_us(&map, &client_rtt_us, &telemetry, now);
                     }
                     telemetry
                         .active_clients_count
@@ -1570,6 +2225,16 @@ impl HostEngine {
                         batch_has_capability_ext(&map, &cached_clean_wired_targets);
                     cached_adaptive_wireless_cap_ext =
                         batch_has_capability_ext(&map, &cached_adaptive_wireless_targets);
+                    let (all_cs, cw_cs, aw_cs) = batch_cipher_suites(
+                        host_caps,
+                        &map,
+                        &cached_targets,
+                        &cached_clean_wired_targets,
+                        &cached_adaptive_wireless_targets,
+                    );
+                    cached_all_cipher_suite = all_cs;
+                    cached_clean_wired_cipher_suite = cw_cs;
+                    cached_adaptive_wireless_cipher_suite = aw_cs;
                     if !cached_all_usb {
                         clean_link_promoter.update(
                             loss_governor.value,
@@ -1598,6 +2263,18 @@ impl HostEngine {
                             host_state_seq,
                         );
                         ever_sent_host_state = true;
+                        if let Some(np) = telemetry.now_playing() {
+                            if now_playing_seq == 0 {
+                                now_playing_seq = 1;
+                            }
+                            send_now_playing_packet(
+                                &socket,
+                                &[src_addr],
+                                active_key_cache.as_ref(),
+                                Some(&np),
+                                now_playing_seq,
+                            );
+                        }
                         audioshare_protocol::diagnostics::info(
                             "host-clients",
                             format!(
@@ -1655,7 +2332,13 @@ impl HostEngine {
                             {
                                 *seq_slot = fb.feedback_seq;
                             }
-                            entry.last_seen = Instant::now();
+                            let fb_now = Instant::now();
+                            if fb_now.saturating_duration_since(entry.last_seen)
+                                >= Duration::from_secs(3)
+                            {
+                                client_rtt_us.remove(&src_addr);
+                            }
+                            entry.last_seen = fb_now;
                             entry.consecutive_send_errors = 0;
                             entry.fec_rate_permille = fb.fec_rate_permille;
                             entry.true_loss_permille = fb.true_loss_permille;
@@ -1688,7 +2371,7 @@ impl HostEngine {
                             ) {
                                 continue;
                             }
-                            if fb.feedback_seq > 8 {
+                            if fb.feedback_seq == 0 || fb.feedback_seq > 8 {
                                 let kicked =
                                     kicked_clients.lock().unwrap_or_else(|e| e.into_inner());
                                 if kicked
@@ -1702,6 +2385,7 @@ impl HostEngine {
                             let evicted_stale = Self::evict_same_ip_stale_ports(&mut map, src_addr);
                             for stale in &evicted_stale {
                                 client_last_feedback_seq.remove(stale);
+                                client_rtt_us.remove(stale);
                                 client_seen_cap_salts.remove(stale);
                             }
                             if !Self::can_admit_client(&map, src_addr) {
@@ -1719,7 +2403,7 @@ impl HostEngine {
                                     ),
                                 );
                             }
-                            if fb.feedback_seq <= 8 {
+                            if (1..=8).contains(&fb.feedback_seq) {
                                 let mut kicked =
                                     kicked_clients.lock().unwrap_or_else(|e| e.into_inner());
                                 kicked.remove(&src_addr.ip());
@@ -1758,8 +2442,25 @@ impl HostEngine {
                                     negotiated_caps: 0,
                                 },
                             );
+                            client_rtt_us.remove(&src_addr);
                             client_last_feedback_seq.insert(src_addr, fb.feedback_seq);
                         }
+
+                        if fb.echo_tx_timestamp_us != 0
+                            && !telemetry.dtx_silent_mode.load(Ordering::Relaxed)
+                        {
+                            let now_tx_us = start_instant.elapsed().as_micros() as u32;
+                            let raw_rtt_us = now_tx_us.wrapping_sub(fb.echo_tx_timestamp_us);
+                            let pkt_us = telemetry.tx_packet_interval_us.load(Ordering::Relaxed);
+                            let rtt_slot = client_rtt_us.entry(src_addr).or_insert(0);
+                            *rtt_slot = update_client_rtt_ema_us(*rtt_slot, raw_rtt_us, pkt_us);
+                        }
+                        Self::recompute_max_client_rtt_us(
+                            &map,
+                            &client_rtt_us,
+                            &telemetry,
+                            Instant::now(),
+                        );
 
                         // Gate per-peer `gaming_lock` mutations on the same
                         // muted / join_override_grace / `feedback_seq > 2` guards
@@ -1794,6 +2495,12 @@ impl HostEngine {
                             } else if (fb.requested_mode == 40 || fb.requested_mode == 41)
                                 && !newly_joined
                                 && fb.feedback_seq > 2
+                                && should_apply_legacy_gaming_lock_to_host_state(
+                                    legacy_gaming_lock_suppress_until,
+                                    cmd_now,
+                                    prev_entry_gaming_lock,
+                                    fb.requested_mode == 41,
+                                )
                             {
                                 Some(fb.requested_mode == 41)
                             } else {
@@ -1827,6 +2534,7 @@ impl HostEngine {
                         // clients do not receive audio, so they cannot drive
                         // the governor.
                         let now_fb = Instant::now();
+                        let was_all_usb = cached_all_usb;
                         let raw_worst = Self::sync_targets_and_telemetry(
                             &map,
                             &telemetry,
@@ -1836,34 +2544,67 @@ impl HostEngine {
                             &mut cached_adaptive_wireless_targets,
                             Some(now_fb),
                         );
+                        if !was_all_usb && cached_all_usb {
+                            reset_governors_on_all_usb_transition(
+                                raw_worst,
+                                now_fb,
+                                &mut loss_governor,
+                                &mut high_loss_gate,
+                                &mut bt_coex_10ms_gate,
+                                &mut probe_gate,
+                                &telemetry,
+                            );
+                        }
                         cached_all_cap_ext = batch_has_capability_ext(&map, &cached_targets);
                         cached_clean_wired_cap_ext =
                             batch_has_capability_ext(&map, &cached_clean_wired_targets);
                         cached_adaptive_wireless_cap_ext =
                             batch_has_capability_ext(&map, &cached_adaptive_wireless_targets);
+                        let (all_cs, cw_cs, aw_cs) = batch_cipher_suites(
+                            host_caps,
+                            &map,
+                            &cached_targets,
+                            &cached_clean_wired_targets,
+                            &cached_adaptive_wireless_targets,
+                        );
+                        cached_all_cipher_suite = all_cs;
+                        cached_clean_wired_cipher_suite = cw_cs;
+                        cached_adaptive_wireless_cipher_suite = aw_cs;
                         let fb_profile = QualityProfile::from_u8(
                             telemetry.quality_profile.load(Ordering::Relaxed),
                         );
-                        if !was_dtx_active {
-                            update_smart_auto_governor(
+                        let all_clients_muted = cached_targets.is_empty()
+                            && telemetry.active_clients_count.load(Ordering::Relaxed) > 0;
+                        if !was_dtx_active && !all_clients_muted {
+                            let max_jitter_p95_us =
+                                telemetry.max_client_jitter_p95_us.load(Ordering::Relaxed);
+                            update_smart_auto_governor_with_jitter(
                                 raw_worst,
+                                max_jitter_p95_us,
                                 fb_profile,
                                 cached_all_usb,
                                 &mut loss_governor,
                                 &mut probe_gate,
                                 now_fb,
                             );
-                            // Raw report drives the consecutive-window counter;
-                            // the paced estimate keeps it armed through the hold,
-                            // and elevated p95 jitter blocks the 6 s fast release.
-                            let max_jitter_p95_us =
-                                telemetry.max_client_jitter_p95_us.load(Ordering::Relaxed);
-                            high_loss_gate.observe_with_jitter(
-                                raw_worst,
-                                loss_governor.value,
-                                max_jitter_p95_us,
-                                now_fb,
-                            );
+                            if fb_profile == QualityProfile::SmartAuto {
+                                // Raw report drives the consecutive-window counter;
+                                // the paced estimate keeps it armed through the hold.
+                                // Only non-USB links feed p95 jitter so USB/ADB stalls
+                                // can never arm `jitter_armed`, while severe USB loss
+                                // still escalates to sf=4 when un-locked.
+                                let eff_jitter_p95_us = if cached_all_usb {
+                                    0
+                                } else {
+                                    max_jitter_p95_us
+                                };
+                                high_loss_gate.observe_with_jitter(
+                                    raw_worst,
+                                    loss_governor.value,
+                                    eff_jitter_p95_us,
+                                    now_fb,
+                                );
+                            }
                         }
                         clean_link_promoter.update(
                             raw_worst,
@@ -2052,6 +2793,16 @@ impl HostEngine {
                                     &map,
                                     &cached_adaptive_wireless_targets,
                                 );
+                                let (all_cs, cw_cs, aw_cs) = batch_cipher_suites(
+                                    host_caps,
+                                    &map,
+                                    &cached_targets,
+                                    &cached_clean_wired_targets,
+                                    &cached_adaptive_wireless_targets,
+                                );
+                                cached_all_cipher_suite = all_cs;
+                                cached_clean_wired_cipher_suite = cw_cs;
+                                cached_adaptive_wireless_cipher_suite = aw_cs;
                                 Some(caps)
                             }
                             Ok(None) => None,
@@ -2063,7 +2814,11 @@ impl HostEngine {
                         }
                     };
                     if let Some(caps) = negotiated {
-                        send_capability_ack(&socket, src_addr, active_key, caps);
+                        let mut probe_salt = [0u8; 16];
+                        if len >= 32 {
+                            probe_salt.copy_from_slice(&ctrl_buf[16..32]);
+                        }
+                        send_capability_ack(&socket, src_addr, active_key, caps, probe_salt);
                     }
                 } else if len >= 8 && &ctrl_buf[..8] == CONTROL_MAGIC_BYE {
                     let mut map = clients.lock().unwrap_or_else(|e| e.into_inner());
@@ -2088,12 +2843,19 @@ impl HostEngine {
                     }
                     if map.remove(&src_addr).is_some() {
                         client_last_feedback_seq.remove(&src_addr);
+                        client_rtt_us.remove(&src_addr);
                         client_seen_cap_salts.remove(&src_addr);
+                        let now_bye = Instant::now();
+                        Self::recompute_max_client_rtt_us(
+                            &map,
+                            &client_rtt_us,
+                            &telemetry,
+                            now_bye,
+                        );
                         telemetry
                             .active_clients_count
                             .store(map.len().min(u8::MAX as usize) as u8, Ordering::Relaxed);
                         let was_all_usb = cached_all_usb;
-                        let now_bye = Instant::now();
                         let raw_worst = Self::sync_targets_and_telemetry(
                             &map,
                             &telemetry,
@@ -2108,6 +2870,16 @@ impl HostEngine {
                             batch_has_capability_ext(&map, &cached_clean_wired_targets);
                         cached_adaptive_wireless_cap_ext =
                             batch_has_capability_ext(&map, &cached_adaptive_wireless_targets);
+                        let (all_cs, cw_cs, aw_cs) = batch_cipher_suites(
+                            host_caps,
+                            &map,
+                            &cached_targets,
+                            &cached_clean_wired_targets,
+                            &cached_adaptive_wireless_targets,
+                        );
+                        cached_all_cipher_suite = all_cs;
+                        cached_clean_wired_cipher_suite = cw_cs;
+                        cached_adaptive_wireless_cipher_suite = aw_cs;
                         if map.is_empty() {
                             loss_governor = LossGovernor::new(now_bye);
                             high_loss_gate = HighLossWindowGate::new();
@@ -2152,6 +2924,13 @@ impl HostEngine {
                     let before = map.len();
                     map.retain(|_, client| client.last_seen.elapsed() < Duration::from_secs(10));
                     client_last_feedback_seq.retain(|addr, _| map.contains_key(addr));
+                    client_rtt_us.retain(|addr, _| map.contains_key(addr));
+                    Self::recompute_max_client_rtt_us(
+                        &map,
+                        &client_rtt_us,
+                        &telemetry,
+                        last_client_sweep,
+                    );
                     client_seen_cap_salts.retain(|addr, _| map.contains_key(addr));
                     if map.len() != before {
                         let expired = before - map.len();
@@ -2183,6 +2962,16 @@ impl HostEngine {
                         batch_has_capability_ext(&map, &cached_clean_wired_targets);
                     cached_adaptive_wireless_cap_ext =
                         batch_has_capability_ext(&map, &cached_adaptive_wireless_targets);
+                    let (all_cs, cw_cs, aw_cs) = batch_cipher_suites(
+                        host_caps,
+                        &map,
+                        &cached_targets,
+                        &cached_clean_wired_targets,
+                        &cached_adaptive_wireless_targets,
+                    );
+                    cached_all_cipher_suite = all_cs;
+                    cached_clean_wired_cipher_suite = cw_cs;
+                    cached_adaptive_wireless_cipher_suite = aw_cs;
                     let raw_worst_for_promo = if map.is_empty() {
                         // Reset the loss governor once all clients have left so
                         // a new clean session never inherits a stale 12-90 s hold.
@@ -2210,9 +2999,14 @@ impl HostEngine {
                         let sweep_profile = QualityProfile::from_u8(
                             telemetry.quality_profile.load(Ordering::Relaxed),
                         );
-                        if !was_dtx_active {
-                            update_smart_auto_governor(
+                        let all_clients_muted = cached_targets.is_empty()
+                            && telemetry.active_clients_count.load(Ordering::Relaxed) > 0;
+                        if !was_dtx_active && !all_clients_muted {
+                            let max_jitter_p95_us =
+                                telemetry.max_client_jitter_p95_us.load(Ordering::Relaxed);
+                            update_smart_auto_governor_with_jitter(
                                 raw_worst,
+                                max_jitter_p95_us,
                                 sweep_profile,
                                 cached_all_usb,
                                 &mut loss_governor,
@@ -2249,6 +3043,9 @@ impl HostEngine {
                     "profile_change"
                 };
                 reset_probe_gate(&mut probe_gate, reason);
+                if profile != QualityProfile::SmartAuto {
+                    high_loss_gate = HighLossWindowGate::new();
+                }
                 last_profile = profile;
             }
             let selected_kbps = telemetry
@@ -2268,6 +3065,8 @@ impl HostEngine {
             let bt_active = telemetry.max_client_bt_delay_ms.load(Ordering::Relaxed) > 0;
             let any_wifi = telemetry.any_wifi_client.load(Ordering::Relaxed);
             let worst_loss_permille = loss_governor.value;
+            let all_clients_muted = cached_targets.is_empty()
+                && telemetry.active_clients_count.load(Ordering::Relaxed) > 0;
             let bt_coex_10ms_active = if profile == QualityProfile::SmartAuto && any_wifi {
                 bt_coex_10ms_gate.update_with_dtx(
                     bt_active,
@@ -2275,6 +3074,10 @@ impl HostEngine {
                     was_dtx_active,
                     tick_now,
                 )
+            } else if profile == QualityProfile::SmartAuto && all_clients_muted {
+                // Keep 10 ms BT coex gate state frozen while all connected
+                // clients are muted (mirrors DTX silence; unmuting resumes smoothly).
+                bt_coex_10ms_gate.armed
             } else {
                 bt_coex_10ms_gate.reset();
                 false
@@ -2296,6 +3099,28 @@ impl HostEngine {
             // deadband (`[10‰, 20‰)`) and 15 s minimum hold so loss oscillating
             // around 20‰ never ping-pongs `2 sf <-> 4 sf`.
             if bt_coex_10ms_active && subframes_per_pkt < 4 {
+                dynamic_codec_mode = CodecMode::CompressedLowDelay;
+                subframes_per_pkt = 4;
+                tx_bitrate_kbps = selected_kbps.clamp(SMART_AUTO_OPUS_FLOOR_KBPS, 224);
+            }
+            // Sustained high-jitter low-loss Wi-Fi escalation: step Smart Auto
+            // (from either StudioLosslessLpc or Opus sf=2) to Opus sf=4 (10 ms / 100 pps)
+            // while `high_loss_gate.is_jitter_armed()` is active on non-USB,
+            // non-gaming-locked Wi-Fi.
+            let jitter_forced_lossless_exit = profile == QualityProfile::SmartAuto
+                && !cached_all_usb
+                && any_wifi
+                && !(raw_gaming_lock && !bt_active)
+                && !bt_active
+                && high_loss_gate.is_jitter_armed()
+                && subframes_per_pkt < 4;
+            if profile == QualityProfile::SmartAuto
+                && !cached_all_usb
+                && any_wifi
+                && !(raw_gaming_lock && !bt_active)
+                && high_loss_gate.is_jitter_armed()
+                && subframes_per_pkt < 4
+            {
                 dynamic_codec_mode = CodecMode::CompressedLowDelay;
                 subframes_per_pkt = 4;
                 tx_bitrate_kbps = selected_kbps.clamp(SMART_AUTO_OPUS_FLOOR_KBPS, 224);
@@ -2463,10 +3288,14 @@ impl HostEngine {
 
             // Capture backlog at send time (0 in synthetic test-tone mode).
             let captured_subframes = ring.available_samples() / SUBFRAME_STEREO_SAMPLES;
-            telemetry.capture_buffer_us.store(
-                (captured_subframes as u32).saturating_mul(2500),
-                Ordering::Relaxed,
-            );
+            let raw_cap_us = (captured_subframes as u32).saturating_mul(2500);
+            telemetry
+                .capture_buffer_us
+                .store(raw_cap_us, Ordering::Relaxed);
+            capture_buf_ema_us = update_capture_buffer_ema_us(capture_buf_ema_us, raw_cap_us);
+            telemetry
+                .capture_buffer_ema_us
+                .store(capture_buf_ema_us, Ordering::Relaxed);
 
             // 3. Collect Subframes
             let mut primary_cursor = 0usize;
@@ -2486,6 +3315,7 @@ impl HostEngine {
             let mut packet_is_silent = true;
             let mut first_active_sub_idx: Option<usize> = None;
             let mut packet_max_vu_pct: u8 = 0;
+            let mut packet_max_rms_f32: f32 = 0.0;
 
             for (sub_idx, f32_subframe) in f32_subframes
                 .iter_mut()
@@ -2530,12 +3360,21 @@ impl HostEngine {
                 // OpusRld / 24-bit Master / DTX / idle paths skip redundant
                 // 16-bit noise-shaped quantization.
                 let mut peak_f32 = 0.0f32;
+                let mut sum_sq_f32 = 0.0f32;
                 for &s in f32_subframe.iter() {
                     if s.is_finite() {
-                        peak_f32 = peak_f32.max(s.abs());
+                        let a = s.abs();
+                        peak_f32 = peak_f32.max(a);
+                        sum_sq_f32 += a * a;
                     }
                 }
                 peak_f32 = peak_f32.min(1.0);
+                let rms_f32 = if !f32_subframe.is_empty() {
+                    (sum_sq_f32 / f32_subframe.len() as f32).sqrt().min(1.0)
+                } else {
+                    0.0
+                };
+                packet_max_rms_f32 = packet_max_rms_f32.max(rms_f32);
                 let vu_pct = (peak_f32.sqrt() * 100.0).min(100.0) as u8;
                 packet_max_vu_pct = packet_max_vu_pct.max(vu_pct);
 
@@ -2568,6 +3407,7 @@ impl HostEngine {
             telemetry
                 .host_vu_peak_pct
                 .store(packet_max_vu_pct, Ordering::Relaxed);
+            virtual_mic::set_pc_loopback_rms(packet_max_rms_f32);
 
             // Evaluate DTX immediately after the collection loop finalized
             // `packet_is_silent` / `silent_subframes`. This MUST precede any
@@ -2625,7 +3465,13 @@ impl HostEngine {
                 telemetry
                     .opus_encoder_allocs
                     .fetch_add(1, Ordering::Relaxed);
-                opus_encoder = OpusStreamEncoder::new(tx_bitrate_kbps);
+                let desired_complexity = recommended_context_opus_complexity(
+                    OpusComplexity::try_from_u8(opus_complexity.load(Ordering::Acquire)),
+                    cached_targets.len(),
+                );
+                opus_encoder =
+                    OpusStreamEncoder::new_with_complexity(tx_bitrate_kbps, desired_complexity);
+                applied_opus_complexity = desired_complexity;
                 if opus_encoder.is_none() {
                     opus_retry.note_failure(tick_now);
                     opus_last_active_at = None;
@@ -2673,6 +3519,16 @@ impl HostEngine {
             // every 2.5 ms idle or silent tick).
             if has_targets && !is_dtx_active {
                 if dynamic_codec_mode == CodecMode::OpusRld {
+                    if let Some(encoder) = opus_encoder.as_mut() {
+                        let desired_complexity = recommended_context_opus_complexity(
+                            OpusComplexity::try_from_u8(opus_complexity.load(Ordering::Acquire)),
+                            cached_targets.len(),
+                        );
+                        if desired_complexity != applied_opus_complexity {
+                            encoder.set_complexity_tier(desired_complexity);
+                            applied_opus_complexity = desired_complexity;
+                        }
+                    }
                     let mut opus_ok = true;
                     if let Some(frame_size) = opus_frame_size_for_subframes(subframes_per_pkt) {
                         let opus_in: &[f32] = if subframes_per_pkt == 1 {
@@ -2908,21 +3764,29 @@ impl HostEngine {
             telemetry
                 .active_codec_mode
                 .store(dynamic_codec_mode as u8, Ordering::Relaxed);
-            if profile == QualityProfile::SmartAuto
-                && has_targets
-                && !is_dtx_active
-                && !cached_all_usb
-                && probe_gate.observe_tx_mode(dynamic_codec_mode, worst_loss_permille, tick_now)
-            {
-                audioshare_protocol::diagnostics::info(
-                    "host-tx",
-                    format!(
-                        "lossless_lockout=engaged duration_s={} fast_collapses={} worst_loss_permille={}",
-                        SMART_AUTO_LOSSLESS_LOCKOUT.as_secs(),
-                        probe_gate.fast_collapses,
+            if profile == QualityProfile::SmartAuto && !cached_all_usb {
+                let has_connected_clients =
+                    has_targets || telemetry.active_clients_count.load(Ordering::Relaxed) > 0;
+                if has_connected_clients {
+                    if !has_targets || is_dtx_active {
+                        probe_gate.observe_dtx_silence(tick_now);
+                    } else if probe_gate.observe_tx_mode_with_jitter(
+                        dynamic_codec_mode,
                         worst_loss_permille,
-                    ),
-                );
+                        jitter_forced_lossless_exit,
+                        tick_now,
+                    ) {
+                        audioshare_protocol::diagnostics::info(
+                            "host-tx",
+                            format!(
+                                "lossless_lockout=engaged duration_s={} fast_collapses={} worst_loss_permille={}",
+                                SMART_AUTO_LOSSLESS_LOCKOUT.as_secs(),
+                                probe_gate.fast_collapses,
+                                worst_loss_permille,
+                            ),
+                        );
+                    }
+                }
             }
 
             // Opus RED [P-1]/[P-2] is attached only while the *effective wire*
@@ -2993,6 +3857,9 @@ impl HostEngine {
                         },
                         header_crc16: 0,
                     };
+                    let dtx_key = active_key_pair
+                        .as_ref()
+                        .map(|p| p.for_suite(cached_all_cipher_suite));
                     sent_any = pack_and_send(
                         &socket,
                         &mut datagram,
@@ -3001,7 +3868,7 @@ impl HostEngine {
                         &[],
                         &[],
                         &[],
-                        active_key,
+                        dtx_key,
                         &cached_targets,
                         &telemetry,
                         any_peer_has_send_errors,
@@ -3024,6 +3891,17 @@ impl HostEngine {
                         cached_all_cap_ext = all_ce;
                         cached_clean_wired_cap_ext = cw_ce;
                         cached_adaptive_wireless_cap_ext = aw_ce;
+                        let map = clients.lock().unwrap_or_else(|e| e.into_inner());
+                        let (all_cs, cw_cs, aw_cs) = batch_cipher_suites(
+                            host_caps,
+                            &map,
+                            &cached_targets,
+                            &cached_clean_wired_targets,
+                            &cached_adaptive_wireless_targets,
+                        );
+                        cached_all_cipher_suite = all_cs;
+                        cached_clean_wired_cipher_suite = cw_cs;
+                        cached_adaptive_wireless_cipher_suite = aw_cs;
                     }
                 }
                 telemetry
@@ -3166,25 +4044,74 @@ impl HostEngine {
                     );
                     last_logged_dual_tier = dual_tier_active;
                 }
-                let (primary_targets, primary_cap_ext): (&[SocketAddr], bool) = if dual_tier_active {
-                    (&cached_adaptive_wireless_targets, cached_adaptive_wireless_cap_ext)
+                let (primary_targets, primary_cap_ext, primary_cipher_suite): (
+                    &[SocketAddr],
+                    bool,
+                    CipherSuite,
+                ) = if dual_tier_active {
+                    (
+                        &cached_adaptive_wireless_targets,
+                        cached_adaptive_wireless_cap_ext,
+                        cached_adaptive_wireless_cipher_suite,
+                    )
                 } else {
-                    (&cached_targets, cached_all_cap_ext)
+                    (&cached_targets, cached_all_cap_ext, cached_all_cipher_suite)
                 };
 
                 match plan {
                     DatagramPlan::Single { n1, n2 } => {
                         let f1_slice = if n1 { full_n1 } else { &[] };
                         let f2_slice = if n2 { full_n2 } else { &[] };
+                        let primary_key = active_key_pair
+                            .as_ref()
+                            .map(|p| p.for_suite(primary_cipher_suite));
+                        let explicit_depth = bundle_depth.load(Ordering::Acquire);
+                        let cinema_active = cinema_sync_active.load(Ordering::Relaxed);
+                        let worst_loss_permille = telemetry
+                            .max_client_true_loss_permille
+                            .load(Ordering::Relaxed);
+                        let bundle_loss_tripped = bundle_loss_gate.update(worst_loss_permille);
+                        let primary_payload_to_send: &[u8] = if !bundle_loss_tripped
+                            && (explicit_depth > 1 || cinema_active || bt_active)
+                        {
+                            let eff_depth = {
+                                let map = clients.lock().unwrap_or_else(|e| e.into_inner());
+                                let all_bt = all_targets_bt_a2dp(&map, primary_targets);
+                                let target_depth = apply_bundle_loss_gate(
+                                    recommended_context_bundle_depth(
+                                        explicit_depth,
+                                        cinema_active,
+                                        all_bt,
+                                    ),
+                                    bundle_loss_tripped,
+                                );
+                                effective_batch_bundle_depth(
+                                    target_depth,
+                                    host_caps,
+                                    &map,
+                                    primary_targets,
+                                )
+                            };
+                            select_primary_bundle_payload(
+                                &primary_bundle[..primary_cursor],
+                                &subframe_ranges[..subframes_per_pkt],
+                                eff_depth,
+                                primary_key.is_some(),
+                                f1_slice.len().saturating_add(f2_slice.len()),
+                                &mut wire_bundle_buf,
+                            )
+                        } else {
+                            &primary_bundle[..primary_cursor]
+                        };
                         sent_any = pack_and_send(
                             &socket,
                             &mut datagram,
                             hdr,
                             primary_cap_ext,
-                            &primary_bundle[..primary_cursor],
+                            primary_payload_to_send,
                             f1_slice,
                             f2_slice,
-                            active_key,
+                            primary_key,
                             primary_targets,
                             &telemetry,
                             any_peer_has_send_errors,
@@ -3207,6 +4134,17 @@ impl HostEngine {
                             cached_all_cap_ext = all_ce;
                             cached_clean_wired_cap_ext = cw_ce;
                             cached_adaptive_wireless_cap_ext = aw_ce;
+                            let map = clients.lock().unwrap_or_else(|e| e.into_inner());
+                            let (all_cs, cw_cs, aw_cs) = batch_cipher_suites(
+                                host_caps,
+                                &map,
+                                &cached_targets,
+                                &cached_clean_wired_targets,
+                                &cached_adaptive_wireless_targets,
+                            );
+                            cached_all_cipher_suite = all_cs;
+                            cached_clean_wired_cipher_suite = cw_cs;
+                            cached_adaptive_wireless_cipher_suite = aw_cs;
                         }
                     }
                     DatagramPlan::SplitPerSubframe => {
@@ -3284,18 +4222,25 @@ impl HostEngine {
                             };
                             let f1_slice = if n1 { cand_n1 } else { &[] };
                             let f2_slice = if n2 { cand_n2 } else { &[] };
-                            let (split_targets, split_cap_ext): (&[SocketAddr], bool) =
-                                if dual_tier_active {
-                                    (
-                                        &cached_adaptive_wireless_targets,
-                                        cached_adaptive_wireless_cap_ext,
-                                    )
-                                } else {
-                                    (&cached_targets, cached_all_cap_ext)
-                                };
+                            let (split_targets, split_cap_ext, split_cipher_suite): (
+                                &[SocketAddr],
+                                bool,
+                                CipherSuite,
+                            ) = if dual_tier_active {
+                                (
+                                    &cached_adaptive_wireless_targets,
+                                    cached_adaptive_wireless_cap_ext,
+                                    cached_adaptive_wireless_cipher_suite,
+                                )
+                            } else {
+                                (&cached_targets, cached_all_cap_ext, cached_all_cipher_suite)
+                            };
                             if split_targets.is_empty() {
                                 break;
                             }
+                            let split_key = active_key_pair
+                                .as_ref()
+                                .map(|p| p.for_suite(split_cipher_suite));
                             sent_any |= pack_and_send(
                                 &socket,
                                 &mut datagram,
@@ -3304,7 +4249,7 @@ impl HostEngine {
                                 &primary_bundle[start..end],
                                 f1_slice,
                                 f2_slice,
-                                active_key,
+                                split_key,
                                 split_targets,
                                 &telemetry,
                                 any_peer_has_send_errors,
@@ -3327,6 +4272,17 @@ impl HostEngine {
                                 cached_all_cap_ext = all_ce;
                                 cached_clean_wired_cap_ext = cw_ce;
                                 cached_adaptive_wireless_cap_ext = aw_ce;
+                                let map = clients.lock().unwrap_or_else(|e| e.into_inner());
+                                let (all_cs, cw_cs, aw_cs) = batch_cipher_suites(
+                                    host_caps,
+                                    &map,
+                                    &cached_targets,
+                                    &cached_clean_wired_targets,
+                                    &cached_adaptive_wireless_targets,
+                                );
+                                cached_all_cipher_suite = all_cs;
+                                cached_clean_wired_cipher_suite = cw_cs;
+                                cached_adaptive_wireless_cipher_suite = aw_cs;
                             }
                             let active_split_empty = if dual_tier_active {
                                 cached_adaptive_wireless_targets.is_empty()
@@ -3386,6 +4342,9 @@ impl HostEngine {
                     };
                     match clean_plan {
                         DatagramPlan::Single { .. } => {
+                            let clean_key = active_key_pair
+                                .as_ref()
+                                .map(|p| p.for_suite(cached_clean_wired_cipher_suite));
                             clean_sent = pack_and_send(
                                 &socket,
                                 &mut datagram,
@@ -3394,7 +4353,7 @@ impl HostEngine {
                                 &dual_lossless_bundle[..clean_cursor],
                                 &[],
                                 &[],
-                                active_key,
+                                clean_key,
                                 &cached_clean_wired_targets,
                                 &telemetry,
                                 any_peer_has_send_errors,
@@ -3417,6 +4376,17 @@ impl HostEngine {
                                 cached_all_cap_ext = all_ce;
                                 cached_clean_wired_cap_ext = cw_ce;
                                 cached_adaptive_wireless_cap_ext = aw_ce;
+                                let map = clients.lock().unwrap_or_else(|e| e.into_inner());
+                                let (all_cs, cw_cs, aw_cs) = batch_cipher_suites(
+                                    host_caps,
+                                    &map,
+                                    &cached_targets,
+                                    &cached_clean_wired_targets,
+                                    &cached_adaptive_wireless_targets,
+                                );
+                                cached_all_cipher_suite = all_cs;
+                                cached_clean_wired_cipher_suite = cw_cs;
+                                cached_adaptive_wireless_cipher_suite = aw_cs;
                             }
                         }
                         DatagramPlan::SplitPerSubframe => {
@@ -3435,6 +4405,9 @@ impl HostEngine {
                                     tx_timestamp_us,
                                     clean_wired_timestamp_offset_us + split_idx as u32,
                                 );
+                                let clean_key = active_key_pair
+                                    .as_ref()
+                                    .map(|p| p.for_suite(cached_clean_wired_cipher_suite));
                                 clean_sent |= pack_and_send(
                                     &socket,
                                     &mut datagram,
@@ -3443,7 +4416,7 @@ impl HostEngine {
                                     &dual_lossless_bundle[start..end],
                                     &[],
                                     &[],
-                                    active_key,
+                                    clean_key,
                                     &cached_clean_wired_targets,
                                     &telemetry,
                                     any_peer_has_send_errors,
@@ -3466,6 +4439,17 @@ impl HostEngine {
                                     cached_all_cap_ext = all_ce;
                                     cached_clean_wired_cap_ext = cw_ce;
                                     cached_adaptive_wireless_cap_ext = aw_ce;
+                                    let map = clients.lock().unwrap_or_else(|e| e.into_inner());
+                                    let (all_cs, cw_cs, aw_cs) = batch_cipher_suites(
+                                        host_caps,
+                                        &map,
+                                        &cached_targets,
+                                        &cached_clean_wired_targets,
+                                        &cached_adaptive_wireless_targets,
+                                    );
+                                    cached_all_cipher_suite = all_cs;
+                                    cached_clean_wired_cipher_suite = cw_cs;
+                                    cached_adaptive_wireless_cipher_suite = aw_cs;
                                 }
                                 if cached_clean_wired_targets.is_empty() {
                                     break;
@@ -3630,12 +4614,13 @@ pub mod sim_internals {
     pub const SMART_AUTO_MASTER_PROMOTE_SECS: u64 = 0;
     /// Wi-Fi automatic 24-bit Master promotion is blocked by default in SmartAuto.
     pub const SMART_AUTO_24B_BLOCK_DEFAULT: bool = true;
-    /// Clean dwell (seconds) in `<= 120‰` Opus before probing back to Lossless.
+    /// Clean dwell (seconds) in `<= 120‰` Opus before probing back to Lossless
+    /// (doubled to 30 s progressive backoff once `fast_collapses >= 1`).
     pub const SMART_AUTO_LOSSLESS_DWELL_SECS: u64 = super::SMART_AUTO_PROBE_DWELL.as_secs();
     /// Fast collapse threshold (seconds) out of Lossless into Opus.
     pub const SMART_AUTO_FAST_COLLAPSE_WINDOW_SECS: u64 =
         super::SMART_AUTO_FAST_COLLAPSE_WINDOW.as_secs();
-    /// Consecutive `< 5 s` collapses required to engage Lossless lockout.
+    /// Consecutive `< 25 s` collapses with `> 45‰` loss required to engage Lossless lockout.
     pub const SMART_AUTO_LOCKOUT_COLLAPSE_COUNT: u8 = super::SMART_AUTO_LOCKOUT_COLLAPSE_COUNT;
     /// Duration (seconds) of the Lossless lockout after repeated fast collapses.
     pub const SMART_AUTO_LOSSLESS_LOCKOUT_SECS: u64 = super::SMART_AUTO_LOSSLESS_LOCKOUT.as_secs();
@@ -3726,6 +4711,10 @@ pub mod sim_internals {
             self.0.sync_dwell(raw_loss_permille, &governor.0, now);
         }
 
+        pub fn observe_dtx_silence(&mut self, now: Instant) {
+            self.0.observe_dtx_silence(now);
+        }
+
         pub fn observe_tx_mode(
             &mut self,
             codec_mode: CodecMode,
@@ -3733,6 +4722,21 @@ pub mod sim_internals {
             now: Instant,
         ) -> bool {
             self.0.observe_tx_mode(codec_mode, worst_loss_permille, now)
+        }
+
+        pub fn observe_tx_mode_with_jitter(
+            &mut self,
+            codec_mode: CodecMode,
+            worst_loss_permille: u16,
+            jitter_forced_lossless_exit: bool,
+            now: Instant,
+        ) -> bool {
+            self.0.observe_tx_mode_with_jitter(
+                codec_mode,
+                worst_loss_permille,
+                jitter_forced_lossless_exit,
+                now,
+            )
         }
 
         #[inline]
@@ -3848,6 +4852,11 @@ pub mod sim_internals {
         pub fn allows_four_subframes(&self) -> bool {
             self.0.allows_four_subframes()
         }
+
+        #[inline]
+        pub fn is_jitter_armed(&self) -> bool {
+            self.0.is_jitter_armed()
+        }
     }
 
     #[derive(Debug, Default)]
@@ -3914,6 +4923,27 @@ pub mod sim_internals {
     ) {
         super::update_smart_auto_governor(
             raw_worst,
+            profile,
+            all_usb,
+            &mut loss_governor.0,
+            &mut probe_gate.0,
+            now,
+        );
+    }
+
+    /// Update `LossGovernor` and `SmartAutoProbeGate` together with active client p95 jitter.
+    pub fn update_smart_auto_governor_with_jitter(
+        raw_worst: u16,
+        jitter_p95_us: u16,
+        profile: QualityProfile,
+        all_usb: bool,
+        loss_governor: &mut LossGovernor,
+        probe_gate: &mut SmartAutoProbeGate,
+        now: Instant,
+    ) {
+        super::update_smart_auto_governor_with_jitter(
+            raw_worst,
+            jitter_p95_us,
             profile,
             all_usb,
             &mut loss_governor.0,
@@ -4052,6 +5082,110 @@ pub mod sim_internals {
     }
 }
 
+
+#[cfg(kani)]
+mod kani_n3_context_power {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_recommended_context_bundle_depth_bounds_and_precedence() {
+        let explicit_depth: u8 = kani::any();
+        let cinema_sync_active: bool = kani::any();
+        let all_peers_bt_a2dp: bool = kani::any();
+
+        let out =
+            recommended_context_bundle_depth(explicit_depth, cinema_sync_active, all_peers_bt_a2dp);
+
+        // Output is always a valid BundleMode depth (1, 2, or 4).
+        assert!(out == 1 || out == 2 || out == 4);
+
+        // Explicit caller override (> 1) always takes precedence (clamped to 2 | 4).
+        if explicit_depth > 1 {
+            assert_eq!(out, BundleMode::clamp_u8(explicit_depth).as_u8());
+            assert!(out == 2 || out == 4);
+        } else if cinema_sync_active {
+            assert_eq!(out, 4);
+        } else if all_peers_bt_a2dp {
+            assert_eq!(out, 2);
+        } else {
+            assert_eq!(out, 1);
+        }
+    }
+
+    #[kani::proof]
+    fn prove_recommended_context_opus_complexity_and_legacy_gate() {
+        let raw_override: u8 = kani::any();
+        let active_peer_count: usize = kani::any();
+        let parsed = OpusComplexity::try_from_u8(raw_override);
+
+        let out = recommended_context_opus_complexity(parsed, active_peer_count);
+
+        match parsed {
+            Some(tier) => assert_eq!(out, tier),
+            None if active_peer_count >= 3 => assert_eq!(out, OpusComplexity::LowPower),
+            None => assert_eq!(out, OpusComplexity::Balanced),
+        }
+
+        // Legacy-safety invariant: if target does not support CAP_SUBFRAME_BUNDLE,
+        // negotiate_subframe_bundle(host_caps, peer_caps) returns false for any host_caps.
+        let host_caps: u32 = kani::any();
+        let peer_caps: u32 = kani::any();
+        kani::assume(peer_caps & audioshare_protocol::wire::CAP_SUBFRAME_BUNDLE == 0);
+        assert!(!negotiate_subframe_bundle(host_caps, peer_caps));
+    }
+
+    #[kani::proof]
+    fn prove_bundle_loss_gate_hysteresis_and_depth_cap() {
+        let prev_tripped: bool = kani::any();
+        let loss_permille: u16 = kani::any();
+        let next_loss_permille: u16 = kani::any();
+        let explicit_depth: u8 = kani::any();
+        let cinema_sync_active: bool = kani::any();
+        let all_peers_bt_a2dp: bool = kani::any();
+
+        let next_tripped = bundle_loss_gate_step(prev_tripped, loss_permille);
+
+        // Thresholds and hysteresis band.
+        if loss_permille >= BUNDLE_LOSS_DISABLE_PERMILLE {
+            assert!(next_tripped);
+        } else if loss_permille <= BUNDLE_LOSS_REENABLE_PERMILLE {
+            assert!(!next_tripped);
+        } else {
+            // Strictly inside 16..=44: holds previous state (no oscillation).
+            assert_eq!(next_tripped, prev_tripped);
+        }
+
+        // Monotonicity at thresholds across a second step inside the hysteresis band.
+        if next_loss_permille > BUNDLE_LOSS_REENABLE_PERMILLE
+            && next_loss_permille < BUNDLE_LOSS_DISABLE_PERMILLE
+        {
+            assert_eq!(
+                bundle_loss_gate_step(next_tripped, next_loss_permille),
+                next_tripped
+            );
+        }
+
+        // Depth capping invariant: tripped => depth == 1; untripped => unchanged.
+        let target_depth =
+            recommended_context_bundle_depth(explicit_depth, cinema_sync_active, all_peers_bt_a2dp);
+        let gated_depth = apply_bundle_loss_gate(target_depth, next_tripped);
+        if next_tripped {
+            assert_eq!(gated_depth, 1);
+        } else {
+            assert_eq!(gated_depth, target_depth);
+            assert!(gated_depth == 1 || gated_depth == 2 || gated_depth == 4);
+        }
+    }
+}
+
+/// Returns true when a loopback-capture error indicates that the OS has no
+/// active playback/capture endpoint (for example, a Windows PC with no
+/// headphones, speakers, or HDMI audio monitor connected).
+pub(crate) fn is_missing_capture_endpoint_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("no windows audio output endpoint")
+        || lower.contains("no linux audio capture endpoint")
+}
 
 #[cfg(test)]
 mod tests;

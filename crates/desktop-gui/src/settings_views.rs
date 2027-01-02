@@ -352,9 +352,24 @@ impl AudioShareApp {
                 );
                 ui.label(egui::RichText::new("Pass:").size(11.5).color(p.muted_text));
                 let pass_resp = ui.add_sized(
-                    [130.0, 24.0],
-                    egui::TextEdit::singleline(&mut self.hotspot_pass),
+                    [124.0, 24.0],
+                    egui::TextEdit::singleline(&mut self.hotspot_pass)
+                        .password(!self.show_hotspot_pass),
                 );
+                let vis_lbl = if self.show_hotspot_pass { "Hide" } else { "Show" };
+                if ui.small_button(vis_lbl).clicked() {
+                    self.show_hotspot_pass = !self.show_hotspot_pass;
+                }
+                if ui
+                    .add_enabled(
+                        self.hotspot_config_dirty,
+                        egui::Button::new("Apply").small(),
+                    )
+                    .clicked()
+                    && self.apply_hotspot_input_events(false, true, true)
+                {
+                    self.show_toast("Hotspot credentials saved");
+                }
                 let changed = ssid_resp.changed() || pass_resp.changed();
                 let lost_focus = ssid_resp.lost_focus() || pass_resp.lost_focus();
                 let enter_pressed = (ssid_resp.has_focus()
@@ -563,7 +578,8 @@ impl AudioShareApp {
         let p = uw::Palette::for_mode(dark);
 
         let modal = egui::Modal::new(egui::Id::unique("studio_prefs_modal")).show(ctx, |ui| {
-            ui.set_width(480.0);
+            let max_w = (ctx.content_rect().width() - 48.0).clamp(320.0, 480.0);
+            ui.set_width(max_w);
             ui.horizontal(|ui| {
                 ui.label(
                     egui::RichText::new("Preferences & Diagnostics")
@@ -579,6 +595,8 @@ impl AudioShareApp {
             });
             ui.add_space(8.0);
 
+            let max_h = (ctx.content_rect().height() - 120.0).max(260.0);
+            egui::ScrollArea::vertical().max_height(max_h).show(ui, |ui| {
             if uw::setting_switch_row(
                 ui,
                 dark,
@@ -607,6 +625,16 @@ impl AudioShareApp {
                 &mut self.minimize_on_close,
             ) {
                 self.save_persistent_config();
+            }
+            if uw::setting_switch_row(
+                ui,
+                dark,
+                "Cinematic Media Lip-Sync (mpv / VLC)",
+                "Opt-in (off by default): unlocks Cinematic preset in Quality Engine for mpv & VLC auto lip-sync",
+                &mut self.enable_media_lipsync_server,
+            ) {
+                let enabled = self.enable_media_lipsync_server;
+                self.set_media_lipsync_server_enabled(enabled);
             }
             if uw::setting_switch_row(
                 ui,
@@ -686,7 +714,9 @@ impl AudioShareApp {
                                 let stream_active = self.any_stream_active();
                                 let start_in_flight = self.phone_mic_task_in_flight
                                     || self.hotspot_task_in_flight
-                                    || self.app_route_task_in_flight;
+                                    || self.app_route_task_in_flight
+                                    || self.firewall_task_in_flight
+                                    || self.snapshot_export_in_flight;
                                 let btn = ui
                                     .add_enabled(
                                         !busy && !stream_active && !start_in_flight,
@@ -808,6 +838,7 @@ impl AudioShareApp {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 }
+            });
             });
         });
 

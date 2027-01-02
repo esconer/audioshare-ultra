@@ -16,7 +16,7 @@ use audioshare_host_engine::sim_internals::{
     datagram_fits, dtx_heartbeat_due, encode_fec_subframe, encode_lossless_pcm24_subframe,
     encode_lossless_subframe, encode_vbr_subframe, is_subframe_audio_active,
     opus_red_strides_for_link_with_bt, pack_fec_history, plan_datagram_with_fec, select_tx_profile,
-    split_packet_fec, update_smart_auto_governor, warm_opus_lookahead, BtCoex10msGate, CleanLinkPromoter, CodecMode, DatagramPlan, HighLossWindowGate,
+    split_packet_fec, update_smart_auto_governor_with_jitter, warm_opus_lookahead, BtCoex10msGate, CleanLinkPromoter, CodecMode, DatagramPlan, HighLossWindowGate,
     LossGovernor, NoiseShapedQuantizer, OpusRedHistory, OpusStreamEncoder, QualityProfile,
     SmartAutoProbeGate, ADPCM_FEC_BYTES, MAX_LOSSLESS_PCM24_BYTES, MAX_LOSSLESS_SUBFRAME_BYTES,
     OPUS_WARM_IDLE_COOLDOWN, SMART_AUTO_OPUS_FLOOR_KBPS, SMART_DTX_SILENT_SUBFRAMES, TAG_OPUS_RED,
@@ -1595,30 +1595,52 @@ impl HostTxState {
         is_usb: bool,
         bt_active: bool,
         now: Instant,
-    ) -> (ActiveTxCodec, usize) {
+    ) -> (ActiveTxCodec, usize, bool) {
         let profile = config.codec.as_profile();
         let selected_kbps = match config.codec {
             CodecChoice::Vbr(k) | CodecChoice::OpusRld(k) => k,
             _ => 320,
         };
         let bt_coex_10ms_active = if profile == QualityProfile::SmartAuto && !is_usb {
-            self.bt_coex_10ms_gate
-                .update(bt_active, self.loss_governor.value(), now)
+            self.bt_coex_10ms_gate.update_with_dtx(
+                bt_active,
+                self.loss_governor.value(),
+                self.smart_dtx_active,
+                now,
+            )
         } else {
             self.bt_coex_10ms_gate.reset();
             false
         };
+        let raw_gaming_lock =
+            config.stream_preset.enables_gaming_lock() || (config.subframes_per_pkt == 1 && is_usb);
         let (mut base_mode, mut cand_sf, mut cand_kbps) = select_tx_profile(
             profile,
             config.subframes_per_pkt,
             selected_kbps,
             self.loss_governor.value(),
-            config.subframes_per_pkt == 1 && is_usb,
+            raw_gaming_lock,
             bt_active,
             !is_usb,
             is_usb,
         );
         if bt_coex_10ms_active && cand_sf < 4 {
+            base_mode = CodecMode::CompressedLowDelay;
+            cand_sf = 4;
+            cand_kbps = selected_kbps.clamp(SMART_AUTO_OPUS_FLOOR_KBPS, 224);
+        }
+        let jitter_forced_lossless_exit = profile == QualityProfile::SmartAuto
+            && !is_usb
+            && !(raw_gaming_lock && !bt_active)
+            && !bt_active
+            && self.high_loss_gate.is_jitter_armed()
+            && cand_sf < 4;
+        if profile == QualityProfile::SmartAuto
+            && !is_usb
+            && !(raw_gaming_lock && !bt_active)
+            && self.high_loss_gate.is_jitter_armed()
+            && cand_sf < 4
+        {
             base_mode = CodecMode::CompressedLowDelay;
             cand_sf = 4;
             cand_kbps = selected_kbps.clamp(SMART_AUTO_OPUS_FLOOR_KBPS, 224);
@@ -1657,7 +1679,7 @@ impl HostTxState {
                 _ => ActiveTxCodec::OpusRld(cand_kbps),
             },
         };
-        (codec, cand_sf.clamp(1, 4))
+        (codec, cand_sf.clamp(1, 4), jitter_forced_lossless_exit)
     }
 }
 
@@ -1679,7 +1701,7 @@ pub(crate) struct ClientRxState {
     limiter: TruePeakLimiter,
     rx_ts_offset_us: u32,
     last_rx_packet_ms: Option<f64>,
-    gaming_mode_hard_lock: bool,
+    pub(crate) gaming_mode_hard_lock: bool,
     ring_underruns: u32,
     dither_rng: u32,
 }
@@ -2102,7 +2124,7 @@ pub(crate) fn refill_rx_fifo(
         base_target,
         base_fifo_subframes,
         now,
-        false,
+        true,
     );
     let _ = rx.core.maybe_become_prebuffer_ready(
         hal_burst_sf,
@@ -2135,10 +2157,11 @@ pub(crate) fn refill_rx_fifo(
             .saturating_sub(rx.core.burst_fifo.available_samples())
             >= plan.one_subframe_samples + 32
     {
+        let plc_pace_min = audioshare_client_engine::plc_pace_min_for_link(rx.core.usb_link);
         let plc_pace_ok = rx
             .core
             .last_plc_emit
-            .map(|prev| now.saturating_duration_since(prev) >= Duration::from_micros(2_500))
+            .map(|prev| now.saturating_duration_since(prev) >= plc_pace_min)
             .unwrap_or(true);
         let outcome = rx.core.pop_and_decode_subframe(
             &plan,
@@ -2447,6 +2470,7 @@ pub fn run_sim(config: &SimConfig) -> SimOutcome {
     let mut net = NetworkChannel::new(config.transport, bt_active);
     let mut rx = ClientRxState::new(config.out_rate_hz, target_buffer_subframes, bt_active, t0);
     rx.gaming_mode_hard_lock = config.stream_preset.enables_gaming_lock();
+    rx.core.gaming_lock = rx.gaming_mode_hard_lock;
     if config.tx_timestamp_offset_us != 0 {
         // Offset RX by -1.5 s relative to TX so TX and RX wrap u32::MAX at distinct times.
         rx.rx_ts_offset_us = config.tx_timestamp_offset_us.wrapping_sub(1_500_000);
@@ -2597,7 +2621,9 @@ pub fn run_sim(config: &SimConfig) -> SimOutcome {
                     host.feedback_permille = 0;
                     host.true_loss_permille = 0;
                     host.late_drop_permille = 0;
-                    update_smart_auto_governor(
+                    host.jitter_p95_us = 0;
+                    update_smart_auto_governor_with_jitter(
+                        0,
                         0,
                         config.codec.as_profile(),
                         is_usb,
@@ -2609,7 +2635,7 @@ pub fn run_sim(config: &SimConfig) -> SimOutcome {
                 }
             }
 
-            let (active_tx_codec, subframes_per_pkt) =
+            let (active_tx_codec, subframes_per_pkt, jitter_forced_lossless_exit) =
                 if let Some(toggle_ms) = config.forced_codec_toggle_ms {
                     let phase = ((t_ms / toggle_ms.max(25.0)).floor() as u64) % 2;
                     let codec = if phase == 0 {
@@ -2617,7 +2643,7 @@ pub fn run_sim(config: &SimConfig) -> SimOutcome {
                     } else {
                         ActiveTxCodec::OpusRld(192)
                     };
-                    (codec, config.subframes_per_pkt.max(1) as usize)
+                    (codec, config.subframes_per_pkt.max(1) as usize, false)
                 } else {
                     host.resolve_tx_codec(config, is_usb, bt_active, now)
                 };
@@ -2643,9 +2669,10 @@ pub fn run_sim(config: &SimConfig) -> SimOutcome {
                 }
                 if can_send {
                     if config.codec == CodecChoice::SmartAuto && !is_usb {
-                        let tripped_lockout = host.probe_gate.observe_tx_mode(
+                        let tripped_lockout = host.probe_gate.observe_tx_mode_with_jitter(
                             active_tx_codec.wire_mode(),
                             host.loss_governor.value(),
+                            jitter_forced_lossless_exit,
                             now,
                         );
                         if tripped_lockout && !host.was_locked_out {
@@ -3188,16 +3215,21 @@ pub fn run_sim(config: &SimConfig) -> SimOutcome {
             host.jitter_p95_us = fb.jitter_p95_us;
             host.owd_gradient_ms_x10 = fb.owd_gradient_ms_x10;
             host.last_feedback_rx_ms = t_ms;
-            update_smart_auto_governor(
+            update_smart_auto_governor_with_jitter(
                 effective_loss,
+                host.jitter_p95_us,
                 config.codec.as_profile(),
                 is_usb,
                 &mut host.loss_governor,
                 &mut host.probe_gate,
                 now,
             );
-            host.high_loss_gate
-                .observe(effective_loss, host.loss_governor.value(), now);
+            host.high_loss_gate.observe_with_jitter(
+                effective_loss,
+                host.loss_governor.value(),
+                host.jitter_p95_us,
+                now,
+            );
             host.high_loss_gate.sync_governor(host.loss_governor.value());
         }
 

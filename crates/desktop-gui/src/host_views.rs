@@ -21,10 +21,12 @@ use super::state::{
     should_show_windows_bt_sync_card,
 };
 use super::state::{
-    format_client_v3_telemetry, format_host_hardware_delay_banner,
+    format_host_hardware_delay_banner,
     format_host_rejected_handshake_banner, format_legacy_v2_mismatch_banner,
+    format_no_audio_output_banner, format_os_output_muted_banner,
     format_phone_mic_auth_banner, format_web_listener_client_count,
-    is_sonar_probe_ready, should_recommend_group_sync, should_show_ap_isolation_hint, ActiveModal,
+    is_sonar_probe_ready, should_recommend_group_sync, should_show_ap_isolation_hint,
+    should_show_no_audio_output_banner, should_show_os_output_muted_banner, ActiveModal,
     WorkspaceTab, DEFAULT_GROUP_SYNC_TRIM_MS,
 };
 use super::ui_widgets as uw;
@@ -385,10 +387,55 @@ impl AudioShareApp {
             }
         }
 
-        // Windows Firewall & Virtual Speaker banners
+        // Closeable No-Audio-Output & PC-Muted banners
+        let (capture_endpoint_missing, os_output_muted, host_vu_peak) = self
+            .host_engine
+            .as_ref()
+            .map(|h| {
+                (
+                    h.telemetry.capture_endpoint_missing.load(Ordering::Relaxed),
+                    h.telemetry.os_output_muted.load(Ordering::Relaxed),
+                    h.telemetry.host_vu_peak_pct.load(Ordering::Relaxed),
+                )
+            })
+            .unwrap_or((false, false, 0));
+        let host_live = self.host_engine.is_some();
+        if !capture_endpoint_missing {
+            self.no_audio_output_banner_dismissed = false;
+        }
+        if !os_output_muted {
+            self.os_output_muted_banner_dismissed = false;
+        }
+        if should_show_no_audio_output_banner(
+            host_live,
+            self.use_test_tone,
+            capture_endpoint_missing,
+            self.no_audio_output_banner_dismissed,
+        ) {
+            ui.add_space(6.0);
+            let msg = format_no_audio_output_banner(cfg!(target_os = "windows"));
+            if uw::dismissible_warning_banner(ui, dark, msg) {
+                self.no_audio_output_banner_dismissed = true;
+            }
+        } else if should_show_os_output_muted_banner(
+            host_live,
+            self.use_test_tone,
+            capture_endpoint_missing,
+            os_output_muted,
+            host_vu_peak,
+            self.os_output_muted_banner_dismissed,
+        ) {
+            ui.add_space(6.0);
+            let msg = format_os_output_muted_banner(cfg!(target_os = "windows"));
+            if uw::dismissible_warning_banner(ui, dark, msg) {
+                self.os_output_muted_banner_dismissed = true;
+            }
+        }
+
+        // Windows Firewall banner (closeable with ×)
         #[cfg(target_os = "windows")]
         {
-            if !self.windows_firewall_ok {
+            if !self.windows_firewall_ok && !self.firewall_banner_dismissed {
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     uw::status_pill(
@@ -408,6 +455,13 @@ impl AudioShareApp {
                     {
                         let ctx = ui.ctx().clone();
                         self.dispatch_open_firewall(&ctx);
+                    }
+                    if ui
+                        .small_button("×")
+                        .on_hover_text("Dismiss firewall warning")
+                        .clicked()
+                    {
+                        self.firewall_banner_dismissed = true;
                     }
                 });
             }
@@ -850,6 +904,16 @@ impl AudioShareApp {
                 if uw::setting_switch_row(
                     ui,
                     dark,
+                    "Cinematic Media Lip-Sync (mpv / VLC)",
+                    "Opt-in (off by default): unlocks Cinematic preset in Quality Engine for mpv & VLC auto lip-sync",
+                    &mut self.enable_media_lipsync_server,
+                ) {
+                    let enabled = self.enable_media_lipsync_server;
+                    self.set_media_lipsync_server_enabled(enabled);
+                }
+                if uw::setting_switch_row(
+                    ui,
+                    dark,
                     "Multi-Room Group Sync",
                     "Add shared jitter alignment window so multiple phones stay phase-locked",
                     &mut self.enable_group_sync,
@@ -927,6 +991,15 @@ impl AudioShareApp {
                         p.ok_fg
                     },
                 );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button(egui::RichText::new("+ Pair Phone").color(p.sig_cyan))
+                        .on_hover_text("Open Quick Pair QR code to add a phone")
+                        .clicked()
+                    {
+                        self.open_exclusive_modal(ActiveModal::Qr);
+                    }
+                });
             });
             ui.add_space(4.0);
 
@@ -963,7 +1036,7 @@ impl AudioShareApp {
                                 } else {
                                     egui::Color32::from_rgb(239, 68, 68)
                                 };
-                                let badge = if c.is_usb { "USB" } else { "Wi-Fi" };
+                                let badge = client_transport_badge(c.is_usb, c.addr.ip());
                                 let badge_bg = uw::with_alpha(p.sig_cyan, 30);
                                 let m_lbl = if c.muted { "M · MUTED" } else { "M" };
                                 let tight_strip = ui.available_width() < 360.0;
@@ -1070,22 +1143,44 @@ impl AudioShareApp {
                                     });
                                 }
                                 ui.add_space(3.0);
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "Loss {:.1}% · BT {} ms · {}",
-                                        f32::from(c.fec_rate_permille) / 10.0,
-                                        c.bluetooth_delay_ms,
-                                        format_client_v3_telemetry(
-                                            c.true_loss_permille,
-                                            c.late_drop_permille,
-                                            c.jitter_p95_us,
-                                            c.owd_gradient_ms_x10,
-                                        )
-                                    ))
-                                    .size(10.5)
-                                    .monospace()
-                                    .color(p.muted_text),
-                                );
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    let loss_pct = f32::from(c.fec_rate_permille) / 10.0;
+                                    let (loss_bg, loss_fg) = if eff_loss < 10 {
+                                        (p.ok_bg, p.ok_fg)
+                                    } else if eff_loss < 50 {
+                                        (p.warn_bg, p.warn_fg)
+                                    } else {
+                                        (uw::with_alpha(p.danger, 34), p.danger)
+                                    };
+                                    uw::micro_badge(ui, &format!("Loss {loss_pct:.1}%"), loss_bg, loss_fg);
+                                    if c.bluetooth_delay_ms > 0 {
+                                        uw::micro_badge(
+                                            ui,
+                                            &format!("BT {}ms", c.bluetooth_delay_ms),
+                                            p.warn_bg,
+                                            p.warn_fg,
+                                        );
+                                    }
+                                    let jit_ms = f32::from(c.jitter_p95_us) / 1000.0;
+                                    let (j_bg, j_fg) = if jit_ms < 8.0 {
+                                        (p.ok_bg, p.ok_fg)
+                                    } else {
+                                        (p.warn_bg, p.warn_fg)
+                                    };
+                                    uw::micro_badge(ui, &format!("Jit p95 {jit_ms:.1}ms"), j_bg, j_fg);
+                                    uw::micro_badge(
+                                        ui,
+                                        &format!(
+                                            "True {:.1}% • Late {:.1}% • OWD {:+.1}ms",
+                                            f32::from(c.true_loss_permille) / 10.0,
+                                            f32::from(c.late_drop_permille) / 10.0,
+                                            f32::from(c.owd_gradient_ms_x10) / 10.0,
+                                        ),
+                                        p.ctrl_fill,
+                                        p.muted_text,
+                                    );
+                                });
                             });
                     });
                     ui.add_space(4.0);
@@ -1547,38 +1642,89 @@ impl AudioShareApp {
             ui.add_space(8.0);
             ui.separator();
 
-            // Voice Processing (RNNoise Denoiser) & Push-To-Talk (PTT) Gate
-            if uw::setting_switch_row(
-                ui,
-                dark,
-                "RNNoise AI Voice Denoiser",
-                "Suppress fan, keyboard, and room noise on inbound Phone Mic audio",
-                &mut self.phone_rx_rnnoise,
-            ) {
+            // Compact 1-line Mic Pickup selector (Auto | Close | Far | Raw) in VirtualMicForCalls mode.
+            // Advanced controls (Noise Gate slider, RNNoise, PTT switch) live inside the collapsible drawer below.
+            if self.phone_rx_mode == PhoneRxRoutingMode::VirtualMicForCalls {
+                // Pull any verified Phone -> PC mic config changes so Desktop GUI stays in sync.
                 if let Some(ref mic) = self.phone_mic_receiver {
-                    mic.set_rnnoise_enabled(self.phone_rx_rnnoise);
+                    let gen = mic.remote_config_gen();
+                    if gen != self.phone_rx_last_remote_cfg_gen {
+                        self.phone_rx_last_remote_cfg_gen = gen;
+                        self.phone_rx_pickup_mode = mic.pickup_mode();
+                        self.phone_rx_gate_threshold_db = mic.gate_threshold_db();
+                        self.phone_rx_rnnoise = mic.is_rnnoise_enabled();
+                        self.save_persistent_config();
+                    }
                 }
-                self.save_persistent_config();
-            }
-            if uw::setting_switch_row(
-                ui,
-                dark,
-                "Push-To-Talk (PTT) Gate",
-                "Mute inbound Phone Mic until the Hold-to-Talk button is pressed",
-                &mut self.phone_rx_ptt_mode,
-            ) {
-                if !self.phone_rx_ptt_mode {
-                    self.phone_rx_ptt_active = false;
-                }
-                if let Some(ref mic) = self.phone_mic_receiver {
-                    mic.set_ptt_mode(self.phone_rx_ptt_mode);
-                    mic.set_ptt_active(self.phone_rx_ptt_active);
-                }
-                self.save_persistent_config();
-            }
-            if self.phone_rx_ptt_mode {
+                use audioshare_host_engine::virtual_mic::MicPickupMode;
                 ui.add_space(4.0);
+                let mut mode_changed = false;
                 ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new("Pickup")
+                            .size(12.0)
+                            .strong()
+                            .color(p.ink_primary),
+                    );
+                    ui.add_space(4.0);
+                    for (candidate, short_label, tip) in [
+                        (
+                            MicPickupMode::Auto,
+                            "Auto",
+                            "Adapts gate to room noise floor (+8 dB) with gentle speech-only AGC (+12 dB max, 0 ms latency)",
+                        ),
+                        (
+                            MicPickupMode::Close,
+                            "Close",
+                            "Strict desk gate to block nearby voices; adjust Noise Gate threshold in Advanced",
+                        ),
+                        (
+                            MicPickupMode::Far,
+                            "Far",
+                            "Relaxed -62 dBFS gate + gentle speech-only AGC (+15 dB max) for leaning back 1-2m",
+                        ),
+                        (
+                            MicPickupMode::Raw,
+                            "Raw",
+                            "Gate & AGC bypassed (80 Hz rumble filter only) for Discord/OBS chains",
+                        ),
+                    ] {
+                        let selected = self.phone_rx_pickup_mode == candidate;
+                        let sel_fg = if dark { p.ok_fg } else { p.ink_primary };
+                        let btn = egui::Button::new(
+                            egui::RichText::new(short_label)
+                                .size(11.5)
+                                .color(if selected { sel_fg } else { p.ink_meta }),
+                        )
+                        .fill(if selected { p.ok_bg } else { p.ctrl_fill })
+                        .stroke(if selected {
+                            egui::Stroke::new(1.0, p.ok_fg)
+                        } else {
+                            egui::Stroke::NONE
+                        });
+                        if ui.add(btn).on_hover_text(tip).clicked() && !selected {
+                            self.phone_rx_pickup_mode = candidate;
+                            mode_changed = true;
+                        }
+                    }
+                });
+                if mode_changed {
+                    if let Some(ref mic) = self.phone_mic_receiver {
+                        mic.set_pickup_mode(self.phone_rx_pickup_mode);
+                    }
+                    self.save_persistent_config();
+                }
+            }
+
+            // Keep Hold-to-Talk directly reachable on the main card whenever PTT is armed.
+            if self.phone_rx_ptt_mode {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    let ptt_fg = if self.phone_rx_ptt_active {
+                        if dark { p.ok_fg } else { p.ink_primary }
+                    } else {
+                        p.ink_primary
+                    };
                     let ptt_btn = egui::Button::new(
                         egui::RichText::new(if self.phone_rx_ptt_active {
                             "PTT LIVE — Release to Mute"
@@ -1587,16 +1733,17 @@ impl AudioShareApp {
                         })
                         .size(12.0)
                         .strong()
-                        .color(if self.phone_rx_ptt_active {
-                            p.ok_fg
-                        } else {
-                            p.ink_primary
-                        }),
+                        .color(ptt_fg),
                     )
                     .fill(if self.phone_rx_ptt_active {
                         p.ok_bg
                     } else {
                         p.ctrl_fill
+                    })
+                    .stroke(if self.phone_rx_ptt_active {
+                        egui::Stroke::new(1.0, p.ok_fg)
+                    } else {
+                        egui::Stroke::NONE
                     });
                     let resp = ui.add_enabled(phone_live, ptt_btn);
                     let next_active = phone_live && resp.is_pointer_button_down_on();
@@ -1614,6 +1761,197 @@ impl AudioShareApp {
                         );
                     }
                 });
+            }
+
+            // Collapsible Advanced Mic drawer (closed by default) with live status summary
+            ui.add_space(6.0);
+            {
+                use audioshare_host_engine::virtual_mic::{
+                    MicPickupMode, MIC_GATE_THRESHOLD_DEFAULT_DB, MIC_GATE_THRESHOLD_MAX_DB, MIC_GATE_THRESHOLD_MIN_DB,
+                    MIC_INPUT_GAIN_MAX_DB, MIC_INPUT_GAIN_MIN_DB,
+                };
+                let is_virtual_mic = self.phone_rx_mode == PhoneRxRoutingMode::VirtualMicForCalls;
+                let mut summary_parts: Vec<String> = Vec::with_capacity(5);
+                if self.phone_rx_rnnoise {
+                    summary_parts.push("RNNoise".to_string());
+                }
+                if is_virtual_mic && self.phone_rx_input_gain_db > 0 {
+                    summary_parts.push(format!("Boost +{} dB", self.phone_rx_input_gain_db));
+                }
+                if is_virtual_mic && self.phone_rx_speaker_bleed_ducking {
+                    summary_parts.push("Bleed Duck".to_string());
+                }
+                if is_virtual_mic && self.phone_rx_pickup_mode == MicPickupMode::Close {
+                    summary_parts.push(format!("Gate {} dB", self.phone_rx_gate_threshold_db));
+                }
+                if self.phone_rx_ptt_mode {
+                    summary_parts.push("PTT".to_string());
+                }
+                let summary_text = if summary_parts.is_empty() {
+                    "Default".to_string()
+                } else {
+                    summary_parts.join(" · ")
+                };
+
+                let arrow = if self.phone_rx_advanced_open { "▾" } else { "▸" };
+                ui.horizontal(|ui| {
+                    let toggle_btn = egui::Button::new(
+                        egui::RichText::new(format!("{arrow} Advanced Mic Processing"))
+                            .size(11.5)
+                            .strong()
+                            .color(p.muted_text),
+                    )
+                    .frame(false);
+                    if ui.add(toggle_btn).clicked() {
+                        self.phone_rx_advanced_open = !self.phone_rx_advanced_open;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        uw::status_pill(ui, &summary_text, p.ctrl_fill, p.ink_meta);
+                    });
+                });
+
+                if self.phone_rx_advanced_open {
+                    ui.add_space(6.0);
+                    egui::Frame::new()
+                        .fill(p.bg_deck)
+                        .stroke(egui::Stroke::new(1.0, p.card_stroke))
+                        .corner_radius(egui::CornerRadius::same(7))
+                        .inner_margin(egui::Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            if is_virtual_mic {
+                                let mode_hint = match self.phone_rx_pickup_mode {
+                                    MicPickupMode::Auto => {
+                                        "Auto: adapts gate to room noise floor (+8 dB) with gentle speech-only AGC (+12 dB max, 0 ms latency)."
+                                    }
+                                    MicPickupMode::Close => {
+                                        "Close: strict desk gate to block nearby voices; tune threshold below."
+                                    }
+                                    MicPickupMode::Far => {
+                                        "Far: relaxed -62 dBFS gate + speech-only AGC (+15 dB max) for leaning back 1-2m."
+                                    }
+                                    MicPickupMode::Raw => {
+                                        "Raw: gate & AGC bypassed (80 Hz rumble filter only) for Discord/OBS chains."
+                                    }
+                                };
+                                ui.label(egui::RichText::new(mode_hint).size(11.0).color(p.ink_meta));
+                                ui.add_space(6.0);
+                                let mut boost = self.phone_rx_input_gain_db as i32;
+                                let boost_slider = egui::Slider::new(
+                                    &mut boost,
+                                    (MIC_INPUT_GAIN_MIN_DB as i32)
+                                        ..=(MIC_INPUT_GAIN_MAX_DB as i32),
+                                )
+                                .prefix("+")
+                                .suffix(" dB")
+                                .text("Input Boost");
+                                let boost_resp = ui
+                                    .add(boost_slider)
+                                    .on_hover_text("Pre-RNNoise gain for quiet Android mics (0 = bypass). Lifts speech above the denoiser floor without clipping.");
+                                if boost_resp.double_clicked() {
+                                    self.phone_rx_input_gain_db = 0;
+                                    if let Some(ref mic) = self.phone_mic_receiver {
+                                        mic.set_input_gain_db(0);
+                                    }
+                                    self.save_persistent_config();
+                                } else if boost_resp.changed() {
+                                    self.phone_rx_input_gain_db = boost.clamp(
+                                        MIC_INPUT_GAIN_MIN_DB as i32,
+                                        MIC_INPUT_GAIN_MAX_DB as i32,
+                                    ) as i8;
+                                    if let Some(ref mic) = self.phone_mic_receiver {
+                                        mic.set_input_gain_db(self.phone_rx_input_gain_db);
+                                    }
+                                }
+                                if boost_resp.drag_stopped()
+                                    || (boost_resp.changed() && !boost_resp.dragged())
+                                {
+                                    self.save_persistent_config();
+                                }
+                                if self.phone_rx_pickup_mode == MicPickupMode::Close {
+                                    ui.add_space(6.0);
+                                    let mut thresh = self.phone_rx_gate_threshold_db as i32;
+                                    let slider = egui::Slider::new(
+                                        &mut thresh,
+                                        (MIC_GATE_THRESHOLD_MIN_DB as i32)
+                                            ..=(MIC_GATE_THRESHOLD_MAX_DB as i32),
+                                    )
+                                    .suffix(" dBFS")
+                                    .text("Noise Gate");
+                                    let resp = ui.add(slider);
+                                    if resp.double_clicked() {
+                                        self.phone_rx_gate_threshold_db =
+                                            MIC_GATE_THRESHOLD_DEFAULT_DB;
+                                        if let Some(ref mic) = self.phone_mic_receiver {
+                                            mic.set_gate_threshold_db(
+                                                MIC_GATE_THRESHOLD_DEFAULT_DB,
+                                            );
+                                        }
+                                        self.save_persistent_config();
+                                    } else if resp.changed() {
+                                        self.phone_rx_gate_threshold_db = thresh.clamp(
+                                            MIC_GATE_THRESHOLD_MIN_DB as i32,
+                                            MIC_GATE_THRESHOLD_MAX_DB as i32,
+                                        ) as i8;
+                                        if let Some(ref mic) = self.phone_mic_receiver {
+                                            mic.set_gate_threshold_db(
+                                                self.phone_rx_gate_threshold_db,
+                                            );
+                                        }
+                                    }
+                                    if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
+                                        self.save_persistent_config();
+                                    }
+                                }
+                                ui.add_space(6.0);
+                                ui.separator();
+                            }
+
+                            if uw::setting_switch_row(
+                                ui,
+                                dark,
+                                "RNNoise AI Voice Denoiser",
+                                "Suppress fan, keyboard, and room noise on inbound Phone Mic audio",
+                                &mut self.phone_rx_rnnoise,
+                            ) {
+                                if let Some(ref mic) = self.phone_mic_receiver {
+                                    mic.set_rnnoise_enabled(self.phone_rx_rnnoise);
+                                }
+                                self.save_persistent_config();
+                            }
+                            if is_virtual_mic
+                                && uw::setting_switch_row(
+                                    ui,
+                                    dark,
+                                    "Speaker-Bleed Ducking",
+                                    "Gently duck PC speaker bleed picked up by the Phone Mic during speech pauses",
+                                    &mut self.phone_rx_speaker_bleed_ducking,
+                                )
+                            {
+                                if let Some(ref mic) = self.phone_mic_receiver {
+                                    mic.set_speaker_bleed_ducking(
+                                        self.phone_rx_speaker_bleed_ducking,
+                                    );
+                                }
+                                self.save_persistent_config();
+                            }
+                            if uw::setting_switch_row(
+                                ui,
+                                dark,
+                                "Push-To-Talk (PTT) Gate",
+                                "Mute inbound Phone Mic until the Hold-to-Talk button is pressed",
+                                &mut self.phone_rx_ptt_mode,
+                            ) {
+                                if !self.phone_rx_ptt_mode {
+                                    self.phone_rx_ptt_active = false;
+                                }
+                                if let Some(ref mic) = self.phone_mic_receiver {
+                                    mic.set_ptt_mode(self.phone_rx_ptt_mode);
+                                    mic.set_ptt_active(self.phone_rx_ptt_active);
+                                }
+                                self.save_persistent_config();
+                            }
+                        });
+                }
             }
 
             ui.add_space(8.0);
@@ -1730,5 +2068,15 @@ impl AudioShareApp {
                 ui.add_space(4.0);
                 ui.label(egui::RichText::new(desc).size(11.5).color(p.muted_text));
             });
+    }
+}
+
+pub(crate) fn client_transport_badge(is_usb: bool, ip: std::net::IpAddr) -> &'static str {
+    if !is_usb {
+        "Wi-Fi"
+    } else if ip.to_canonical().is_loopback() {
+        "USB · ADB"
+    } else {
+        "USB · Tether"
     }
 }

@@ -30,7 +30,7 @@ as-ultra host [OPTIONS]
 | Flag | Value / Default | Description |
 | --- | --- | --- |
 | `--test-tone` | flag | Emit a built-in test tone instead of live system audio capture |
-| `--usb` | flag | Optimize host framing for wired USB ADB or USB Tethering (`1 sf` / `2.5 ms` fast path) |
+| `--usb` | flag | Optimize host framing for wired USB ADB or USB Tethering (`subframes_per_packet = 1` / `2.5 ms` fast path; also set automatically by `--preset gaming`) |
 | `--vbr` | flag | Use the zero-lookahead pure-Rust VBR fallback instead of Opus RLD |
 | `--virtual-speaker` | flag | Route system audio through the virtual speaker sink |
 | `--pin <PIN>` | repeatable | Encrypt the session with ChaCha20-Poly1305 AEAD using the given pairing PIN |
@@ -107,7 +107,7 @@ as-ultra soak --seconds 30 --opus --json
 | Flag | Default / Range | Description |
 | --- | --- | --- |
 | `--seconds <N>` | `60` (`>= 1`) | Simulated duration in seconds |
-| `--drift-ppm <PPM>` | `-200` | Simulated clock drift in parts per million (negative values allowed) |
+| `--drift-ppm <PPM>` | `-200` (`-500000..=500000`) | Simulated clock drift in parts per million (negative values allowed) |
 | `--loss-pct <PCT>` | `3` (`0..=100`) | Simulated packet loss percentage |
 | `--opus` | flag | Use Opus RLD codec instead of LPC+FEC |
 | `--json` | flag | Emit machine-readable JSON on `stdout` |
@@ -144,9 +144,12 @@ as-ultra sonar --delay-ms 42.5 --pings 7 --json
 
 ---
 
-## 5. Live Telemetry Counters (`--latency-debug`)
+## 5. Live Telemetry Counters (`--latency-debug` & `AUDIOSHARE_LATENCY_DEBUG`)
 
-Key telemetry counters across the CLI HUD / `--latency-debug` output and Desktop/Android Telemetry views:
+Pass `--latency-debug` (alias `--debug`) to `as-ultra host` or `as-ultra client`, or set `AUDIOSHARE_LATENCY_DEBUG=1` (or `true`) in the environment to print per-component latency and drift telemetry:
+
+- **CLI `--latency-debug` output:** Prints live latency breakdown (`rtt_ms`, `jitter_ms`, `target_buffer_ms`, `codec_ms`, `hw_output_ms`, total estimated latency) and drift/loss counters directly to the terminal.
+- **Desktop GUI & Android Telemetry counters** (also surfaced in `ASULCTR3` feedback and CSV traces):
 
 - **`true_loss` (`true_loss_permille`) / `fec_healed` / `plc_extrapolated_frames`:** `true_loss` is measured in **2.5 ms subframe ticks** (`plc / (primary + fec)`), not raw wire-packet loss—so a single 100–140 ms radio blackout produces a much higher `true_loss` percentage than the wire-packet loss rate. `fec_healed` counts slots recovered by LPC-FEC / Opus RED; `plc_extrapolated_frames` counts slots requiring Packet Loss Concealment (PLC).
 - **`jitter_p95` vs. `network_jitter_ms` / `target_buffer_ms`:** Host-side `jitter_p95` is the **95th-percentile** arrival jitter (captures burst spikes), whereas client-side `network_jitter_ms` is the smoothed **EWMA** arrival jitter. `target_buffer_ms` is the active `ZeroJitterSequencer` playhead cushion.
@@ -156,15 +159,36 @@ Key telemetry counters across the CLI HUD / `--latency-debug` output and Desktop
 
 ---
 
-## 6. Workspace Test & Formal Verification Commands
+## 6. `sim_probe` Regression Harness Flags
 
-The workspace contains **`1,126` tests** (`1,106` default + `20` `#[ignore]`: `18` codec microbenches in `audioshare-protocol` + `2` long stress simulations in `audioshare-sim-tests`) plus **`11` `#[cfg(kani)]` formal verification harnesses** in `audioshare-protocol`:
+`sim_probe` (`crates/sim-tests/src/bin/sim_probe.rs`) runs a 29-preset deterministic Wi-Fi / Bluetooth / USB impairment matrix:
 
 ```bash
-# Run all 1,106 default workspace tests
+# List all 29 built-in scenarios, valid transports, codecs, and signals
+cargo run --release -p audioshare-sim-tests --bin sim_probe -- --list
+
+# Run a single scenario and emit a machine-readable CSV summary row
+cargo run --release -p audioshare-sim-tests --bin sim_probe -- --scenario wifi_loss_30pct --csv
+
+# Run a single scenario with custom codec, signal, transport, event log, and WAV dump directory
+cargo run --release -p audioshare-sim-tests --bin sim_probe -- \
+  --preset wifi_loss_30pct --codec smart_auto --signal music_like \
+  --transport wifi_harsh --secs 20 --events --dump-wav /tmp/probe_wavs
+```
+
+Common flags: `--list`, `--preset <ID>` / `--scenario <ID>`, `--codec <MODE>`, `--signal <TYPE>`, `--transport <MODE>` (e.g. `wifi_clean`, `wifi_moderate`, `wifi_harsh`, `wifi_bt_a2dp_coex_torture`, `usb_clean`, `usb_coalesce_stall` — run `--list` for all 31 transports), `--bt-coex`, `--secs <N>`, `--events`, `--dump-wav <DIR>` (writes `ref.wav`, `out.wav`, `diff.wav` into `<DIR>`), `--csv` (single CSV summary row). Running `sim_probe` with no arguments prints help.
+
+---
+
+## 7. Workspace Test & Formal Verification Commands
+
+The workspace contains **`1,404` tests** (`1,381` default + `23` `#[ignore]`: `20` microbenches in `audioshare-protocol`, `1` microbench in `audioshare-client-engine`, and `2` long stress simulations in `audioshare-sim-tests`) plus **`86` `#[cfg(kani)]` formal verification harnesses** (`41` in `protocol`, `20` in `host-engine`, `23` in `client-engine`, `2` in `android-jni`):
+
+```bash
+# Run all 1,381 default workspace tests
 cargo test --workspace
 
-# Run all 15 sim-test integration suites + unit tests + 2 long #[ignore] stress sims (120 crate tests)
+# Run all 21 sim-test integration suites + unit tests + 2 long #[ignore] stress sims (135 crate tests)
 cargo test -p audioshare-sim-tests -- --include-ignored
 
 # Run the 23 release-blocking CI quality gates
@@ -173,11 +197,14 @@ cargo test -p audioshare-sim-tests --test ci_quality_gate
 # Run strict clippy across all targets (0 warnings)
 cargo clippy --workspace --all-targets -- -D warnings
 
-# Run the 20-scenario Wi-Fi / BT / USB sim_probe CSV matrix
-cargo run --release -p audioshare-sim-tests --bin sim_probe
+# List all 29 sim_probe scenarios (use --scenario <ID> --csv to run a scenario)
+cargo run --release -p audioshare-sim-tests --bin sim_probe -- --list
 
-# Run the 11 Kani formal verification harnesses in audioshare-protocol (requires cargo-kani)
-cargo kani -p audioshare-protocol
+# Run Kani formal verification harnesses (86 proofs total across 4 crates; requires cargo-kani)
+cargo kani -Z stubbing -p audioshare-protocol      # 41 proofs
+cargo kani -p audioshare-host-engine               # 20 proofs
+cargo kani -Z stubbing -p audioshare-client-engine # 23 proofs
+cargo kani -p audioshare-android-jni               #  2 proofs
 ```
 
 ---

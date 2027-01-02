@@ -974,6 +974,25 @@ fn test_trigger_socket_rebind_bumps_telemetry_counter() {
 }
 
 #[test]
+fn test_trigger_wake_socket_rebind_bumps_wake_counter_only() {
+    // Calling without an active client must never panic.
+    android_trigger_wake_socket_rebind();
+
+    let telemetry = ClientTelemetry::default();
+    let before_wake = telemetry.wake_rebind_seq.load(Ordering::Relaxed);
+    let before_force = telemetry.force_rebind_seq.load(Ordering::Relaxed);
+    telemetry.request_wake_socket_rebind();
+    assert_eq!(
+        telemetry.wake_rebind_seq.load(Ordering::Relaxed),
+        before_wake + 1
+    );
+    assert_eq!(
+        telemetry.force_rebind_seq.load(Ordering::Relaxed),
+        before_force
+    );
+}
+
+#[test]
 fn test_and01_pause_scanner_does_not_initialize_unstarted_scanner() {
     let slot: OnceLock<DiscoveryScanner> = OnceLock::new();
     set_scanner_paused_in(&slot, true);
@@ -1700,7 +1719,6 @@ fn test_format_discovered_host_metadata_fields_and_sanitization() {
         artist: "Art|ist
 ".to_string(),
         is_playing: false,
-        aura_rgb: None,
     };
     assert_eq!(
         format_discovered_host_metadata(None, Some(&np_paused)),
@@ -2183,4 +2201,365 @@ fn test_adb_mic_tx_queue_spsc_and_concurrent_clear_stale() {
     prod.join().unwrap();
     clearer.join().unwrap();
     cons.join().unwrap();
+}
+
+#[test]
+fn test_phone_mic_processing_config_clamping_packing_and_host_drain() {
+    use crate::party_tx::{
+        android_get_phone_mic_processing_config, android_set_phone_mic_processing_config,
+        drain_hw_mic_host_config, PHONE_MIC_CFG_LAST_LOCAL_EDIT_MS,
+    };
+    use audioshare_protocol::crypto::{SessionKey, ZeroizingSessionKey};
+    use audioshare_protocol::wire::{MicConfigPacket, MIC_CONFIG_LEN};
+    use std::net::UdpSocket;
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    let rx_sock = UdpSocket::bind("127.0.0.1:0").expect("bind rx");
+    rx_sock.set_nonblocking(true).expect("nonblocking");
+    let rx_addr = rx_sock.local_addr().expect("rx addr");
+    let tx_sock = UdpSocket::bind("127.0.0.1:0").expect("bind tx");
+    let tx_addr = tx_sock.local_addr().expect("tx addr");
+
+    let key = Some(ZeroizingSessionKey::from_pin("246810"));
+    let wrong_key = SessionKey::from_pin("999999");
+
+    android_set_phone_mic_processing_config(99, -10, true);
+    let packed = android_get_phone_mic_processing_config() as u64;
+    assert_eq!(packed & 0x03, 3, "pickup_mode clamped to 3 (Raw)");
+    assert_eq!(((packed >> 8) & 0xFF) as u8 as i8, -30, "gate_db clamped to -30");
+    assert_eq!((packed >> 16) & 0x01, 1, "rnnoise bit set");
+    let static_targets = vec![tx_addr];
+
+    let mut wire = [0u8; MIC_CONFIG_LEN];
+    let mut ctrl_buf = [0u8; 64];
+    let mut last_seq = 0u32;
+    let mut last_rx = Instant::now() - Duration::from_secs(5);
+
+    // 1. Wrong key must be ignored
+    let bad = MicConfigPacket {
+        pickup_mode: 1,
+        gate_threshold_db: -50,
+        rnnoise_enabled: false,
+        from_host: true,
+        config_seq: 1,
+        auth_tag: [0u8; 16],
+    };
+    bad.encode_signed(Some(&wrong_key), &mut wire);
+    tx_sock.send_to(&wire, rx_addr).expect("send bad");
+    assert!(!drain_hw_mic_host_config(&rx_sock, &mut ctrl_buf, &static_targets, &key, &mut last_seq, &mut last_rx));
+
+    // 2. Stale mismatched echo within 500 ms of a local edit must be suppressed
+    let stale_echo = MicConfigPacket {
+        pickup_mode: 1,
+        gate_threshold_db: -50,
+        rnnoise_enabled: false,
+        from_host: true,
+        config_seq: 1,
+        auth_tag: [0u8; 16],
+    };
+    stale_echo.encode_signed(key.as_deref(), &mut wire);
+    tx_sock.send_to(&wire, rx_addr).expect("send stale");
+    assert!(!drain_hw_mic_host_config(&rx_sock, &mut ctrl_buf, &static_targets, &key, &mut last_seq, &mut last_rx));
+
+    // 3. Clear local edit debounce and verify valid host echo updates atomics + bumps host_gen
+    PHONE_MIC_CFG_LAST_LOCAL_EDIT_MS.store(0, Ordering::Release);
+    let before_gen = ((android_get_phone_mic_processing_config() as u64) >> 24) & 0xFFFF_FFFF;
+    let good = MicConfigPacket {
+        pickup_mode: 2,
+        gate_threshold_db: -58,
+        rnnoise_enabled: true,
+        from_host: true,
+        config_seq: 2,
+        auth_tag: [0u8; 16],
+    };
+    good.encode_signed(key.as_deref(), &mut wire);
+    tx_sock.send_to(&wire, rx_addr).expect("send good");
+    assert!(drain_hw_mic_host_config(&rx_sock, &mut ctrl_buf, &static_targets, &key, &mut last_seq, &mut last_rx));
+    let after = android_get_phone_mic_processing_config() as u64;
+    let after_gen = (after >> 24) & 0xFFFF_FFFF;
+    assert!(after_gen > before_gen, "host_gen must advance");
+    assert_eq!(after & 0x03, 2);
+    assert_eq!(((after >> 8) & 0xFF) as u8 as i8, -58);
+    assert_eq!((after >> 16) & 0x01, 1);
+
+    // 4. Replaying config_seq=1 after last_seq=2 must be rejected
+    stale_echo.encode_signed(key.as_deref(), &mut wire);
+    tx_sock.send_to(&wire, rx_addr).expect("replay seq 1");
+    assert!(!drain_hw_mic_host_config(&rx_sock, &mut ctrl_buf, &static_targets, &key, &mut last_seq, &mut last_rx));
+
+    // Reset global state back to default
+    android_set_phone_mic_processing_config(0, -45, false);
+    PHONE_MIC_CFG_LAST_LOCAL_EDIT_MS.store(0, Ordering::Release);
+}
+
+#[test]
+fn test_hw_mic_dtx_mute_immediate_and_heartbeat_rate() {
+    let mut st = HwMicDtxState::new();
+
+    // Active speech does not enter DTX.
+    let active = st.step(false, false, 2, 1_000);
+    assert!(!active.dtx_active);
+    assert!(!active.send_heartbeat);
+
+    // First muted packet enters DTX immediately and emits entry heartbeat.
+    let enter = st.step(true, true, 2, 1_005);
+    assert!(enter.dtx_active);
+    assert!(enter.send_heartbeat);
+
+    // Measure 10 seconds of muted Wi-Fi streaming (2 subframes / 5 ms = 200 pps baseline).
+    let mut tx_packets_wifi = 0u32;
+    for tick in 1..=2_000u64 {
+        let dec = st.step(true, true, 2, 1_005 + tick * 5);
+        assert!(dec.dtx_active);
+        if dec.send_heartbeat {
+            tx_packets_wifi += 1;
+        }
+    }
+    // 10 s at 200 ms interval = 50 heartbeats = 5 pps (-97.5% vs 2000 baseline packets).
+    assert_eq!(tx_packets_wifi, 50);
+
+    // Measure 10 seconds of muted USB streaming (1 subframe / 2.5 ms = 400 pps baseline).
+    let mut st_usb = HwMicDtxState::new();
+    let _ = st_usb.step(true, true, 1, 0);
+    let mut tx_packets_usb = 0u32;
+    for tick in 1..=4_000u64 {
+        let now_ms = (tick * 25) / 10;
+        let dec = st_usb.step(true, true, 1, now_ms);
+        assert!(dec.dtx_active);
+        if dec.send_heartbeat {
+            tx_packets_usb += 1;
+        }
+    }
+    // 10 s at 200 ms interval = 50 heartbeats = 5 pps (-98.75% vs 4000 baseline packets).
+    assert_eq!(tx_packets_usb, 50);
+}
+
+#[test]
+fn test_hw_mic_dtx_silence_hangover_and_instant_wake() {
+    assert_eq!(HW_MIC_DTX_SILENT_SUBFRAMES, 600);
+    let mut st = HwMicDtxState::new();
+
+    // Wi-Fi 2-subframe cadence: 300 silent packets = 600 subframes = 1.5 s.
+    for i in 0..300u64 {
+        let dec = st.step(false, true, 2, i * 5);
+        assert!(
+            !dec.dtx_active && !dec.send_heartbeat,
+            "must remain active through 1.5 s hangover (pkt {i})"
+        );
+    }
+    assert_eq!(st.silent_subframes, HW_MIC_DTX_SILENT_SUBFRAMES);
+
+    // Next silent packet exceeds 600 subframes -> enters DTX + sends entry heartbeat.
+    let enter = st.step(false, true, 2, 1_500);
+    assert!(enter.dtx_active);
+    assert!(enter.send_heartbeat);
+
+    // Next packet 5 ms later is suppressed (no heartbeat).
+    let quiet = st.step(false, true, 2, 1_505);
+    assert!(quiet.dtx_active);
+    assert!(!quiet.send_heartbeat);
+
+    // Speech onset wakes INSTANTLY on the very first non-silent packet (zero clipped onset).
+    let wake = st.step(false, false, 2, 1_510);
+    assert!(!wake.dtx_active);
+    assert!(!wake.send_heartbeat);
+    assert_eq!(st.silent_subframes, 0);
+
+    // Mute -> immediate DTX -> unmute with speech -> instant wake.
+    let m = st.step(true, true, 2, 1_600);
+    assert!(m.dtx_active && m.send_heartbeat);
+    let unmute_speech = st.step(false, false, 2, 1_605);
+    assert!(!unmute_speech.dtx_active && !unmute_speech.send_heartbeat);
+    assert_eq!(st.silent_subframes, 0);
+
+    // Counter stays strictly bounded across extended silence.
+    for i in 0..2_000u64 {
+        let _ = st.step(false, true, 2, 2_000 + i * 5);
+        assert!(st.silent_subframes <= HW_MIC_DTX_SILENT_SUBFRAMES + 1);
+    }
+}
+
+#[test]
+fn test_phone_mic_dscp_class_and_loopback_apply() {
+    use audioshare_protocol::net_qos::DscpClass;
+
+    assert_eq!(phone_mic_dscp_class(true), DscpClass::VoiceEf);
+    assert_eq!(phone_mic_dscp_class(true).tos_byte(), 0xB8);
+    assert_eq!(phone_mic_dscp_class(false), DscpClass::MediaCs5);
+    assert_eq!(phone_mic_dscp_class(false).tos_byte(), 0xA0);
+
+    #[cfg(all(unix, not(miri)))]
+    {
+        use audioshare_protocol::net_qos::apply_udp_dscp;
+        let sock = UdpSocket::bind("127.0.0.1:0").expect("bind loopback UDP");
+        apply_udp_dscp(&sock, phone_mic_dscp_class(true)).expect("apply VoiceEf DSCP");
+        apply_udp_dscp(&sock, phone_mic_dscp_class(false)).expect("apply MediaCs5 DSCP");
+    }
+}
+
+#[test]
+fn test_hw_mic_stream_epoch_is_nonzero_and_random() {
+    let mut seen_distinct = false;
+    let first = generate_hw_mic_stream_epoch();
+    assert_ne!(first, 0, "hw_mic_stream_epoch must never be 0 (reserved for legacy fallback)");
+    for _ in 0..32 {
+        let ep = generate_hw_mic_stream_epoch();
+        assert_ne!(ep, 0, "hw_mic_stream_epoch must never be 0");
+        if ep != first {
+            seen_distinct = true;
+        }
+    }
+    assert!(
+        seen_distinct,
+        "32 consecutive CSPRNG stream_epoch draws should not all equal {first}"
+    );
+}
+
+#[test]
+fn test_hw_mic_send_datagram_preserves_stream_epoch_header() {
+    use std::io::Read;
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ADB TCP listener");
+    let target = listener.local_addr().unwrap();
+
+    let send_sock = UdpSocket::bind("127.0.0.1:0").expect("bind sender");
+    let mut socket_v6 = None;
+    let mut adb_sender = AdbMicTcpSender::spawn(target, None);
+
+    let epoch = 173u8;
+    let mut hdr = build_party_header(CodecMode::StudioLosslessLpc, 1, false, 0, Instant::now(), 0);
+    hdr.stream_id = epoch;
+    let mut dgram = [0u8; MAX_SAFE_UDP_PAYLOAD];
+    let len = pack_datagram(hdr, &[0u8; 4], &[], &[], &mut dgram).expect("pack datagram");
+
+    // Non-unity peer trim would rewrite stream_id to 0 in Party Mode;
+    // hardware-mic mode MUST take the shared fast path and preserve stream_epoch.
+    let mut peers = HashMap::new();
+    peers.insert(
+        target,
+        PartyPeerState {
+            last_seen: Instant::now(),
+            delay_ms: 0,
+            fec_permille: 0,
+            gain_db: -6.0,
+            delay_trim_ms: 10,
+            feedback_replay: FeedbackReplayWindow::default(),
+        },
+    );
+    let mut peer_dgram = [0u8; MAX_SAFE_UDP_PAYLOAD];
+    let (mut stream, _) = listener.accept().expect("accept ADB TCP tunnel");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("set read timeout");
+    // Allow AdbMicTcpSender's connect branch to finish `q.clear_stale()`.
+    std::thread::sleep(Duration::from_millis(50));
+
+    send_datagram_to_peers(
+        &dgram[..len],
+        hdr,
+        0,
+        &[0u8; 4],
+        &[],
+        &[],
+        None,
+        &mut peer_dgram,
+        &peers,
+        &send_sock,
+        &mut socket_v6,
+        true,
+        &mut adb_sender,
+    );
+
+    let mut frame_len = [0u8; 2];
+    stream.read_exact(&mut frame_len).expect("read TCP frame len");
+    let n = u16::from_be_bytes(frame_len) as usize;
+    let mut rx = [0u8; MAX_SAFE_UDP_PAYLOAD];
+    stream.read_exact(&mut rx[..n]).expect("read framed packet");
+    let decoded = WireHeader::decode(&rx[..n]).expect("decode WireHeader");
+    assert_eq!(decoded.stream_id, epoch, "hardware-mic TX must preserve stream_epoch");
+    assert_eq!(decoded.sequence, 0);
+}
+
+#[test]
+fn test_next_unique_stream_epoch_exhaustive_and_wraparound() {
+    // Exhaustively check all 256 x 256 = 65,536 (prev, rand) inputs.
+    for prev in 0u8..=255 {
+        for rand in 0u8..=255 {
+            let out = next_unique_stream_epoch(prev, rand);
+            assert_ne!(out, 0, "epoch must never be 0 for prev={prev}, rand={rand}");
+            if prev != 0 {
+                assert_ne!(
+                    out, prev,
+                    "epoch must differ from prev={prev} for rand={rand}"
+                );
+            }
+        }
+    }
+
+    // Explicit wrap-around and boundary checks.
+    assert_eq!(next_unique_stream_epoch(0, 0), 1);
+    assert_eq!(next_unique_stream_epoch(0, 254), 255);
+    assert_eq!(next_unique_stream_epoch(0, 255), 1);
+
+    assert_eq!(next_unique_stream_epoch(1, 0), 2);
+    assert_eq!(next_unique_stream_epoch(1, 253), 255);
+    assert_eq!(next_unique_stream_epoch(1, 254), 2);
+    assert_eq!(next_unique_stream_epoch(1, 255), 3);
+
+    assert_eq!(next_unique_stream_epoch(255, 0), 1);
+    assert_eq!(next_unique_stream_epoch(255, 253), 254);
+    assert_eq!(next_unique_stream_epoch(255, 254), 1);
+    assert_eq!(next_unique_stream_epoch(255, 255), 2);
+}
+
+#[test]
+fn test_hw_mic_stream_epoch_consecutive_restarts_never_collide() {
+    // Even with a fixed random byte across restarts, consecutive epochs must differ.
+    let mut prev = 0u8;
+    for _ in 0..512 {
+        let next = next_unique_stream_epoch(prev, 42);
+        assert_ne!(next, 0);
+        if prev != 0 {
+            assert_ne!(next, prev, "consecutive epochs collided on {next}");
+        }
+        prev = next;
+    }
+
+    // Also verify the live CSPRNG + atomic path across 512 consecutive restarts.
+    let mut last = generate_hw_mic_stream_epoch();
+    assert_ne!(last, 0);
+    for step in 0..512 {
+        let next = generate_hw_mic_stream_epoch();
+        assert_ne!(next, 0, "step {step} produced epoch 0");
+        assert_ne!(next, last, "step {step} collided with previous epoch {last}");
+        last = next;
+    }
+    assert_eq!(LAST_MIC_STREAM_EPOCH.load(Ordering::Relaxed), last);
+}
+
+
+
+#[test]
+fn w2_h8_1_process_frame_into_matches_dsp_output_without_populating_ring() {
+    let cfg = crate::sidetone::SidetoneConfig::new();
+    cfg.update(true, 60, true);
+    let input = [0.25f32, -0.5, 0.75, -0.125, 0.3, -0.4];
+
+    let mut proc_ring = crate::sidetone::SidetoneProcessor::new();
+    let mut proc_dsp = crate::sidetone::SidetoneProcessor::new();
+    let mut out_ring = [0.0f32; 6];
+    let mut out_dsp = [0.0f32; 6];
+
+    let n_ring = proc_ring.process_frame(&input, &mut out_ring, &cfg, false);
+    let n_dsp = proc_dsp.process_frame_into(&input, &mut out_dsp, &cfg, false);
+    assert_eq!(n_ring, n_dsp);
+    assert_eq!(out_ring, out_dsp);
+    assert_eq!(proc_ring.buffered_samples(), 6);
+    assert_eq!(
+        proc_dsp.buffered_samples(),
+        0,
+        "process_frame_into must not write into the unused internal ring"
+    );
 }

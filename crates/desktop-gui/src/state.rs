@@ -258,6 +258,56 @@ pub(crate) fn should_show_vbcable_onboarding_card(
     !dismissed && (virtual_mic_mode || is_vbcable_missing_or_open_error(phone_rx_status))
 }
 
+/// Show the closeable no-audio-output banner when the host is live (not using
+/// the built-in test tone), the OS reports no active playback/capture endpoint,
+/// and the user has not dismissed the banner.
+pub(crate) fn should_show_no_audio_output_banner(
+    host_live: bool,
+    use_test_tone: bool,
+    capture_endpoint_missing: bool,
+    dismissed: bool,
+) -> bool {
+    host_live && !use_test_tone && capture_endpoint_missing && !dismissed
+}
+
+/// Actionable guidance when a PC has no active audio output endpoint (for
+/// example, a Windows desktop with no speakers or headphones plugged in).
+pub(crate) fn format_no_audio_output_banner(is_windows: bool) -> &'static str {
+    if is_windows {
+        "No active Windows audio output device detected (no speakers/headphones plugged in). Plug in an AUX/headphone/HDMI output, or install free VB-Audio Virtual Cable and set 'CABLE Input' as your default playback device."
+    } else {
+        "No active Linux audio output sink detected. Enable Virtual Speaker in AudioShare Ultra to create a PipeWire/PulseAudio virtual sink with no speakers attached."
+    }
+}
+
+/// Show the closeable PC-muted warning banner only when the host is live, an
+/// endpoint exists, the OS master output is muted, captured audio is currently
+/// silent (`host_vu_peak_pct == 0`), and the user has not dismissed the banner.
+pub(crate) fn should_show_os_output_muted_banner(
+    host_live: bool,
+    use_test_tone: bool,
+    capture_endpoint_missing: bool,
+    os_output_muted: bool,
+    host_vu_peak_pct: u8,
+    dismissed: bool,
+) -> bool {
+    host_live
+        && !use_test_tone
+        && !capture_endpoint_missing
+        && os_output_muted
+        && host_vu_peak_pct == 0
+        && !dismissed
+}
+
+/// Actionable guidance when the PC master output is muted while streaming.
+pub(crate) fn format_os_output_muted_banner(is_windows: bool) -> &'static str {
+    if is_windows {
+        "PC audio output is muted — some Windows audio drivers also mute loopback capture. Unmute Windows sound (or route playback to VB-Cable 'CABLE Input') if your phone hears silence."
+    } else {
+        "PC default audio sink is muted — unmute it or enable Virtual Speaker if your phone hears silence."
+    }
+}
+
 /// Plain-English host banner distinguishing physical Bluetooth radio or phone
 /// Dolby/hardware DSP delay from Wi-Fi network latency.
 pub(crate) fn format_host_hardware_delay_banner(
@@ -536,10 +586,26 @@ pub(crate) fn adaptive_repaint_interval_ms(
     }
     if tab == WorkspaceTab::Listen && !is_minimized {
         Some(1000)
-    } else if has_toast_or_bg_task {
+    } else if has_toast_or_bg_task && !is_minimized {
         Some(250)
     } else {
         None
+    }
+}
+
+/// Throttle fast foreground meter repaints (`< 250 ms`) down to `250 ms` (4 Hz)
+/// when the window is visible but unfocused (e.g. user alt-tabbed to a game or
+/// browser), preserving live stats visibility while cutting idle/background
+/// GPU and CPU wakeups by ~4x. Minimized/hidden windows already return `>= 500 ms`
+/// or `None` from `adaptive_repaint_interval_ms`.
+pub(crate) const fn apply_unfocused_repaint_throttle(
+    interval_ms: Option<u64>,
+    is_focused: bool,
+    is_hidden_or_minimized: bool,
+) -> Option<u64> {
+    match interval_ms {
+        Some(ms) if !is_focused && !is_hidden_or_minimized && ms < 250 => Some(250),
+        other => other,
     }
 }
 
@@ -771,25 +837,3 @@ pub(crate) fn format_firewall_status_pill(status: FirewallCheckStatus) -> &'stat
         FirewallCheckStatus::Blocked => "Needs Setup / Blocked",
     }
 }
-
-/// Softly blend an optional SMTC dominant album-art RGB color onto `base`.
-/// Falls back cleanly to `base` when `aura_rgb` is `None`.
-pub(crate) fn blend_aura_tint(
-    base: eframe::egui::Color32,
-    aura_rgb: Option<[u8; 3]>,
-    strength: f32,
-) -> eframe::egui::Color32 {
-    let Some([ar, ag, ab]) = aura_rgb else {
-        return base;
-    };
-    let [br, bg, bb, ba] = base.to_srgba_unmultiplied();
-    let t = strength.clamp(0.0, 1.0);
-    let inv = 1.0 - t;
-    let lerp = |b: u8, a: u8| -> u8 {
-        (f32::from(b) * inv + f32::from(a) * t)
-            .round()
-            .clamp(0.0, 255.0) as u8
-    };
-    eframe::egui::Color32::from_rgba_unmultiplied(lerp(br, ar), lerp(bg, ag), lerp(bb, ab), ba)
-}
-

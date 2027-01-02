@@ -11,7 +11,8 @@
 //!
 //! `opus-rs` is compiled into the binary, so there is no `dlopen`/`LoadLibrary`
 //! probe and no host/client availability mismatch. The host's `prefer_opus`
-//! switch is still opt-in and defaults to the pure-Rust VBR codec.
+//! switch defaults to `true` (Opus RLD); pass `--vbr` or set `prefer_opus`
+//! to `false` to select the zero-lookahead pure-Rust VBR fallback.
 
 use opus_rs::{Application, OpusDecoder, OpusEncoder};
 
@@ -473,11 +474,66 @@ impl OpusRedHistory {
 /// pure-Rust VBR paths remain zero-lookahead.
 pub const OPUS_LOOKAHEAD_MS: f32 = 2.5;
 
-/// Opus encoder complexity 8 enables opus-rs's libopus signal analysis
-/// (480-pt tonality FFT, music/speech MLP, temporal VBR -- active at >= 7),
-/// improving music/transient clarity. Measured SNR on a 440 Hz + harmonic tone:
-/// 37.50 dB at complexity 5 vs 37.67 dB at 8 (no regression); <2% CPU.
-const OPUS_COMPLEXITY: i32 = 8;
+/// Default Opus encoder complexity tier is [`OpusComplexity::Balanced`] (8),
+/// which enables opus-rs's libopus signal analysis (480-pt tonality FFT,
+/// music/speech MLP, temporal VBR -- active at >= 7), improving music/transient
+/// clarity. Measured SNR on a 440 Hz + harmonic tone: 37.50 dB at complexity 5
+/// vs 37.67 dB at 8 (no regression); <2% CPU.
+pub const MIN_OPUS_COMPLEXITY: i32 = 0;
+pub const MAX_OPUS_COMPLEXITY: i32 = 10;
+
+/// Selectable Opus encoder CPU/quality complexity tier.
+///
+/// Higher complexity enables deeper signal analysis inside `opus-rs` (e.g.,
+/// 480-pt tonality FFT, music/speech MLP, and temporal VBR at complexity >= 7).
+/// Lower complexity trades modest coding gain for lower host CPU/battery usage.
+#[repr(i32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OpusComplexity {
+    /// Complexity 5 — low-power mobile/battery tier (skips tonality FFT/MLP).
+    LowPower = 5,
+    /// Complexity 8 — default AudioShare Ultra RLD balance (enables analysis).
+    #[default]
+    Balanced = 8,
+    /// Complexity 10 — maximum coding quality / analysis depth.
+    HighQuality = 10,
+}
+
+impl OpusComplexity {
+    /// Return the raw `opus-rs` complexity value (`0..=10`).
+    #[inline]
+    pub const fn as_i32(self) -> i32 {
+        self as i32
+    }
+
+    /// Return the compact wire/atomic byte representation (`5`, `8`, or `10`).
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as i32 as u8
+    }
+
+    /// Decode a raw byte into an [`OpusComplexity`] tier, returning `None`
+    /// for unrecognized values.
+    #[inline]
+    pub const fn try_from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            5 => Some(Self::LowPower),
+            8 => Some(Self::Balanced),
+            10 => Some(Self::HighQuality),
+            _ => None,
+        }
+    }
+
+    /// Decode a raw byte into an [`OpusComplexity`] tier, falling back to
+    /// [`OpusComplexity::Balanced`] for unrecognized values.
+    #[inline]
+    pub const fn from_u8(raw: u8) -> Self {
+        match Self::try_from_u8(raw) {
+            Some(tier) => tier,
+            None => Self::Balanced,
+        }
+    }
+}
 
 /// Minimum/maximum target bitrates accepted by the compressed-mode UI and
 /// adaptive link negotiator (64 kbps low-network survival -> 510 kbps max Opus).
@@ -501,22 +557,33 @@ pub const BACKEND_NAME: &str = "Opus RLD (pure Rust)";
 pub struct OpusStreamEncoder {
     inner: OpusEncoder,
     current_kbps: u16,
+    complexity: i32,
     clean_buf: [f32; OPUS_FRAME_10MS_STEREO_SAMPLES],
 }
 
 impl OpusStreamEncoder {
-    /// Create an encoder for 48 kHz stereo 2.5 ms frames.
+    /// Create an encoder for 48 kHz stereo 2.5 ms frames at the default
+    /// [`OpusComplexity::Balanced`] (complexity 8) tier.
     ///
     /// Returns `None` only if `opus-rs` rejects the configuration. Callers
     /// should fall back to [`crate::lpc_lossless::encode_vbr_subframe`].
     pub fn new(initial_kbps: u16) -> Option<Self> {
+        Self::new_with_complexity(initial_kbps, OpusComplexity::Balanced)
+    }
+
+    /// Create an encoder for 48 kHz stereo 2.5 ms frames with an explicit
+    /// [`OpusComplexity`] tier.
+    pub fn new_with_complexity(initial_kbps: u16, complexity: OpusComplexity) -> Option<Self> {
         let mut inner = OpusEncoder::new(
             SAMPLE_RATE as i32,
             CHANNELS,
             Application::RestrictedLowDelay,
         )
         .ok()?;
-        inner.complexity = OPUS_COMPLEXITY;
+        let clamped_complexity = complexity
+            .as_i32()
+            .clamp(MIN_OPUS_COMPLEXITY, MAX_OPUS_COMPLEXITY);
+        inner.complexity = clamped_complexity;
         inner.bitrate_bps =
             i32::from(initial_kbps.clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS)) * 1000;
         // Unconstrained VBR lets 2.5 ms CELT frames spend reservoir bits on
@@ -528,16 +595,39 @@ impl OpusStreamEncoder {
         Some(Self {
             inner,
             current_kbps: initial_kbps.clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS),
+            complexity: clamped_complexity,
             clean_buf: [0.0f32; OPUS_FRAME_10MS_STEREO_SAMPLES],
         })
+    }
+
+    /// Return the active Opus encoder complexity (`0..=10`).
+    #[inline]
+    pub fn complexity(&self) -> i32 {
+        self.complexity
+    }
+
+    /// Set the Opus encoder complexity (`0..=10`, clamped) without resetting
+    /// codec state. Persists across [`Self::reset_state`] calls.
+    #[inline]
+    pub fn set_complexity(&mut self, complexity: i32) {
+        let clamped = complexity.clamp(MIN_OPUS_COMPLEXITY, MAX_OPUS_COMPLEXITY);
+        self.complexity = clamped;
+        self.inner.complexity = clamped;
+    }
+
+    /// Set the Opus encoder complexity using a named [`OpusComplexity`] tier.
+    #[inline]
+    pub fn set_complexity_tier(&mut self, tier: OpusComplexity) {
+        self.set_complexity(tier.as_i32());
     }
 
     /// Reset CELT MDCT overlap, pre-emphasis, and band-energy predictors in place
     /// without reallocating the underlying `opus-rs` encoder (zero heap allocation
     /// on real-time audio threads).
     pub fn reset_state(&mut self) -> bool {
-        // Restore canonical RLD encoder settings in place.
-        self.inner.complexity = OPUS_COMPLEXITY;
+        // Restore canonical RLD encoder settings in place while preserving the
+        // caller's configured complexity tier.
+        self.inner.complexity = self.complexity;
         self.inner.bitrate_bps = i32::from(self.current_kbps) * 1000;
         self.inner.set_vbr_constraint(false);
         self.inner.set_dtx(false);
@@ -887,6 +977,9 @@ fn validated_opus_packet_frames(opus_pkt: &[u8]) -> Option<usize> {
 /// from Opus, so a later switch back cannot decode with stale history.
 pub struct OpusStreamDecoder {
     inner: OpusDecoder,
+    /// Pre-allocated spare decoder used for `delta > 24` speculative decodes so
+    /// the RX audio hot path never performs heap allocations or frees.
+    spare: OpusDecoder,
     /// Last sequence number whose payload reached the decoder.
     ///
     /// Opus/CELT keeps an MDCT overlap tail and leaky band-energy predictors,
@@ -900,15 +993,34 @@ pub struct OpusStreamDecoder {
 }
 
 impl OpusStreamDecoder {
-    /// Create a 48 kHz stereo decoder.
+    /// Create a 48 kHz stereo decoder (with a pre-allocated spare for zero-alloc
+    /// `delta > 24` speculative resets).
     pub fn new() -> Option<Self> {
-        OpusDecoder::new(SAMPLE_RATE as i32, CHANNELS)
-            .ok()
-            .map(|inner| Self {
-                inner,
-                last_seq: None,
-                last_tail: None,
-            })
+        let inner = OpusDecoder::new(SAMPLE_RATE as i32, CHANNELS).ok()?;
+        let spare = OpusDecoder::new(SAMPLE_RATE as i32, CHANNELS).ok()?;
+        Some(Self {
+            inner,
+            spare,
+            last_seq: None,
+            last_tail: None,
+        })
+    }
+
+    /// Flush CELT MDCT overlap and band-energy predictors in place with zero heap
+    /// allocation by decoding two 10 ms CELT-only fullband stereo silence frames
+    /// (RFC 6716 config 30, stereo, 1 frame).
+    fn reset_decoder_in_place(dec: &mut OpusDecoder) -> bool {
+        const CELT_FB_10MS_STEREO_SILENCE: [u8; 3] = [0xF4, 0xFF, 0xFE];
+        let mut discard = [0.0f32; OPUS_FRAME_10MS_STEREO_SAMPLES];
+        for _ in 0..2 {
+            if dec
+                .decode(&CELT_FB_10MS_STEREO_SILENCE, OPUS_FRAME_10MS_FRAMES, &mut discard)
+                .is_err()
+            {
+                return false;
+            }
+        }
+        true
     }
 
     #[inline]
@@ -954,14 +1066,15 @@ impl OpusStreamDecoder {
         }
     }
 
-    /// Reset CELT decoder state and sequence tracking on DTX wake or resync.
+    /// Reset CELT decoder state and sequence tracking on DTX wake or resync
+    /// in place with zero heap allocation.
     pub fn reset(&mut self) -> bool {
-        if let Some(fresh) = Self::new() {
-            *self = fresh;
-            true
-        } else {
-            false
+        let ok = Self::reset_decoder_in_place(&mut self.inner);
+        if ok {
+            self.last_seq = None;
+            self.last_tail = None;
         }
+        ok
     }
 
     /// Decode a tagged `[TAG_OPUS_RLD][opus packet...]` subframe.
@@ -1082,19 +1195,26 @@ impl OpusStreamDecoder {
                 return false;
             }
             if delta > 24 {
-                // Decode on a fresh decoder first so a failing payload cannot
-                // wipe the live CELT state or `last_seq`.
-                let prior_tail = self.last_tail;
-                let Some(mut fresh) = Self::new() else {
+                // Decode on the pre-allocated spare decoder first (zero heap
+                // allocation) so a failing payload cannot wipe live CELT state
+                // or `last_seq`.
+                if !Self::reset_decoder_in_place(&mut self.spare) {
                     return false;
-                };
-                if fresh.decode_subframe(encoded, out_f32) {
+                }
+                let ok = self
+                    .spare
+                    .decode(&encoded[1..], SUBFRAME_FRAMES, out_f32)
+                    .map(|frames| frames == SUBFRAME_FRAMES)
+                    .unwrap_or(false);
+                if ok {
+                    Self::sanitize_decoded_samples(out_f32);
+                    let prior_tail = self.last_tail;
+                    std::mem::swap(&mut self.inner, &mut self.spare);
                     if let Some((prev, last)) = prior_tail {
                         Self::smooth_hidden_gap_boundary(out_f32, prev, last);
-                        fresh.record_tail(out_f32);
                     }
-                    fresh.last_seq = Some(seq);
-                    *self = fresh;
+                    self.record_tail(out_f32);
+                    self.last_seq = Some(seq);
                     return true;
                 }
                 return false;
@@ -1217,18 +1337,26 @@ impl OpusStreamDecoder {
                 return None;
             }
             if delta > 24 {
-                // Decode on a fresh decoder first so a failing payload cannot
-                // wipe the live CELT state or `last_seq`.
-                let mut fresh = Self::new()?;
-                let frames = fresh.decode_frame(encoded, out_f32)?;
-                if let Some((prev, last)) = prior_tail {
-                    let samples = frames * CHANNELS;
-                    Self::smooth_hidden_gap_boundary(&mut out_f32[..samples], prev, last);
-                    fresh.record_tail(&out_f32[..samples]);
+                // Decode on the pre-allocated spare decoder first (zero heap
+                // allocation) so a failing payload cannot wipe live CELT state
+                // or `last_seq`.
+                if !Self::reset_decoder_in_place(&mut self.spare) {
+                    return None;
                 }
+                let frames = self
+                    .spare
+                    .decode(&encoded[1..], max_frames, &mut out_f32[..max_frames * CHANNELS])
+                    .ok()?;
+                OpusFrameSize::from_frames(frames)?;
+                let samples = frames * CHANNELS;
+                Self::sanitize_decoded_samples(&mut out_f32[..samples]);
+                std::mem::swap(&mut self.inner, &mut self.spare);
+                if let Some((prev, last)) = prior_tail {
+                    Self::smooth_hidden_gap_boundary(&mut out_f32[..samples], prev, last);
+                }
+                self.record_tail(&out_f32[..samples]);
                 let subframes = frames / SUBFRAME_FRAMES;
-                fresh.last_seq = Some(seq.wrapping_add(subframes.saturating_sub(1) as u16));
-                *self = fresh;
+                self.last_seq = Some(seq.wrapping_add(subframes.saturating_sub(1) as u16));
                 return Some(frames);
             } else if delta > 1 {
                 had_hidden_gap = true;
@@ -2681,6 +2809,194 @@ mod tests {
         assert_eq!(
             dec.last_tail, expected_tail,
             "last_tail must match the final emitted PLC concealment frame, not the stale pre-gap frame"
+        );
+    }
+
+    #[test]
+    fn test_opus_complexity_tiers_and_reset_persistence() {
+        assert_eq!(OpusComplexity::default(), OpusComplexity::Balanced);
+        assert_eq!(OpusComplexity::LowPower.as_i32(), 5);
+        assert_eq!(OpusComplexity::Balanced.as_i32(), 8);
+        assert_eq!(OpusComplexity::HighQuality.as_i32(), 10);
+
+        let default_enc = OpusStreamEncoder::new(192).expect("default encoder");
+        assert_eq!(default_enc.complexity(), 8);
+
+        let mut lp_enc =
+            OpusStreamEncoder::new_with_complexity(192, OpusComplexity::LowPower)
+                .expect("low power encoder");
+        assert_eq!(lp_enc.complexity(), 5);
+
+        // Reset preserves configured complexity tier.
+        assert!(lp_enc.reset_state());
+        assert_eq!(lp_enc.complexity(), 5);
+
+        // Clamping behavior for raw set_complexity.
+        lp_enc.set_complexity(99);
+        assert_eq!(lp_enc.complexity(), MAX_OPUS_COMPLEXITY);
+        lp_enc.set_complexity(-4);
+        assert_eq!(lp_enc.complexity(), MIN_OPUS_COMPLEXITY);
+
+        lp_enc.set_complexity_tier(OpusComplexity::HighQuality);
+        assert_eq!(lp_enc.complexity(), 10);
+        assert!(lp_enc.reset_state());
+        assert_eq!(lp_enc.complexity(), 10);
+    }
+
+    #[test]
+    fn test_opus_complexity_u8_roundtrip_and_atomic_transitions() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+
+        // Exhaustive check of all 256 byte values.
+        for raw in 0u8..=u8::MAX {
+            let expected = match raw {
+                5 => Some(OpusComplexity::LowPower),
+                8 => Some(OpusComplexity::Balanced),
+                10 => Some(OpusComplexity::HighQuality),
+                _ => None,
+            };
+            assert_eq!(OpusComplexity::try_from_u8(raw), expected);
+            let lossy = OpusComplexity::from_u8(raw);
+            assert_eq!(lossy, expected.unwrap_or(OpusComplexity::Balanced));
+            if let Some(tier) = expected {
+                assert_eq!(tier.as_u8(), raw);
+                assert_eq!(i32::from(tier.as_u8()), tier.as_i32());
+            }
+        }
+
+        // Atomic Release/Acquire transitions (pure, Miri-safe).
+        let slot = AtomicU8::new(OpusComplexity::default().as_u8());
+        let mut applied = OpusComplexity::Balanced;
+        let mut updates = 0usize;
+
+        assert_eq!(OpusComplexity::from_u8(slot.load(Ordering::Acquire)), OpusComplexity::Balanced);
+
+        let sequence = [
+            OpusComplexity::Balanced,    // no-op
+            OpusComplexity::LowPower,    // change 1
+            OpusComplexity::LowPower,    // no-op
+            OpusComplexity::HighQuality, // change 2
+            OpusComplexity::Balanced,    // change 3
+            OpusComplexity::Balanced,    // no-op
+        ];
+        for tier in sequence {
+            slot.store(tier.as_u8(), Ordering::Release);
+            let desired = OpusComplexity::from_u8(slot.load(Ordering::Acquire));
+            if desired != applied {
+                applied = desired;
+                updates += 1;
+            }
+            assert_eq!(applied, tier);
+        }
+        assert_eq!(updates, 3);
+
+        // Unrecognized raw bytes fall back safely to Balanced.
+        slot.store(255, Ordering::Release);
+        assert_eq!(
+            OpusComplexity::from_u8(slot.load(Ordering::Acquire)),
+            OpusComplexity::Balanced
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_opus_complexity_tiers_ns_and_snr() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const FRAMES: usize = 400;
+        const TRIALS: usize = 7;
+        const KBPS: u16 = 128;
+
+        // Pre-generate deterministic stereo harmonic music-like signal.
+        let mut inputs = Vec::with_capacity(FRAMES);
+        for f in 0..FRAMES {
+            let mut buf = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            let base = f * SUBFRAME_FRAMES;
+            for i in 0..SUBFRAME_FRAMES {
+                let t = (base + i) as f32 / SAMPLE_RATE as f32;
+                let l = 0.30 * (2.0 * std::f32::consts::PI * 440.0 * t).sin()
+                    + 0.15 * (2.0 * std::f32::consts::PI * 880.0 * t).sin()
+                    + 0.08 * (2.0 * std::f32::consts::PI * 1320.0 * t).sin();
+                let r = 0.30 * (2.0 * std::f32::consts::PI * 554.37 * t).sin()
+                    + 0.12 * (2.0 * std::f32::consts::PI * 1108.73 * t).sin();
+                buf[i * 2] = l;
+                buf[i * 2 + 1] = r;
+            }
+            inputs.push(buf);
+        }
+
+        let measure_raw = |complexity: i32| -> (f64, f64, f64) {
+            let mut samples = Vec::with_capacity(TRIALS);
+            let mut pkt = [0u8; MAX_OPUS_SUBFRAME_BYTES];
+            let mut total_bytes = 0usize;
+
+            for _ in 0..TRIALS {
+                let mut enc = OpusStreamEncoder::new(KBPS).expect("opus encoder");
+                enc.set_complexity(complexity);
+                let start = Instant::now();
+                let mut bytes = 0usize;
+                for frame in &inputs {
+                    let len = enc
+                        .encode_subframe_f32(black_box(frame), KBPS, black_box(&mut pkt))
+                        .expect("encode");
+                    bytes += len;
+                }
+                samples.push(start.elapsed().as_nanos() as f64 / FRAMES as f64);
+                total_bytes = bytes;
+                black_box(bytes);
+            }
+            samples.sort_by(|a, b| a.total_cmp(b));
+            let median_ns = samples[samples.len() / 2];
+
+            // Compute roundtrip SNR after discarding lookahead/warmup frames.
+            let mut enc = OpusStreamEncoder::new(KBPS).expect("opus encoder");
+            enc.set_complexity(complexity);
+            let mut dec = OpusStreamDecoder::new().expect("opus decoder");
+            let mut out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            let lookahead = enc.lookahead_samples();
+            let mut orig_all = Vec::with_capacity(FRAMES * SUBFRAME_STEREO_SAMPLES);
+            let mut dec_all = Vec::with_capacity(FRAMES * SUBFRAME_STEREO_SAMPLES);
+            for frame in &inputs {
+                let len = enc.encode_subframe_f32(frame, KBPS, &mut pkt).expect("encode");
+                assert!(dec.decode_subframe(&pkt[..len], &mut out));
+                orig_all.extend_from_slice(frame);
+                dec_all.extend_from_slice(&out);
+            }
+            let delay = lookahead * CHANNELS;
+            let start_idx = 40 * SUBFRAME_STEREO_SAMPLES;
+            let end_idx = (FRAMES - 10) * SUBFRAME_STEREO_SAMPLES;
+            let mut sig = 0.0f64;
+            let mut err = 0.0f64;
+            for i in start_idx..end_idx {
+                let s = orig_all[i] as f64;
+                let d = dec_all[i + delay] as f64;
+                sig += s * s;
+                err += (s - d) * (s - d);
+            }
+            let snr_db = if err > 0.0 {
+                10.0 * (sig / err).log10()
+            } else {
+                99.0
+            };
+            let avg_bytes = total_bytes as f64 / FRAMES as f64;
+            (median_ns, snr_db, avg_bytes)
+        };
+
+        let (hq_ns, hq_snr, hq_bytes) = measure_raw(OpusComplexity::HighQuality.as_i32());
+        let (bal_ns, bal_snr, bal_bytes) = measure_raw(OpusComplexity::Balanced.as_i32());
+        let (lp_ns, lp_snr, lp_bytes) = measure_raw(OpusComplexity::LowPower.as_i32());
+        let (c4_ns, c4_snr, c4_bytes) = measure_raw(4);
+        let (c2_ns, c2_snr, c2_bytes) = measure_raw(2);
+        let (c0_ns, c0_snr, c0_bytes) = measure_raw(0);
+        let sav = |ns: f64, base: f64| (1.0 - ns / base) * 100.0;
+
+        println!(
+            "[BENCH OPUS-COMPLEXITY @ {KBPS}kbps] HQ(10)={hq_ns:.1} ns/sf ({hq_snr:.2} dB, {hq_bytes:.1} B) | Bal(8)={bal_ns:.1} ns/sf ({bal_snr:.2} dB, {bal_bytes:.1} B) | LP(5)={lp_ns:.1} ns/sf ({lp_snr:.2} dB, {lp_bytes:.1} B, -{:.1}% vs HQ) | c4={c4_ns:.1} ns/sf ({c4_snr:.2} dB, {c4_bytes:.1} B, -{:.1}% vs HQ) | c2={c2_ns:.1} ns/sf ({c2_snr:.2} dB, {c2_bytes:.1} B, -{:.1}% vs HQ) | c0={c0_ns:.1} ns/sf ({c0_snr:.2} dB, {c0_bytes:.1} B, -{:.1}% vs HQ)",
+            sav(lp_ns, hq_ns),
+            sav(c4_ns, hq_ns),
+            sav(c2_ns, hq_ns),
+            sav(c0_ns, hq_ns),
         );
     }
 

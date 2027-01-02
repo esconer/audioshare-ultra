@@ -227,7 +227,7 @@ internal fun StreamFeelCard(
             val pills = listOf(
                 Triple("Auto", 0, 1),
                 Triple("Lossless", 1, 2),
-                Triple("Gaming", 2, 3),
+                Triple("Smooth Wi-Fi", 2, 3),
                 Triple("Max Range", 3, 4)
             )
             pills.forEach { (label, modeIdx, cmd) ->

@@ -82,7 +82,7 @@ fun ProSettingsSheet(
 
     val modeName = when (qualityMode) {
         1 -> "16-Bit Lossless"
-        2 -> "Gaming (Opus)"
+        2 -> "Smooth Wi-Fi (Opus)"
         3 -> "Max Range (2.4G)"
         4 -> "24-Bit Master"
         else -> "Auto"
@@ -350,16 +350,16 @@ fun ProSettingsSheet(
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             CodecModePill(
-                                label = "Gaming (Opus)",
+                                label = "Smooth Wi-Fi (Opus)",
                                 selected = qualityMode == 2,
                                 onClick = { onSelectQualityMode(2, 3) },
-                                modifier = Modifier.weight(1f)
+                                modifier = Modifier.weight(1.15f)
                             )
                             CodecModePill(
                                 label = "Max Range (2.4G)",
                                 selected = qualityMode == 3,
                                 onClick = { onSelectQualityMode(3, 4) },
-                                modifier = Modifier.weight(1.4f)
+                                modifier = Modifier.weight(1f)
                             )
                         }
                     }

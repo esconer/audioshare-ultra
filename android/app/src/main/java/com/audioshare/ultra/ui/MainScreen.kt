@@ -83,6 +83,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.audioshare.ultra.MainActivity
 import com.audioshare.ultra.service.AudioEngineService
+import com.audioshare.ultra.widget.QuickConnectWidgetProvider
 import com.audioshare.ultra.service.SnapshotExportResult
 import com.audioshare.ultra.service.UsbHandoffMonitor
 import kotlinx.coroutines.Dispatchers
@@ -198,9 +199,21 @@ private fun MainScreenContent(
     var showPartyQrDialog by rememberSaveable { mutableStateOf(false) }
     var showAppSourcePicker by rememberSaveable { mutableStateOf(false) }
     var showRouteProfileDialog by rememberSaveable { mutableStateOf(false) }
+    var manualPinReturnHost by rememberSaveable { mutableStateOf<String?>(null) }
+    var manualPinReturnPin by rememberSaveable { mutableStateOf<String?>(null) }
     LaunchedEffect(state.activeSheet) {
-        if (state.activeSheet != ActiveSheet.MANUAL_PIN && vm.uiState.value.manualPinUserEdited) {
-            vm.update { it.copy(manualPinUserEdited = false) }
+        if (state.activeSheet == ActiveSheet.MANUAL_PIN) {
+            if (manualPinReturnHost == null) {
+                val cur = vm.uiState.value
+                manualPinReturnHost = cur.hostAddress
+                manualPinReturnPin = cur.pinCode
+            }
+        } else {
+            manualPinReturnHost = null
+            manualPinReturnPin = null
+            if (vm.uiState.value.manualPinUserEdited) {
+                vm.update { it.copy(manualPinUserEdited = false) }
+            }
         }
     }
     var djSavedPreamp by remember { mutableStateOf<Float?>(null) }
@@ -428,10 +441,6 @@ private fun MainScreenContent(
                 protocolMismatchDismissed = false
             )
         }
-        AudioEngineService.resetProtocolMismatchState()
-        vm.resetTelemetry()
-        prefs.edit().putString("last_host_addr", addr).apply()
-        HostPinStore.savePin(prefs, addr, cleanPin)
         val intent = Intent(context, AudioEngineService::class.java).apply {
             putExtra("HOST_ADDR", addr)
             if (isUsb != null) putExtra("IS_USB", isUsb)
@@ -445,7 +454,21 @@ private fun MainScreenContent(
                 context.startService(intent)
             }
         }.onFailure { err ->
-            vm.update { it.copy(awaitingConnectResult = false) }
+            vm.update {
+                it.copy(
+                    hostAddress = snapBefore.hostAddress,
+                    pinCode = snapBefore.pinCode,
+                    selectedTab = snapBefore.selectedTab,
+                    awaitingConnectResult = snapBefore.awaitingConnectResult,
+                    connectAttemptId = snapBefore.connectAttemptId,
+                    lastHandledAuthFailures = snapBefore.lastHandledAuthFailures,
+                    manualAuthError = snapBefore.manualAuthError,
+                    manualAuthInfo = snapBefore.manualAuthInfo,
+                    pendingAuthFailureAbort = snapBefore.pendingAuthFailureAbort,
+                    manualPinTargetOnly = snapBefore.manualPinTargetOnly,
+                    protocolMismatchDismissed = snapBefore.protocolMismatchDismissed
+                )
+            }
             scope.launch {
                 snackbarHostState.showSnackbar(
                     "Unable to start audio service: ${err.message ?: err.javaClass.simpleName}"
@@ -453,6 +476,19 @@ private fun MainScreenContent(
             }
             return
         }
+        AudioEngineService.resetProtocolMismatchState()
+        val keepPartyOrMicTelemetry = snapBefore.castPhoneInternalAudio ||
+            snapBefore.sharePhoneMic ||
+            AudioEngineService.isPartyCasting ||
+            AudioEngineService.isPhoneMicActive
+        if (keepPartyOrMicTelemetry) {
+            vm.resetClientTelemetry()
+        } else {
+            vm.resetTelemetry()
+        }
+        prefs.edit().putString("last_host_addr", addr).apply()
+        HostPinStore.savePin(prefs, addr, cleanPin)
+        QuickConnectWidgetProvider.requestWidgetUpdate(context)
         if (snapBefore.sharePhoneMic && !snapBefore.castPhoneInternalAudio) {
             val micIntent = Intent(context, AudioEngineService::class.java).apply {
                 action = AudioEngineService.ACTION_START_PHONE_MIC
@@ -480,11 +516,15 @@ private fun MainScreenContent(
         scope.launch {
             val res = WakeOnLanHelper.sendMagicPacket(wolHost.mac, wolHost.lastIp)
             if (res.isSuccess) {
-                snackbarHostState.showSnackbar("Sent Wake-on-LAN magic packet to ${wolHost.name} (${wolHost.mac})")
                 if (wolHost.lastIp.isNotBlank()) {
-                    val targetPin = HostPinStore.getPin(prefs, wolHost.lastIp)
-                    vm.update { it.copy(hostAddress = wolHost.lastIp, pinCode = targetPin) }
+                    val cur = vm.uiState.value
+                    if (!cur.isConnected && !cur.awaitingConnectResult) {
+                        val resolvedAddr = resolveWolTargetAddress(cur.hostAddress, wolHost.lastIp)
+                        val targetPin = HostPinStore.getPin(prefs, resolvedAddr)
+                        vm.update { it.copy(hostAddress = resolvedAddr, pinCode = targetPin) }
+                    }
                 }
+                snackbarHostState.showSnackbar("Sent Wake-on-LAN magic packet to ${wolHost.name} (${wolHost.mac})")
             } else {
                 snackbarHostState.showSnackbar("Failed to send WoL packet: ${res.exceptionOrNull()?.message ?: "network error"}")
             }
@@ -717,6 +757,7 @@ private fun MainScreenContent(
         vm.update { it.copy(hostAddress = cleanHost, pinCode = cleanPin) }
         prefs.edit().putString("last_host_addr", cleanHost).apply()
         HostPinStore.savePin(prefs, cleanHost, cleanPin)
+        QuickConnectWidgetProvider.requestWidgetUpdate(context)
         val snapNow = vm.uiState.value
         if (snapNow.sharePhoneMic && !snapNow.castPhoneInternalAudio) {
             if (startPhoneMicInService()) {
@@ -822,8 +863,22 @@ private fun MainScreenContent(
                             it.copy(
                                 isConnected = active,
                                 awaitingConnectResult = false,
-                                lastHandledAuthFailures = 0L
+                                lastHandledAuthFailures = 0L,
+                                connectAttemptId = if (!active) it.connectAttemptId + 1 else it.connectAttemptId
                             )
+                        }
+                        if (!active) {
+                            AudioEngineService.resetProtocolMismatchState()
+                            if (!vm.uiState.value.castPhoneInternalAudio &&
+                                !vm.uiState.value.sharePhoneMic &&
+                                !AudioEngineService.isPartyCasting &&
+                                !AudioEngineService.isPartyCastStarting &&
+                                !AudioEngineService.isPhoneMicActive
+                            ) {
+                                vm.resetTelemetry()
+                            } else {
+                                vm.resetClientTelemetry()
+                            }
                         }
                         intent.getStringExtra(AudioEngineService.EXTRA_STREAM_ERROR)?.takeIf { it.isNotBlank() }?.let { err ->
                             scope.launch { snackbarHostState.showSnackbar(err) }
@@ -879,9 +934,20 @@ private fun MainScreenContent(
         }
     }
 
-    // Reset auth failure state on external disconnect
+    // Reset auth failure & telemetry state on external disconnect
     LaunchedEffect(state.isConnected) {
         if (!state.isConnected) {
+            AudioEngineService.resetProtocolMismatchState()
+            val partyOrMicActive = vm.uiState.value.castPhoneInternalAudio ||
+                vm.uiState.value.sharePhoneMic ||
+                AudioEngineService.isPartyCasting ||
+                AudioEngineService.isPartyCastStarting ||
+                AudioEngineService.isPhoneMicActive
+            if (!partyOrMicActive) {
+                vm.resetTelemetry()
+            } else {
+                vm.resetClientTelemetry()
+            }
             vm.update { cur ->
                 val clearAuthSheet = cur.pendingAuthFailureAbort || cur.manualAuthError != null
                 cur.copy(
@@ -934,10 +1000,7 @@ private fun MainScreenContent(
                         )
                     }
                 }
-                val currentTelemetry = vm.telemetry.value
-                if (!streamingNow && !partyNow && !micNow &&
-                    (currentTelemetry.rxPackets != 0L || currentTelemetry.partyPacked != 0L || currentTelemetry.vuPeak != 0L)
-                ) {
+                if (!streamingNow && !partyNow && !micNow && vm.hasStaleTelemetry()) {
                     vm.resetTelemetry()
                 }
                 val csv = withContext(Dispatchers.IO) {
@@ -1018,19 +1081,36 @@ private fun MainScreenContent(
                 vm.uiState.value.sharePhoneMic
             ) {
                 if (vm.uiState.value.isConnected && !AudioEngineService.isStreaming) {
-                    vm.update { it.copy(isConnected = false) }
+                    vm.update {
+                        it.copy(
+                            isConnected = false,
+                            connectAttemptId = it.connectAttemptId + 1
+                        )
+                    }
                 }
                 val pollAttempt = vm.uiState.value.connectAttemptId
                 val filled = withContext(Dispatchers.IO) {
                     runCatching { AudioEngineService.nativeFillTelemetry(telemetryBuf) }.getOrDefault(false)
                 }
                 val snapNow = vm.uiState.value
-                if (!filled || pollAttempt != snapNow.connectAttemptId || snapNow.awaitingConnectResult) {
+                val anyActive = snapNow.isConnected ||
+                    snapNow.castPhoneInternalAudio ||
+                    snapNow.sharePhoneMic
+                if (!filled || !anyActive || pollAttempt != snapNow.connectAttemptId || snapNow.awaitingConnectResult) {
                     delay(60)
                     continue
                 }
-                AudioEngineService.updateProtocolMismatchFromTelemetry(telemetryBuf)
+                if (snapNow.isConnected) {
+                    AudioEngineService.updateProtocolMismatchFromTelemetry(telemetryBuf)
+                }
                 vm.updateTelemetry(telemetryBuf)
+                if (snapNow.sharePhoneMic) {
+                    val packedMicCfg = withContext(Dispatchers.IO) {
+                        runCatching { AudioEngineService.nativeGetPhoneMicProcessingConfig() }
+                            .getOrDefault(0L)
+                    }
+                    vm.applyHostMicProcessingPacked(packedMicCfg)
+                }
                 val authErrs = telemetryBuf.getOrElse(5) { 0L }
                 val afterSnap = vm.uiState.value
                 if (afterSnap.isConnected && !afterSnap.awaitingConnectResult && authErrs > afterSnap.lastHandledAuthFailures) {
@@ -1097,13 +1177,18 @@ private fun MainScreenContent(
         }
     }
 
+    var autoUsbPermPromptedTarget by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(
         state.isConnected,
         state.awaitingConnectResult,
         state.hostAddress,
         autoUsbHandoffEnabled,
-        usbHandoffCandidate
+        usbHandoffCandidate,
+        hasLocalNetworkPerm
     ) {
+        if (usbHandoffCandidate == null || hasLocalNetworkPerm) {
+            autoUsbPermPromptedTarget = null
+        }
         if (state.awaitingConnectResult) return@LaunchedEffect
         val eligible = UsbHandoffMonitor.shouldAutoTriggerHandoff(
             currentHostAddress = state.hostAddress,
@@ -1111,8 +1196,35 @@ private fun MainScreenContent(
             autoEnabled = autoUsbHandoffEnabled,
             candidate = usbHandoffCandidate
         )
-        if (eligible != null && vm.triggerUsbFastHandoff(context)) {
-            snackbarHostState.showSnackbar("Auto-switched to ${eligible.displayLabel}")
+        if (eligible != null) {
+            val targetAddr = eligible.toHostAddress(
+                UsbHandoffMonitor.extractPort(state.hostAddress)
+            )
+            if (!MainActivity.isLoopbackAddress(targetAddr) &&
+                !AudioEngineService.isLoopbackHost(targetAddr) &&
+                Build.VERSION.SDK_INT >= MainActivity.API_LEVEL_ANDROID_17 &&
+                !MainActivity.hasLocalNetworkPermission(context)
+            ) {
+                if (autoUsbPermPromptedTarget != targetAddr) {
+                    autoUsbPermPromptedTarget = targetAddr
+                    val cleanPin = state.pinCode.trim().ifEmpty {
+                        HostPinStore.getPin(prefs, targetAddr).trim()
+                    }
+                    hasLocalNetworkPerm = false
+                    vm.update {
+                        it.copy(
+                            pendingLocalNetworkAction = PendingLocalNetworkAction.Connect(
+                                targetAddr,
+                                true,
+                                cleanPin
+                            )
+                        )
+                    }
+                    localNetworkPermLauncher.launch(MainActivity.PERMISSION_ACCESS_LOCAL_NETWORK)
+                }
+            } else if (vm.triggerUsbFastHandoff(context)) {
+                snackbarHostState.showSnackbar("Switching to ${eligible.displayLabel}...")
+            }
         }
     }
 
@@ -1216,7 +1328,24 @@ private fun MainScreenContent(
                                     action = AudioEngineService.ACTION_STOP_CLIENT_ONLY
                                 }
                             )
-                            vm.update { it.copy(awaitingConnectResult = false, isConnected = false) }
+                            vm.update {
+                                it.copy(
+                                    awaitingConnectResult = false,
+                                    isConnected = false,
+                                    connectAttemptId = it.connectAttemptId + 1
+                                )
+                            }
+                            AudioEngineService.resetProtocolMismatchState()
+                            val partyOrMicActive = vm.uiState.value.castPhoneInternalAudio ||
+                                vm.uiState.value.sharePhoneMic ||
+                                AudioEngineService.isPartyCasting ||
+                                AudioEngineService.isPartyCastStarting ||
+                                AudioEngineService.isPhoneMicActive
+                            if (!partyOrMicActive) {
+                                vm.resetTelemetry()
+                            } else {
+                                vm.resetClientTelemetry()
+                            }
                         },
                         onRequestLocalNetworkPerm = {
                             localNetworkPermLauncher.launch(MainActivity.PERMISSION_ACCESS_LOCAL_NETWORK)
@@ -1249,6 +1378,10 @@ private fun MainScreenContent(
                         onConnectDiscovered = { host ->
                             val savedPin = HostPinStore.getSavedPinForHost(prefs, host.addr)
                             if (host.encrypted && savedPin.isNullOrBlank()) {
+                                // Snapshot prior target before opening ManualPinSheet so Cancel restores it
+                                val prev = vm.uiState.value
+                                manualPinReturnHost = prev.hostAddress
+                                manualPinReturnPin = prev.pinCode
                                 // Unified encrypted host PIN entry via ManualPinSheet (neutral info prompt)
                                 vm.update {
                                     it.copy(
@@ -1345,6 +1478,7 @@ private fun MainScreenContent(
                 } else {
                     LiveStageScreen(
                         telemetryFlow = vm.telemetry,
+                        vuStateFlow = vm.vuState,
                         partyPeersFlow = vm.partyPeers,
                         discoveredHosts = state.discoveredHosts,
                         hostLabel = resolvedHostName,
@@ -1378,6 +1512,7 @@ private fun MainScreenContent(
                             val cleanPin = pin.trim().ifEmpty { HostPinStore.getPin(prefs, addr) }
                             vm.update { it.copy(hostAddress = addr, pinCode = cleanPin) }
                             prefs.edit().putString("last_host_addr", addr).apply()
+                            QuickConnectWidgetProvider.requestWidgetUpdate(context)
                             val snapNow = vm.uiState.value
                             if (snapNow.sharePhoneMic && !snapNow.castPhoneInternalAudio) {
                                 if (startPhoneMicInService()) {
@@ -1485,9 +1620,12 @@ private fun MainScreenContent(
                                     pendingAuthFailureAbort = false,
                                     manualAuthError = null,
                                     manualAuthInfo = null,
-                                    lastHandledAuthFailures = 0L
+                                    lastHandledAuthFailures = 0L,
+                                    connectAttemptId = it.connectAttemptId + 1
                                 )
                             }
+                            AudioEngineService.resetProtocolMismatchState()
+                            vm.resetTelemetry()
                         },
                         onToggleMute = {
                             sendServiceAction(
@@ -1665,7 +1803,14 @@ private fun MainScreenContent(
                         sidetoneGainPct = state.sidetoneGainPct,
                         headsetConnected = state.headsetConnected,
                         onToggleSidetone = { vm.setSidetoneEnabled(it) },
-                        onSidetoneGainChange = { vm.setSidetoneGainPct(it) }
+                        onSidetoneGainChange = { vm.setSidetoneGainPct(it) },
+                        micPickupMode = state.micPickupMode,
+                        micGateThresholdDb = state.micGateThresholdDb,
+                        micRnnoiseEnabled = state.micRnnoiseEnabled,
+                        onSelectMicPickupMode = { vm.setMicPickupMode(it) },
+                        onMicGateThresholdChange = { vm.setMicGateThresholdDb(it, persist = false) },
+                        onMicGateThresholdCommit = { vm.setMicGateThresholdDb(it, persist = true) },
+                        onToggleMicRnnoise = { vm.setMicRnnoiseEnabled(it) }
                     )
                 }
             }
@@ -1847,6 +1992,8 @@ private fun MainScreenContent(
             authInfoMessage = state.manualAuthInfo,
             targetOnlyMode = state.manualPinTargetOnly,
             onSaveTarget = { host, pin ->
+                manualPinReturnHost = null
+                manualPinReturnPin = null
                 vm.update {
                     it.copy(
                         activeSheet = ActiveSheet.NONE,
@@ -1865,7 +2012,6 @@ private fun MainScreenContent(
                     val nextPin = when {
                         hostChanged -> savedPin
                         !current.manualPinUserEdited -> savedPin
-                        savedPin.isNotEmpty() && current.pinCode.isEmpty() -> savedPin
                         else -> current.pinCode
                     }
                     current.copy(
@@ -1881,13 +2027,15 @@ private fun MainScreenContent(
                 vm.update {
                     it.copy(
                         pinCode = nextPin,
-                        manualPinUserEdited = nextPin.isNotEmpty(),
+                        manualPinUserEdited = true,
                         manualAuthError = null,
                         manualAuthInfo = null
                     )
                 }
             },
             onConnect = { host, pin ->
+                manualPinReturnHost = null
+                manualPinReturnPin = null
                 vm.update {
                     it.copy(
                         activeSheet = ActiveSheet.NONE,
@@ -1902,15 +2050,34 @@ private fun MainScreenContent(
                 connectToHost(cleanHost, derivedIsUsb, pin)
             },
             onScanQr = {
-                vm.update { it.copy(activeSheet = ActiveSheet.NONE) }
+                val restoreHost = manualPinReturnHost
+                val restorePin = manualPinReturnPin
+                manualPinReturnHost = null
+                manualPinReturnPin = null
+                vm.update {
+                    it.copy(
+                        hostAddress = restoreHost ?: it.hostAddress,
+                        pinCode = restorePin ?: it.pinCode,
+                        activeSheet = ActiveSheet.NONE,
+                        manualAuthError = null,
+                        manualAuthInfo = null,
+                        manualPinTargetOnly = false
+                    )
+                }
                 launchQrScanner()
             },
             onDismiss = {
                 val cur = vm.uiState.value
                 val hadAuthFailure = cur.pendingAuthFailureAbort || cur.manualAuthError != null
                 val stopFailingStream = hadAuthFailure && cur.isConnected
+                val restoreHost = if (!stopFailingStream) manualPinReturnHost else null
+                val restorePin = if (!stopFailingStream) manualPinReturnPin else null
+                manualPinReturnHost = null
+                manualPinReturnPin = null
                 vm.update {
                     it.copy(
+                        hostAddress = restoreHost ?: it.hostAddress,
+                        pinCode = restorePin ?: it.pinCode,
                         pendingAuthFailureAbort = false,
                         activeSheet = ActiveSheet.NONE,
                         manualAuthError = null,
@@ -1918,11 +2085,23 @@ private fun MainScreenContent(
                         manualPinTargetOnly = false,
                         awaitingConnectResult = if (stopFailingStream) false else it.awaitingConnectResult,
                         lastHandledAuthFailures = if (stopFailingStream) 0L else it.lastHandledAuthFailures,
-                        isConnected = if (stopFailingStream) false else it.isConnected
+                        isConnected = if (stopFailingStream) false else it.isConnected,
+                        connectAttemptId = if (stopFailingStream) it.connectAttemptId + 1 else it.connectAttemptId
                     )
                 }
                 // Stop failing auth stream on dismiss so watchdog/poller does not re-open in a loop
                 if (stopFailingStream) {
+                    AudioEngineService.resetProtocolMismatchState()
+                    val partyOrMicActive = vm.uiState.value.castPhoneInternalAudio ||
+                        vm.uiState.value.sharePhoneMic ||
+                        AudioEngineService.isPartyCasting ||
+                        AudioEngineService.isPartyCastStarting ||
+                        AudioEngineService.isPhoneMicActive
+                    if (!partyOrMicActive) {
+                        vm.resetTelemetry()
+                    } else {
+                        vm.resetClientTelemetry()
+                    }
                     sendServiceAction(
                         context,
                         Intent(context, AudioEngineService::class.java).apply {
@@ -2263,3 +2442,29 @@ private fun LivePartyQrDialog(
         onCopied = onCopied
     )
 }
+
+internal fun resolveWolTargetAddress(currentHostAddr: String, wolIp: String): String {
+    val cleanWol = wolIp.trim()
+    val cleanCur = currentHostAddr.trim()
+    if (cleanWol.isEmpty()) return cleanCur
+    val curHost = if (cleanCur.startsWith("[")) {
+        cleanCur.substringAfter("[").substringBefore("]")
+    } else if (cleanCur.count { it == ':' } == 1) {
+        cleanCur.substringBeforeLast(":")
+    } else {
+        cleanCur
+    }
+    val curPort = if (cleanCur.startsWith("[") && cleanCur.contains("]:")) {
+        cleanCur.substringAfterLast("]:").takeIf { it.isNotEmpty() && it.all(Char::isDigit) }
+    } else if (!cleanCur.startsWith("[") && cleanCur.count { it == ':' } == 1) {
+        cleanCur.substringAfterLast(":").takeIf { it.isNotEmpty() && it.all(Char::isDigit) }
+    } else {
+        null
+    }
+    return if (curHost == cleanWol && curPort != null) {
+        cleanCur
+    } else {
+        cleanWol
+    }
+}
+

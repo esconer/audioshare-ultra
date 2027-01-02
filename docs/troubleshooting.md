@@ -113,7 +113,7 @@ When you hear silence, wrong-channel audio, crackles, or distortion, use the bui
 
 - **Public Network Firewall Block on RNDIS/NCM:** Windows and Linux often classify a newly created USB RNDIS/NCM network interface as a **Public** network and block inbound UDP `65530–65532`. On Windows, click **Open Firewall** in the Desktop GUI (allows UDP `65530–65532` on both Private and Public profiles and purges per-executable `Block` rules); on Linux, allow UDP `65530–65532` in `ufw` or `firewalld`.
 - **Android 17 `ACCESS_LOCAL_NETWORK` Permission:** USB Tethering assigns an RFC1918 local subnet, so Android 17+ requires the **Local Network (`ACCESS_LOCAL_NETWORK`)** permission (unlike `127.0.0.1` USB ADB). Tap **Allow Local Network** in the app or grant it under **Android Settings → Apps → AudioShare Ultra → Permissions**.
-- **Discovery Stays on Wi-Fi:** If both Wi-Fi and USB Tethering are active and auto-discovery keeps picking the Wi-Fi address, open the Desktop **Network** tab, select the PC's USB tether IP address, and connect to that IP directly (or scan its updated QR code).
+- **Discovery Stays on Wi-Fi & Verifying `USB · ADB` vs `USB · Tether`:** Check the peer badge in the Desktop Broadcast view—it explicitly distinguishes **`USB · ADB`** (ADB TCP loopback) from **`USB · Tether`** (RNDIS/NCM UDP). If both Wi-Fi and USB Tethering are active and auto-discovery keeps picking the Wi-Fi address, open the Desktop **Network** tab, select the PC's USB tether IP address, and connect to that IP directly (or scan its updated QR code).
 
 ---
 
@@ -155,7 +155,38 @@ When you hear silence, wrong-channel audio, crackles, or distortion, use the bui
 
 ---
 
-## 10. Android Per-App Audio Capture Outputs Silence
+## 10. Quiet Android Phone Mic (OnePlus / OEM AGC) or PC Speaker Echo
+
+**Symptom:** Phone Mic input sounds too quiet on Android (especially OnePlus / OxygenOS devices), or people on calls hear echo from your PC speakers.
+
+- **Use Desktop Input Boost (`0..+24 dB`):** Android captures with `AAUDIO_INPUT_PRESET_VOICE_RECOGNITION` (`preset = 6`) to avoid muffled OEM voice-call processing, which can produce lower raw RMS levels on some phones. Raise **Input Boost** (`0..+24 dB`) in the Desktop `Mic` workspace—the pre-RNNoise smoother and soft-knee limiter boost speech cleanly without digital clipping.
+- **Enable Speaker-Bleed Ducking (`-15 dB / 5 ms`):** If you are using PC speakers instead of headphones during a call, expand **Advanced Mic Processing** in the Desktop `Mic` workspace (while `Phone Mic` / `VirtualMicForCalls` is active) and toggle **Speaker-Bleed Ducking** on to automatically duck the mic whenever PC playback is active.
+- **Instant Reconnect After Mic Restart:** Phone Mic now assigns a collision-free `stream_epoch` on every start, so toggling Phone Mic off/on reconnects immediately without waiting for a `1.5 s` replay-window timeout.
+
+---
+
+## 11. Cinema Mode Lip-Sync (`mpv` / `VLC`) & Linux PipeWire Double-Sync
+
+**Symptom:** Video and audio drift out of sync in `mpv` or `VLC`, or Linux PipeWire applies an audio delay twice.
+
+- **Verify the Local Endpoint:** With **Cinema Mode** enabled on the Desktop host, check `curl -s http://127.0.0.1:19847/v1/lipsync` to confirm the host is publishing live latency JSON (loopback-only for security).
+- **Avoid Double-Sync on Linux PipeWire:** When using the `scripts/` `mpv` Lua script or `VLC` HTTP bridge, AudioShare Ultra automatically suppresses duplicate PipeWire sink-delay offsets while Cinema Sync is active—do not manually add a second audio delay in both the player and PipeWire.
+
+---
+
+## 12. No Sound on PCs Without Speakers or Headphones Connected (Headless / Muted Output)
+
+**Symptom:** Your phone connects cleanly, but no audio comes out until you plug an AUX cable, headphones, or speakers into the PC—or Windows shows a muted / red `×` speaker icon.
+
+- **Why it happens (Windows):** When nothing is plugged into the 3.5 mm jack (and no HDMI/DisplayPort audio monitor is active), Realtek/motherboard jack-sense marks the analog output as **Not plugged in**, leaving Windows with **zero active playback endpoints**. Windows apps cannot render audio without an active playback device, and WASAPI loopback has nothing to capture. AudioShare Ultra shows a closeable (`×`) warning banner when this happens.
+- **Best no-cable Windows fix (VB-Cable):** Install free, Microsoft-signed [VB-Audio Virtual Cable](https://vb-audio.com/Cable/) and set **CABLE Input** as your Windows default playback device. AudioShare Ultra's WASAPI loopback captures `CABLE Input` with zero physical speakers attached and keeps the PC physically silent.
+- **Quick Windows hardware workarounds:** Plug in any 3.5 mm AUX cable, headphones, or dummy plug; switch the Windows default playback device to an HDMI/DisplayPort monitor; or disable **Front Panel Jack Detection** in Realtek Audio Console if your motherboard supports it.
+- **Check Windows master mute:** Some Realtek/OEM audio drivers mute WASAPI loopback together with the Windows master speaker mute. If AudioShare Ultra shows the closeable (`×`) **PC audio output is muted** banner while you hear silence, unmute Windows sound or route playback to **VB-Cable (`CABLE Input`)**.
+- **Linux (PipeWire / PulseAudio):** Enable **Virtual Speaker** (`--virtual-speaker`) in AudioShare Ultra to create a native `AudioShare_Ultra` null-sink—no physical speakers or AUX cable required.
+
+---
+
+## 13. Android Per-App Audio Capture Outputs Silence
 
 **Symptom:** **Phone Media & Party Mode** streams silence for a selected app on Android 10+ (API 29+).
 

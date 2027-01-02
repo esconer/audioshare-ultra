@@ -19,7 +19,7 @@ For immediate setup or network fixes, see [Troubleshooting & Tuning](troubleshoo
 - **Hardware/Software Driver Variance:** Whether a Windows audio endpoint applies master volume in hardware (post-loopback) or software (pre-loopback) varies across Realtek, USB DAC, HDMI, and virtual cable drivers.
 
 #### Current Behavior
-- In `crates/host-engine/src/discovery_and_os.rs`, `HostVolumeMonitor` runs the Windows COM `IAudioEndpointVolume` poller (`run_windows_volume_monitor`) only when **`should_mirror_windows_volume(opt_in, virtual_speaker_active)`** is `true`:
+- In `crates/host-engine/src/discovery_and_os.rs`, `HostVolumeMonitor` mirrors Windows master volume into `HostTelemetry::host_volume` only when **`should_mirror_windows_volume(opt_in, virtual_speaker_active)`** is `true` (on health-only ticks when mirroring is off, `run_windows_volume_monitor` checks endpoint presence and mute status without mirroring the volume scalar):
   1. Enable **Virtual Speaker** on the Windows host, **and**
   2. Enable the opt-in toggle in the Desktop **TX** (Broadcast) workspace: **`Opt-in: mirror Windows master volume slider to receivers while Virtual Speaker is active`** (`enable_volume_mirror`, default `false`).
 - Disabling the toggle or turning off Virtual Speaker immediately restores `HostTelemetry::host_volume` to unity (`100%`) so manual volume control never double-attenuates.

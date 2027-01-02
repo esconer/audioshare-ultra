@@ -1,13 +1,15 @@
 //! Loopback audio capture, preview sink, wakeup signaling, and capture pacing/DSP helpers.
 
+use std::cell::UnsafeCell;
 #[cfg(not(target_os = "android"))]
 use std::sync::atomic::{AtomicBool, AtomicUsize};
+#[cfg(target_os = "android")]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(not(target_os = "android"))]
 use std::sync::Arc;
 #[cfg(target_os = "linux")]
 use std::sync::OnceLock;
-use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
 #[cfg(not(target_os = "android"))]
@@ -25,51 +27,129 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use crate::promote_thread_realtime;
 use crate::HostEngine;
 
-/// Wait-free producer wakeup from OS audio capture callbacks to `realtime_tx_loop`.
-/// Uses a token-based `Thread::unpark` / `park_timeout` primitive paired with an
-/// atomic sequence counter and `RwLock<Option<Thread>>` consumer registration:
-/// `notify()` never blocks the RT capture callback and cannot lose a wakeup.
+#[repr(align(64))]
+pub(crate) struct CachePadded<T>(pub(crate) T);
+
+/// Bit 0 marks an active consumer thread registration writing `waiter`.
+const WAITER_WRITING: usize = 1;
+/// Bits `1..` count active `notify()` / check readers holding shared access to `waiter`.
+const WAITER_READER_INC: usize = 2;
+
+/// Wait-free producer wakeup from OS audio capture callbacks to consumer RT loops.
+/// Uses a token-based `Thread::unpark` / `park_timeout` primitive paired with a
+/// cache-line-isolated atomic sequence counter and an atomic reader-count /
+/// writer-bit slot for consumer registration:
+/// - `notify()` is strictly wait-free (bounded O(1) atomic ops, zero locks,
+///   zero retry loops, zero heap allocations).
+/// - `seq` and `waiter_state` sit on separate 64-byte cache lines to eliminate
+///   false sharing between the RT callback producer and consumer thread.
+/// - `SeqCst` ordering across `seq.fetch_add` / `waiter_state.fetch_add` in
+///   `notify()` and `waiter_state.fetch_sub` / `seq.load` after registration in
+///   `wait_bounded()` guarantees zero lost wakeups even when consumer
+///   re-registration collides directly with `notify()`.
 pub(crate) struct CaptureWakeup {
-    pub(crate) seq: AtomicU64,
-    pub(crate) waiter: RwLock<Option<std::thread::Thread>>,
+    pub(crate) seq: CachePadded<AtomicU64>,
+    waiter_state: CachePadded<AtomicUsize>,
+    waiter: UnsafeCell<Option<std::thread::Thread>>,
 }
+
+// SAFETY: Access to `waiter` is synchronized by `waiter_state`:
+// - Readers increment `waiter_state` by `WAITER_READER_INC` with `SeqCst` and
+//   only read `&*self.waiter.get()` when `WAITER_WRITING` is clear.
+// - Writers only set `WAITER_WRITING` via CAS from `0` (zero readers, zero
+//   other writers), write `*self.waiter.get()`, and clear `WAITER_WRITING` with
+//   `SeqCst`.
+unsafe impl Send for CaptureWakeup {}
+unsafe impl Sync for CaptureWakeup {}
 
 impl CaptureWakeup {
     pub fn new() -> Self {
         Self {
-            seq: AtomicU64::new(0),
-            waiter: RwLock::new(None),
+            seq: CachePadded(AtomicU64::new(0)),
+            waiter_state: CachePadded(AtomicUsize::new(0)),
+            waiter: UnsafeCell::new(None),
         }
     }
 
     #[inline]
     #[cfg_attr(target_os = "android", allow(dead_code))]
     pub fn notify(&self) {
-        self.seq.fetch_add(1, Ordering::SeqCst);
-        if let Ok(guard) = self.waiter.try_read() {
-            if let Some(ref waiter) = *guard {
-                waiter.unpark();
+        // N1: Bump sequence before reading the waiter slot.
+        self.seq.0.fetch_add(1, Ordering::SeqCst);
+        // N2: Wait-free reader entry (single atomic fetch_add, never spins).
+        // Pairs in SeqCst total order with W3 (fetch_sub(WAITER_WRITING)) so
+        // if we observe WAITER_WRITING != 0 and skip unpark(), the registering
+        // consumer's W4 (seq.load(SeqCst)) is guaranteed to observe N1.
+        let prev = self
+            .waiter_state
+            .0
+            .fetch_add(WAITER_READER_INC, Ordering::SeqCst);
+        if prev & WAITER_WRITING == 0 {
+            // SAFETY: WAITER_WRITING was 0 when we entered as a reader; any
+            // writer must CAS from 0 to WAITER_WRITING so it cannot run while
+            // our reader count is non-zero.
+            let waiter = unsafe { &*self.waiter.get() };
+            if let Some(ref thread) = *waiter {
+                thread.unpark();
             }
+        }
+        self.waiter_state
+            .0
+            .fetch_sub(WAITER_READER_INC, Ordering::Release);
+    }
+
+    #[inline]
+    fn ensure_waiter_registered(&self) {
+        let current_id = std::thread::current().id();
+        let prev = self
+            .waiter_state
+            .0
+            .fetch_add(WAITER_READER_INC, Ordering::Acquire);
+        let matches = if prev & WAITER_WRITING == 0 {
+            // SAFETY: WAITER_WRITING was 0 on entry; reader count prevents writers.
+            let waiter = unsafe { &*self.waiter.get() };
+            waiter.as_ref().map(|t| t.id()) == Some(current_id)
+        } else {
+            false
+        };
+        self.waiter_state
+            .0
+            .fetch_sub(WAITER_READER_INC, Ordering::Release);
+        if matches {
+            return;
+        }
+        // Slow path: runs only on the first wait of a new consumer thread.
+        loop {
+            if self
+                .waiter_state
+                .0
+                .compare_exchange_weak(0, WAITER_WRITING, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                // SAFETY: CAS succeeded from 0, so we have exclusive access.
+                unsafe {
+                    *self.waiter.get() = Some(std::thread::current());
+                }
+                // W3: Release write and establish SeqCst order with N2 in notify().
+                self.waiter_state
+                    .0
+                    .fetch_sub(WAITER_WRITING, Ordering::SeqCst);
+                return;
+            }
+            std::hint::spin_loop();
         }
     }
 
     #[inline]
     pub fn wait_bounded(&self, seen_seq: u64, max_wait: Duration) {
-        if self.seq.load(Ordering::Acquire) != seen_seq {
+        if self.seq.0.load(Ordering::Acquire) != seen_seq {
             return;
         }
-        let current_id = std::thread::current().id();
-        let needs_register = {
-            let guard = self.waiter.read().unwrap_or_else(|e| e.into_inner());
-            guard.as_ref().map(|t| t.id()) != Some(current_id)
-        };
-        if needs_register {
-            let mut guard = self.waiter.write().unwrap_or_else(|e| e.into_inner());
-            *guard = Some(std::thread::current());
-        }
+        self.ensure_waiter_registered();
         let deadline = Instant::now() + max_wait;
         loop {
-            if self.seq.load(Ordering::SeqCst) != seen_seq {
+            // W4: SeqCst load paired with N1/N2/W3 guarantees no lost wakeup.
+            if self.seq.0.load(Ordering::SeqCst) != seen_seq {
                 return;
             }
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
@@ -84,7 +164,7 @@ impl CaptureWakeup {
 
     #[inline]
     pub fn current_seq(&self) -> u64 {
-        self.seq.load(Ordering::Acquire)
+        self.seq.0.load(Ordering::Acquire)
     }
 }
 
@@ -792,6 +872,64 @@ impl LoopbackCaptureScratch {
     }
 }
 
+/// Convert a `Duration` into a relative Windows `SetWaitableTimer` due time
+/// (negative 100-nanosecond ticks). Clamps zero to `-1` (smallest non-zero
+/// relative wait) and saturates large durations at `-i64::MAX` so negation
+/// never overflows `i64`.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[inline]
+pub(crate) fn duration_to_win_relative_due_time_100ns(duration: Duration) -> i64 {
+    let ticks_100ns = duration.as_nanos() / 100;
+    let clamped = ticks_100ns.clamp(1, i64::MAX as u128) as i64;
+    -clamped
+}
+
+/// Validate whether a `winmm` `timeBeginPeriod` return code succeeded
+/// (`TIMERR_NOERROR == 0`). Only successful acquisitions may call
+/// `timeEndPeriod` on drop so a failed call never underflows the process timer
+/// period reference count.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[inline]
+pub(crate) const fn is_win_time_begin_period_ok(rc: u32) -> bool {
+    rc == 0
+}
+
+/// RAII guard for Windows `timeBeginPeriod(period_ms)` / `timeEndPeriod(period_ms)`.
+/// Pairs `timeEndPeriod` strictly with successful (`TIMERR_NOERROR == 0`)
+/// acquisitions so drop can never leak or decrement an unrelated caller's count.
+#[cfg(target_os = "windows")]
+pub(crate) struct WinTimerPeriodGuard {
+    period_ms: u32,
+}
+
+#[cfg(target_os = "windows")]
+impl WinTimerPeriodGuard {
+    pub(crate) fn acquire(period_ms: u32) -> Option<Self> {
+        #[link(name = "winmm")]
+        extern "system" {
+            fn timeBeginPeriod(u_period: u32) -> u32;
+        }
+        // SAFETY: `timeBeginPeriod` is thread-safe and ref-counted per process.
+        let rc = unsafe { timeBeginPeriod(period_ms) };
+        is_win_time_begin_period_ok(rc).then_some(Self { period_ms })
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for WinTimerPeriodGuard {
+    fn drop(&mut self) {
+        #[link(name = "winmm")]
+        extern "system" {
+            fn timeEndPeriod(u_period: u32) -> u32;
+        }
+        // SAFETY: `self` is only constructed after `timeBeginPeriod(self.period_ms)`
+        // returned `TIMERR_NOERROR (0)`.
+        unsafe {
+            let _ = timeEndPeriod(self.period_ms);
+        }
+    }
+}
+
 /// RAII silent WASAPI render stream that keeps the Windows loopback clock
 /// active between tracks or while audio playback is paused, preventing WASAPI
 /// from suspending loopback callbacks when no other render client is active.
@@ -866,6 +1004,8 @@ pub enum HostCaptureStream {
         _stream: cpal::Stream,
         #[cfg(target_os = "windows")]
         _silent_keepalive: Option<WasapiSilentKeepalive>,
+        #[cfg(target_os = "windows")]
+        _timer_period: Option<WinTimerPeriodGuard>,
     },
 }
 
@@ -904,6 +1044,34 @@ impl Drop for HostCaptureStream {
 }
 
 
+#[cfg(target_os = "linux")]
+static PULSE_SIMPLE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+pub(crate) struct PulseSimpleInFlightGuard {
+    flag: &'static AtomicBool,
+}
+
+#[cfg(target_os = "linux")]
+impl PulseSimpleInFlightGuard {
+    pub(crate) fn try_acquire() -> Option<Self> {
+        Self::try_acquire_flag(&PULSE_SIMPLE_IN_FLIGHT)
+    }
+
+    pub(crate) fn try_acquire_flag(flag: &'static AtomicBool) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self { flag })
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for PulseSimpleInFlightGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+    }
+}
+
 impl HostEngine {
     #[cfg(target_os = "linux")]
     pub(crate) fn spawn_linux_parec_monitor(
@@ -934,8 +1102,12 @@ impl HostEngine {
             .spawn(move || {
                 promote_thread_realtime();
 
-                fn query_default_monitor() -> Option<String> {
-                    if let Ok(out) = crate::discovery_and_os::pactl_command().arg("get-default-source").output() {
+                fn query_default_monitor(running: &AtomicBool) -> Option<String> {
+                    if let Some(out) = crate::discovery_and_os::pactl_output_with_timeout(
+                        &["get-default-source"],
+                        Duration::from_millis(500),
+                        Some(running),
+                    ) {
                         if out.status.success() {
                             let src = String::from_utf8_lossy(&out.stdout).trim().to_string();
                             if src == "AudioShare_Ultra.monitor" {
@@ -943,31 +1115,33 @@ impl HostEngine {
                             }
                         }
                     }
-                    crate::discovery_and_os::pactl_command()
-                        .arg("get-default-sink")
-                        .output()
-                        .ok()
-                        .and_then(|o| {
-                            let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-                            if s.is_empty() {
-                                None
-                            } else {
-                                Some(format!("{}.monitor", s))
-                            }
-                        })
+                    crate::discovery_and_os::pactl_output_with_timeout(
+                        &["get-default-sink"],
+                        Duration::from_millis(500),
+                        Some(running),
+                    )
+                    .and_then(|o| {
+                        let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                        if s.is_empty() {
+                            None
+                        } else {
+                            Some(format!("{}.monitor", s))
+                        }
+                    })
                 }
 
                 // Watch default-sink changes via event-driven `pactl subscribe`
                 // on a dedicated, non-real-time thread (joined cleanly when
                 // `_sink_monitor` drops). Never spawn `pactl` from the RT
                 // capture thread: a 10-100ms subprocess stall would drop audio.
-                let initial_monitor =
-                    query_default_monitor().unwrap_or_else(|| "@DEFAULT_MONITOR@".to_string());
+                let initial_monitor = query_default_monitor(&capture_active)
+                    .unwrap_or_else(|| "@DEFAULT_MONITOR@".to_string());
+                let query_active = Arc::clone(&capture_active);
                 let _sink_monitor = crate::hal::LinuxPactlSubscribeMonitor::start(
                     Arc::clone(&capture_running),
                     Arc::clone(&capture_active),
                     initial_monitor,
-                    query_default_monitor,
+                    move || query_default_monitor(&query_active),
                 );
                 let latest_monitor = _sink_monitor.endpoint_name_handle();
                 let sink_generation = _sink_monitor.generation_handle();
@@ -1060,6 +1234,7 @@ impl HostEngine {
                                         generation,
                                     );
                                 }
+                                capture_nonblocking.store(true, Ordering::SeqCst);
                             }
                         }
                         Err(_) => {
@@ -1069,22 +1244,33 @@ impl HostEngine {
                             //    blocking on a silent sink, so mark the thread
                             //    non-joinable on Drop to prevent stop() deadlock.
                             capture_nonblocking.store(false, Ordering::SeqCst);
-                            if capture_active.load(Ordering::SeqCst)
+                            let ran_pulse = capture_active.load(Ordering::SeqCst)
                                 && capture_running.load(Ordering::Relaxed)
                                 && Self::try_inprocess_pulse_simple_capture(
-                                &current_monitor,
-                                &capture_ring,
-                                &capture_wakeup,
-                                &capture_heartbeat,
-                                &capture_running,
-                                &capture_active,
-                                start_epoch,
-                                &sink_generation,
-                                generation,
-                            ) && capture_active.load(Ordering::Relaxed)
+                                    &current_monitor,
+                                    &capture_ring,
+                                    &capture_wakeup,
+                                    &capture_heartbeat,
+                                    &capture_running,
+                                    &capture_active,
+                                    start_epoch,
+                                    &sink_generation,
+                                    generation,
+                                );
+                            capture_nonblocking.store(true, Ordering::SeqCst);
+                            if ran_pulse
+                                && capture_active.load(Ordering::Relaxed)
                                 && capture_running.load(Ordering::Relaxed)
                             {
-                                std::thread::sleep(Duration::from_millis(50));
+                                let mut rem = Duration::from_millis(50);
+                                while !rem.is_zero()
+                                    && capture_active.load(Ordering::SeqCst)
+                                    && capture_running.load(Ordering::Relaxed)
+                                {
+                                    let step = rem.min(Duration::from_millis(25));
+                                    std::thread::sleep(step);
+                                    rem = rem.saturating_sub(step);
+                                }
                             }
                         }
                     }
@@ -1095,7 +1281,16 @@ impl HostEngine {
                     {
                         let backoff_ms =
                             (50u64 << consecutive_empty_exits.saturating_sub(1).min(6)).min(2_000);
-                        std::thread::sleep(Duration::from_millis(backoff_ms));
+                        let mut rem = Duration::from_millis(backoff_ms);
+                        while !rem.is_zero()
+                            && capture_active.load(Ordering::SeqCst)
+                            && capture_running.load(Ordering::Relaxed)
+                            && sink_generation.load(Ordering::Acquire) == generation
+                        {
+                            let step = rem.min(Duration::from_millis(25));
+                            std::thread::sleep(step);
+                            rem = rem.saturating_sub(step);
+                        }
                     }
                 }
 
@@ -1153,6 +1348,14 @@ impl HostEngine {
         type FnPaSimpleRead =
             unsafe extern "C" fn(*mut core::ffi::c_void, *mut u8, usize, *mut i32) -> i32;
         type FnPaSimpleFree = unsafe extern "C" fn(*mut core::ffi::c_void);
+
+        // Bound blocking `pa_simple_read` fallback to at most one in-flight
+        // session so repeated start/stop cycles while a silent monitor sink
+        // wedges `pa_simple_read` cannot leak unbounded RT threads and
+        // PulseAudio client handles.
+        let Some(_in_flight_guard) = PulseSimpleInFlightGuard::try_acquire() else {
+            return false;
+        };
 
         static PULSE_SIMPLE_LIB: OnceLock<usize> = OnceLock::new();
 
@@ -1291,9 +1494,12 @@ impl HostEngine {
         let sample_format = supported_cfg.sample_format();
         if !matches!(
             sample_format,
-            cpal::SampleFormat::I16
+            cpal::SampleFormat::I8
+                | cpal::SampleFormat::U8
+                | cpal::SampleFormat::I16
                 | cpal::SampleFormat::U16
                 | cpal::SampleFormat::I32
+                | cpal::SampleFormat::U32
                 | cpal::SampleFormat::F32
                 | cpal::SampleFormat::F64
         ) {
@@ -1383,9 +1589,12 @@ impl HostEngine {
                 }};
             }
             match sample_format {
+                cpal::SampleFormat::I8 => build_cap!(i8, |s| (s as f32) * (1.0 / 128.0)),
+                cpal::SampleFormat::U8 => build_cap!(u8, |s| ((s as f32) - 128.0) * (1.0 / 128.0)),
                 cpal::SampleFormat::I16 => build_cap!(i16, |s| (s as f32) * (1.0 / 32768.0)),
                 cpal::SampleFormat::U16 => build_cap!(u16, |s| ((s as f32) - 32768.0) * (1.0 / 32768.0)),
                 cpal::SampleFormat::I32 => build_cap!(i32, |s| i32_capture_to_f32(s)),
+                cpal::SampleFormat::U32 => build_cap!(u32, |s| u32_capture_to_f32(s)),
                 cpal::SampleFormat::F64 => build_cap!(f64, |s| s as f32),
                 cpal::SampleFormat::F32 => build_cap!(@inner f32, |src, _tmp| src),
                 _ => {
@@ -1401,6 +1610,9 @@ impl HostEngine {
             .map_err(|e| format!("Failed to build loopback stream: {}", e))?;
 
         #[cfg(target_os = "windows")]
+        let _timer_period = WinTimerPeriodGuard::acquire(1);
+
+        #[cfg(target_os = "windows")]
         let _silent_keepalive = WasapiSilentKeepalive::start(&device, &supported_cfg);
 
         stream
@@ -1410,6 +1622,8 @@ impl HostEngine {
             _stream: stream,
             #[cfg(target_os = "windows")]
             _silent_keepalive,
+            #[cfg(target_os = "windows")]
+            _timer_period,
         })
     }
 
@@ -1451,5 +1665,53 @@ pub(crate) fn apply_raised_cosine_fade_in(pcm: &mut [f32; SUBFRAME_STEREO_SAMPLE
 #[inline]
 pub(crate) fn i32_capture_to_f32(sample: i32) -> f32 {
     ((sample as f64) * (1.0 / 2_147_483_648.0)) as f32
+}
+
+#[cfg_attr(target_os = "android", allow(dead_code))]
+#[inline]
+pub(crate) fn u32_capture_to_f32(sample: u32) -> f32 {
+    (((sample as f64) - 2_147_483_648.0) * (1.0 / 2_147_483_648.0)) as f32
+}
+
+#[cfg(test)]
+mod win_rt_tests {
+    use super::*;
+
+    #[test]
+    fn win_relative_due_time_clamps_zero_and_converts_subms() {
+        assert_eq!(duration_to_win_relative_due_time_100ns(Duration::ZERO), -1);
+        assert_eq!(
+            duration_to_win_relative_due_time_100ns(Duration::from_nanos(50)),
+            -1
+        );
+        assert_eq!(
+            duration_to_win_relative_due_time_100ns(Duration::from_nanos(100)),
+            -1
+        );
+        assert_eq!(
+            duration_to_win_relative_due_time_100ns(Duration::from_micros(2500)),
+            -25_000
+        );
+        assert_eq!(
+            duration_to_win_relative_due_time_100ns(Duration::from_millis(1)),
+            -10_000
+        );
+    }
+
+    #[test]
+    fn win_relative_due_time_saturates_without_overflow() {
+        assert_eq!(
+            duration_to_win_relative_due_time_100ns(Duration::MAX),
+            -i64::MAX
+        );
+    }
+
+    #[test]
+    fn win_time_begin_period_only_accepts_timerr_noerror() {
+        assert!(is_win_time_begin_period_ok(0));
+        assert!(!is_win_time_begin_period_ok(1));
+        assert!(!is_win_time_begin_period_ok(97)); // TIMERR_NOCANDO
+        assert!(!is_win_time_begin_period_ok(u32::MAX));
+    }
 }
 

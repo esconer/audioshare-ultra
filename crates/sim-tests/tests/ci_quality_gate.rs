@@ -672,6 +672,7 @@ fn gate_packet_trace_ring_csv_roundtrip() {
             bt_coex: false,
             encrypted: true,
             capture_wavs: false,
+            gaming: false,
         },
     );
     let r = &outcome.report;
@@ -860,6 +861,7 @@ fn gate_plc_burst_resync_400_ticks_recovers_cleanly() {
             bt_coex: false,
             encrypted: true,
             capture_wavs: false,
+            gaming: false,
         },
     );
     let r = &outcome.report;

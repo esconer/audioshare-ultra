@@ -159,6 +159,7 @@ internal fun vuPctToDbLabel(pct: Int): String = VU_PCT_DB_LABELS[pct.coerceIn(0,
 @Composable
 fun LiveStageScreen(
     telemetryFlow: StateFlow<TelemetrySnapshot>,
+    vuStateFlow: StateFlow<TelemetryVuState>,
     partyPeersFlow: StateFlow<List<PartyPeerUiState>>,
     discoveredHosts: List<DiscoveredHostItem>,
     hostLabel: String,
@@ -230,7 +231,13 @@ fun LiveStageScreen(
     headsetConnected: Boolean = false,
     onToggleSidetone: (Boolean) -> Unit = {},
     onSidetoneGainChange: (Int) -> Unit = {},
-    auraRgb: Int? = null
+    micPickupMode: Int = 0,
+    micGateThresholdDb: Int = -45,
+    micRnnoiseEnabled: Boolean = false,
+    onSelectMicPickupMode: (Int) -> Unit = {},
+    onMicGateThresholdChange: (Int) -> Unit = {},
+    onMicGateThresholdCommit: (Int) -> Unit = {},
+    onToggleMicRnnoise: (Boolean) -> Unit = {}
 ) {
     val tokens = LocalStudioTokens.current
     val haptic = LocalHapticFeedback.current
@@ -385,6 +392,7 @@ fun LiveStageScreen(
                                 ) {
                                     HeroAudioHaloCard(
                                         telemetryFlow = telemetryFlow,
+                                        vuStateFlow = vuStateFlow,
                                         isConnected = isConnected,
                                         isLocallyMuted = isLocallyMuted,
                                         gamingLock = gamingLock,
@@ -399,8 +407,7 @@ fun LiveStageScreen(
                                         onOpenSpatial = onOpenSpatialSheet,
                                         onClearLocalMute = onClearLocalMute,
                                         onSwitchToUsbDirect = onSwitchToUsbDirect,
-                                        onOpenManualPin = onOpenManualPin,
-                                        auraRgb = auraRgb
+                                        onOpenManualPin = onOpenManualPin
                                     )
                                 }
                                 Column(
@@ -438,6 +445,7 @@ fun LiveStageScreen(
                         } else {
                             HeroAudioHaloCard(
                                 telemetryFlow = telemetryFlow,
+                                vuStateFlow = vuStateFlow,
                                 isConnected = isConnected,
                                 isLocallyMuted = isLocallyMuted,
                                 gamingLock = gamingLock,
@@ -452,8 +460,7 @@ fun LiveStageScreen(
                                 onOpenSpatial = onOpenSpatialSheet,
                                 onClearLocalMute = onClearLocalMute,
                                 onSwitchToUsbDirect = onSwitchToUsbDirect,
-                                onOpenManualPin = onOpenManualPin,
-                                auraRgb = auraRgb
+                                onOpenManualPin = onOpenManualPin
                             )
                             StreamFeelCard(
                                 streamPreset = streamPreset,
@@ -497,7 +504,7 @@ fun LiveStageScreen(
                                 verticalAlignment = Alignment.Top
                             ) {
                                 WirelessMicCard(
-                                    telemetryFlow = telemetryFlow,
+                                    vuStateFlow = vuStateFlow,
                                     hostLabel = hostLabel,
                                     hostAddress = hostAddress,
                                     isConnected = isConnected,
@@ -514,11 +521,19 @@ fun LiveStageScreen(
                                     sidetoneGainPct = sidetoneGainPct,
                                     headsetConnected = headsetConnected,
                                     onSetSidetoneEnabled = onToggleSidetone,
-                                    onSetSidetoneGainPct = onSidetoneGainChange
+                                    onSetSidetoneGainPct = onSidetoneGainChange,
+                                    micPickupMode = micPickupMode,
+                                    micGateThresholdDb = micGateThresholdDb,
+                                    micRnnoiseEnabled = micRnnoiseEnabled,
+                                    onSelectMicPickupMode = onSelectMicPickupMode,
+                                    onMicGateThresholdChange = onMicGateThresholdChange,
+                                    onMicGateThresholdCommit = onMicGateThresholdCommit,
+                                    onToggleMicRnnoise = onToggleMicRnnoise
                                 )
                                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                                     PartyBroadcastCard(
                                         telemetryFlow = telemetryFlow,
+                                        vuStateFlow = vuStateFlow,
                                         partyPeersFlow = partyPeersFlow,
                                         hostLabel = hostLabel,
                                         castPhoneInternalAudio = castPhoneInternalAudio,
@@ -543,7 +558,7 @@ fun LiveStageScreen(
                             }
                         } else {
                             WirelessMicCard(
-                                telemetryFlow = telemetryFlow,
+                                vuStateFlow = vuStateFlow,
                                 hostLabel = hostLabel,
                                 hostAddress = hostAddress,
                                 isConnected = isConnected,
@@ -559,11 +574,19 @@ fun LiveStageScreen(
                                 sidetoneGainPct = sidetoneGainPct,
                                 headsetConnected = headsetConnected,
                                 onSetSidetoneEnabled = onToggleSidetone,
-                                onSetSidetoneGainPct = onSidetoneGainChange
+                                onSetSidetoneGainPct = onSidetoneGainChange,
+                                micPickupMode = micPickupMode,
+                                micGateThresholdDb = micGateThresholdDb,
+                                micRnnoiseEnabled = micRnnoiseEnabled,
+                                onSelectMicPickupMode = onSelectMicPickupMode,
+                                onMicGateThresholdChange = onMicGateThresholdChange,
+                                    onMicGateThresholdCommit = onMicGateThresholdCommit,
+                                onToggleMicRnnoise = onToggleMicRnnoise
                             )
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                                 PartyBroadcastCard(
                                     telemetryFlow = telemetryFlow,
+                                    vuStateFlow = vuStateFlow,
                                     partyPeersFlow = partyPeersFlow,
                                     hostLabel = hostLabel,
                                     castPhoneInternalAudio = castPhoneInternalAudio,
@@ -731,7 +754,7 @@ private fun LiveTopStatusBar(
             .map {
                 TopStatusBarSlice(
                     estimatedLatencyTenthsMs = it.estimatedLatencyTenthsMs,
-                    authRejected = it.authErrors > 5L,
+                    authRejected = it.authErrors > AUTH_ERROR_WARNING_THRESHOLD,
                     hostSilent = it.hostSilenceSec >= 3L
                 )
             }
@@ -740,7 +763,7 @@ private fun LiveTopStatusBar(
         initial = telemetryFlow.value.let {
             TopStatusBarSlice(
                 estimatedLatencyTenthsMs = it.estimatedLatencyTenthsMs,
-                authRejected = it.authErrors > 5L,
+                authRejected = it.authErrors > AUTH_ERROR_WARNING_THRESHOLD,
                 hostSilent = it.hostSilenceSec >= 3L
             )
         }

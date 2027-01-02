@@ -84,11 +84,21 @@ Need manual control beyond the three presets? Select a specific `QualityProfile`
 
 ---
 
+> **PC with no speakers or headphones plugged in?** Windows requires at least one active playback endpoint to render audio. On a headless Windows PC (or one with nothing plugged into the 3.5 mm jack), either plug in an AUX/headphone/HDMI output or install free [VB-Audio Virtual Cable](https://vb-audio.com/Cable/) and set **CABLE Input** as Windows' default playback device. On Linux, simply enable **Virtual Speaker** (`--virtual-speaker`). See [Troubleshooting](troubleshooting.md) for details.
+
+---
+
 ## 5. Use Android Phone as a PC Microphone (Phone → PC)
 
 Use your Android phone as a wireless or USB PC microphone in Discord, Zoom, OBS, Google Meet, or Teams over UDP port `65532`, with built-in **RNNoise** (`nnnoiseless`) denoising, click-free **Push-to-Talk (PTT)**, and **`<10 ms` Android mic sidetone** (local voice monitoring with mandatory headset feedback lockout).
 
 The Desktop Studio Console top bar provides split 1-click inbound controls—**`Phone Mic`** (routes to a PC Virtual Mic for calls) and **`Phone → Spk`** (plays inbound phone audio on your PC speakers)—alongside the dedicated **Mic** (`Phone → PC Inbound`, `Ctrl+3`) workspace.
+
+### Tuning Phone Mic Gain & Echo (Input Boost & Speaker-Bleed Ducking)
+
+- **Android `VOICE_RECOGNITION` Capture + `0..+24 dB` Input Boost:** Android uses `AAUDIO_INPUT_PRESET_VOICE_RECOGNITION` (bypassing OEM voice-call AGC) with a smooth pre-RNNoise **Input Boost** (`0..+24 dB`) and soft-knee limiter on Desktop (`Mic` workspace) so quiet phones stay loud and clean without clipping.
+- **Opt-In Speaker-Bleed Ducking (`-15 dB / 5 ms`):** When using your phone mic near PC speakers instead of headphones, expand **Advanced Mic Processing** in the Desktop `Mic` workspace (active in `Phone Mic` / `VirtualMicForCalls` mode) and enable **Speaker-Bleed Ducking** to attenuate speaker bleed by `-15 dB` within `5 ms` whenever PC playback is active.
+- **USB Transport Badges:** Connected wired devices are labeled **`USB · ADB`** (ADB TCP tunnel) or **`USB · Tether`** (RNDIS/NCM USB tethering) in the Desktop host view so you can verify which wired transport is active at a glance.
 
 ### Linux (Zero-Config PipeWire / PulseAudio Virtual Mic)
 
@@ -111,8 +121,9 @@ The Desktop Studio Console top bar provides split 1-click inbound controls—**`
 ### Desktop Studio Console v4 (`audioshare-gui`)
 
 - **Themes (`Ctrl+,` Preferences):** Toggle **Carbon-Obsidian Dark Theme** (default) on or off (off switches to the **Braun Warm Aluminum** daylight console).
-- **Double-Click Slider Reset:** **Double-click** any slider, machined fader, or parametric EQ node to reset it to its default value (`0.0 dB` / default). Hold **Shift + drag** for `0.1` fine trim.
+- **Double-Click Slider Reset:** **Double-click** any slider, machined fader, or parametric EQ node to reset it to its default value (`0.0 dB` / default). Hold **Shift + drag** on machined faders for `0.1` fine trim.
 - **Separated Quit Button & System Tray:** The bottom-left sidebar rail places a dedicated **Quit AudioShare Ultra** power button below **Preferences** (with a **Stop Streams & Quit** confirmation modal when streaming), and native system tray controls keep the host tucked away cleanly.
+- **Cinema Mode Lip-Sync (`127.0.0.1:19847/v1/lipsync` + `mpv` / `VLC`):** Enable **Cinema Mode** in the Broadcast workspace to expose the host's live end-to-end audio delay on `http://127.0.0.1:19847/v1/lipsync`. Pair it with the bundled `mpv` Lua script or `VLC` sync bridge in `scripts/` to keep local movie playback automatically lip-synced (on Linux PipeWire, Cinema Mode suppresses duplicate system-wide offset adjustments when a player bridge is active).
 - **Windows Bluetooth VLC Sync Card:** When a Windows host detects a connected Bluetooth receiver (`> 40 ms` BT hardware delay), the Broadcast tab shows a closeable VLC audio-track sync hint (`-<offset> ms`) so video playback stays lip-synced.
 - **Studio DSP (`RX` / Listen workspace, `Ctrl+2`):**
   - **3-Band Parametric EQ** (`Sub-Bass 90 Hz`, `Vocal Presence 2.5 kHz`, `Treble Air 10 kHz`) with **DSP Bypass**, **Reset Flat**, and 1-click **Sound Profiles** (`Flat (Studio)`, `Bass Boost`, `Vocal / Podcast`, `FPS Footsteps`, `Harman Target`).

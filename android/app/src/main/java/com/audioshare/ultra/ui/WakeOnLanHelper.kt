@@ -145,10 +145,10 @@ object WakeOnLanHelper {
             .mapNotNull { line ->
                 val parts = line.split("|")
                 val name = parts.getOrNull(0)?.trim().orEmpty()
-                val mac = parts.getOrNull(1)?.trim().orEmpty()
+                val normMac = normalizeMac(parts.getOrNull(1)?.trim().orEmpty())
                 val ip = parts.getOrNull(2)?.trim().orEmpty()
-                if (name.isEmpty() || parseMacBytes(mac) == null) null
-                else WolHostEntry(name = name, mac = mac, lastIp = ip)
+                if (name.isEmpty() || normMac == null) null
+                else WolHostEntry(name = name, mac = normMac, lastIp = ip)
             }
     }
 
@@ -172,7 +172,8 @@ object WakeOnLanHelper {
     }
 
     fun removeHost(prefs: SharedPreferences, mac: String): List<WolHostEntry> {
-        val updated = loadSavedHosts(prefs).filterNot { it.mac.equals(mac, ignoreCase = true) }
+        val targetMac = normalizeMac(mac) ?: mac.trim()
+        val updated = loadSavedHosts(prefs).filterNot { it.mac.equals(targetMac, ignoreCase = true) }
         persistHosts(prefs, updated)
         return updated
     }

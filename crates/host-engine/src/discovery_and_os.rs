@@ -381,103 +381,22 @@ fn beacon_payload_with_mac(
 }
 
 /// Build a discovery beacon payload with optional trailing Wake-on-LAN MAC
-/// (`|mac=...`) and optional text-only "Now Playing" metadata
-/// (`|np_state=...|np_title=...|np_artist=...`).
+/// (`|mac=...`), preserving the legacy function signature while deliberately
+/// omitting all plaintext Now-Playing (`np_*`) fields.
 ///
-/// Enforces a hard `<= 255` UTF-8 byte cap (truncating `np_artist`, then
-/// `np_title`, cleanly on UTF-8 char boundaries, or omitting `np_*` when base +
-/// MAC leaves insufficient room) so every v1.2 beacon fits inside v1.1.x's
-/// 256-byte UDP receive buffer without `WSAEMSGSIZE` or mid-codepoint splits.
+/// Connected clients receive Now-Playing updates exclusively over unicast
+/// encrypted `ASULMET1` packets. Enforces a hard `<= 255` UTF-8 byte cap.
 pub fn beacon_payload_with_metadata(
     host_label: &str,
     stream_port: u16,
     encrypted: bool,
     mac: Option<&str>,
-    now_playing: Option<&NowPlayingMetadata>,
+    _now_playing: Option<&NowPlayingMetadata>,
 ) -> String {
-    let mut payload = beacon_payload_with_mac(host_label, stream_port, encrypted, mac);
-    let Some(meta) = now_playing else {
-        return payload;
-    };
-    let sanitized = NowPlayingMetadata::sanitized(&meta.title, &meta.artist, meta.is_playing);
-    if sanitized.is_empty() {
-        return payload;
-    }
-
-    const TITLE_KEY: &str = "|np_title=";
-    const ARTIST_KEY: &str = "|np_artist=";
-    let state_field = format!("|np_state={}", u8::from(sanitized.is_playing));
-
-    let Some(mut remaining) = MAX_BEACON_PAYLOAD_BYTES.checked_sub(payload.len()) else {
-        return payload;
-    };
-    if remaining <= state_field.len() {
-        return payload;
-    }
-    remaining -= state_field.len();
-
-    let (fit_title, fit_artist) = match (!sanitized.title.is_empty(), !sanitized.artist.is_empty()) {
-        (true, true) => {
-            let full_title_len = TITLE_KEY.len() + sanitized.title.len();
-            if full_title_len <= remaining {
-                let artist_budget = remaining - full_title_len;
-                let artist_slice = if artist_budget > ARTIST_KEY.len() {
-                    truncate_utf8_bytes(&sanitized.artist, artist_budget - ARTIST_KEY.len())
-                } else {
-                    ""
-                };
-                (sanitized.title.as_str(), artist_slice)
-            } else if remaining > TITLE_KEY.len() {
-                (
-                    truncate_utf8_bytes(&sanitized.title, remaining - TITLE_KEY.len()),
-                    "",
-                )
-            } else {
-                ("", "")
-            }
-        }
-        (true, false) => {
-            if remaining > TITLE_KEY.len() {
-                (
-                    truncate_utf8_bytes(&sanitized.title, remaining - TITLE_KEY.len()),
-                    "",
-                )
-            } else {
-                ("", "")
-            }
-        }
-        (false, true) => {
-            if remaining > ARTIST_KEY.len() {
-                (
-                    "",
-                    truncate_utf8_bytes(&sanitized.artist, remaining - ARTIST_KEY.len()),
-                )
-            } else {
-                ("", "")
-            }
-        }
-        (false, false) => ("", ""),
-    };
-
-    if fit_title.is_empty() && fit_artist.is_empty() {
-        return payload;
-    }
-
-    payload.push_str(&state_field);
-    if !fit_title.is_empty() {
-        payload.push_str(TITLE_KEY);
-        payload.push_str(fit_title);
-    }
-    if !fit_artist.is_empty() {
-        payload.push_str(ARTIST_KEY);
-        payload.push_str(fit_artist);
-    }
-    if let Some(rgb) = meta.aura_rgb {
-        let rgb_field = format!("|np_rgb={}", crate::media_metadata::format_aura_rgb_hex(rgb));
-        if payload.len() + rgb_field.len() <= MAX_BEACON_PAYLOAD_BYTES {
-            payload.push_str(&rgb_field);
-        }
-    }
+    // Plaintext Now-Playing metadata is intentionally omitted from LAN
+    // discovery beacons to prevent passive LAN sniffing and broadcast bloat.
+    // Connected clients receive track updates over encrypted unicast ASULMET1.
+    let payload = beacon_payload_with_mac(host_label, stream_port, encrypted, mac);
     debug_assert!(payload.len() <= MAX_BEACON_PAYLOAD_BYTES);
     payload
 }
@@ -515,7 +434,8 @@ pub type ParsedBeaconFields<'a> = (&'a str, u16, bool, Option<String>, Option<No
 /// "Now Playing" metadata attributes.
 pub fn parse_beacon_fields_with_metadata(rest: &str) -> Option<ParsedBeaconFields<'_>> {
     let (hostname, port, encrypted, mac) = parse_beacon_fields_with_mac(rest)?;
-    let now_playing = NowPlayingMetadata::from_beacon_fields(rest);
+    // Plaintext np_* beacon fields are ignored; metadata arrives via authenticated ASULMET1.
+    let now_playing: Option<NowPlayingMetadata> = None;
     Some((hostname, port, encrypted, mac, now_playing))
 }
 
@@ -586,9 +506,66 @@ pub(crate) fn pactl_command() -> Command {
     cmd
 }
 
+/// Run `pactl <args>` with a bounded timeout and optional cancellation flag so a
+/// wedged PipeWire/PulseAudio daemon can never hang `Drop` or UI shutdown threads.
+#[cfg(target_os = "linux")]
+pub(crate) fn pactl_output_with_timeout(
+    args: &[&str],
+    timeout: Duration,
+    running: Option<&AtomicBool>,
+) -> Option<std::process::Output> {
+    use std::io::Read;
+    const MAX_PACTL_STDOUT_BYTES: u64 = 4 * 1024 * 1024;
+    let mut child = pactl_command()
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    // Drain stdout concurrently on a helper thread so large outputs (e.g.
+    // `pactl list sink-inputs`) can never fill the OS pipe buffer and deadlock
+    // before `try_wait()` observes exit.
+    let stdout_pipe = child.stdout.take();
+    let reader_handle = stdout_pipe.map(|pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.take(MAX_PACTL_STDOUT_BYTES).read_to_end(&mut buf);
+            buf
+        })
+    });
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            let stdout = reader_handle
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            return Some(std::process::Output {
+                status,
+                stdout,
+                stderr: Vec::new(),
+            });
+        }
+        if running.map(|r| !r.load(Ordering::Relaxed)).unwrap_or(false)
+            || Instant::now() >= deadline
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(h) = reader_handle {
+                let _ = h.join();
+            }
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
+#[cfg(target_os = "linux")]
+const PACTL_DEFAULT_TIMEOUT: Duration = Duration::from_secs(2);
+
 #[cfg(target_os = "linux")]
 pub(crate) fn pactl_stdout(args: &[&str]) -> Option<String> {
-    let o = pactl_command().args(args).output().ok()?;
+    let o = pactl_output_with_timeout(args, PACTL_DEFAULT_TIMEOUT, None)?;
     o.status.success().then(|| String::from_utf8_lossy(&o.stdout).into_owned())
 }
 
@@ -601,10 +578,8 @@ pub(crate) fn pactl_stdout_trimmed(args: &[&str]) -> Option<String> {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn pactl_run(args: &[&str]) -> bool {
-    pactl_command()
-        .args(args)
-        .status()
-        .map(|s| s.success())
+    pactl_output_with_timeout(args, PACTL_DEFAULT_TIMEOUT, None)
+        .map(|o| o.status.success())
         .unwrap_or(false)
 }
 
@@ -1218,11 +1193,14 @@ fn run_adb_interruptible(
     }
 }
 
+type AdbSessionHandles = Arc<Mutex<Vec<(Arc<AtomicBool>, std::thread::JoinHandle<()>)>>>;
+
 pub struct AdbUsbWatcher {
     running: Arc<AtomicBool>,
     pub usb_device_connected: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
     tcp_bridge_handle: Option<std::thread::JoinHandle<()>>,
+    session_handles: AdbSessionHandles,
 }
 
 impl AdbUsbWatcher {
@@ -1236,6 +1214,8 @@ impl AdbUsbWatcher {
         // connects cannot spawn unbounded reader/writer thread pairs.
         let active_sessions = Arc::new(AtomicUsize::new(0));
         let watcher_sessions = Arc::clone(&active_sessions);
+        let session_handles: AdbSessionHandles = Arc::new(Mutex::new(Vec::new()));
+        let bridge_session_handles = Arc::clone(&session_handles);
 
         let handle = std::thread::Builder::new()
             .name("as-ultra-adb-watcher".into())
@@ -1365,6 +1345,7 @@ impl AdbUsbWatcher {
                             port,
                             Arc::clone(&bridge_run),
                             Arc::clone(&active_sessions),
+                            Arc::clone(&bridge_session_handles),
                         ),
                         Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(50));
@@ -1381,6 +1362,7 @@ impl AdbUsbWatcher {
             usb_device_connected,
             handle,
             tcp_bridge_handle,
+            session_handles,
         }
     }
 }
@@ -1821,6 +1803,26 @@ fn try_write_adb_frame_direct<W: Write>(
     }
 }
 
+/// Best-effort Linux `TCP_QUICKACK` opt-in to eliminate 40 ms delayed-ACK
+/// stalls on small `ASULCTR3` control frames over `adb reverse`.
+#[cfg(target_os = "linux")]
+#[inline]
+fn enable_tcp_quickack(stream: &TcpStream) {
+    use std::os::unix::io::AsRawFd;
+    let quickack: libc::c_int = 1;
+    // SAFETY: `stream.as_raw_fd()` is a live socket owned by `&TcpStream`, and
+    // `quickack` is a valid stack `c_int` matching `size_of_val(&quickack)`.
+    let _ = unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_QUICKACK,
+            &quickack as *const _ as *const libc::c_void,
+            std::mem::size_of_val(&quickack) as libc::socklen_t,
+        )
+    };
+}
+
 /// Bridge one `adb reverse` TCP connection to the local UDP `HostEngine`
 /// using `[u16_be len][datagram]` framing.
 fn spawn_host_adb_tcp_session(
@@ -1828,6 +1830,7 @@ fn spawn_host_adb_tcp_session(
     host_udp_port: u16,
     host_running: Arc<AtomicBool>,
     active_sessions: Arc<AtomicUsize>,
+    session_handles: AdbSessionHandles,
 ) {
     // Reserve a session slot with a CAS loop. At the cap, drop the accepted
     // stream and return without spawning anything.
@@ -1857,20 +1860,7 @@ fn spawn_host_adb_tcp_session(
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_nodelay(true);
     #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::io::AsRawFd;
-        let quickack: libc::c_int = 1;
-        // Eliminate 40 ms Linux delayed-ACK stalls on small `ASULCTR3` control packets.
-        unsafe {
-            libc::setsockopt(
-                stream.as_raw_fd(),
-                libc::IPPROTO_TCP,
-                libc::TCP_QUICKACK,
-                &quickack as *const _ as *const libc::c_void,
-                std::mem::size_of_val(&quickack) as libc::socklen_t,
-            );
-        }
-    }
+    enable_tcp_quickack(&stream);
     let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
     {
@@ -1915,7 +1905,7 @@ fn spawn_host_adb_tcp_session(
     let slot_in = Arc::clone(&slot);
     let bye_in = Arc::clone(&bye_sent);
     let mut tcp_reader = BufReader::with_capacity(8192, stream);
-    let _ = std::thread::Builder::new()
+    let in_handle = std::thread::Builder::new()
         .name("as-ultra-adb-in".into())
         .spawn(move || {
             let _rt_guard = crate::RealtimeThreadGuard::enter();
@@ -1942,6 +1932,8 @@ fn spawn_host_adb_tcp_session(
                     break;
                 }
                 let _ = udp_tx.send(&pkt[..len]);
+                #[cfg(target_os = "linux")]
+                enable_tcp_quickack(tcp_reader.get_ref());
             }
             alive_in.store(false, Ordering::Release);
             if !bye_in.swap(true, Ordering::AcqRel) {
@@ -1955,7 +1947,7 @@ fn spawn_host_adb_tcp_session(
     let run_out = Arc::clone(&host_running);
     let slot_out = Arc::clone(&slot);
     let bye_out = Arc::clone(&bye_sent);
-    let _ = std::thread::Builder::new()
+    let out_handle = std::thread::Builder::new()
         .name("as-ultra-adb-out".into())
         .spawn(move || {
             let _rt_guard = crate::RealtimeThreadGuard::enter();
@@ -2050,6 +2042,14 @@ fn spawn_host_adb_tcp_session(
             let _ = tcp_writer.shutdown(std::net::Shutdown::Both);
             drop(slot_out);
         });
+    let mut handles = session_handles.lock().unwrap_or_else(|e| e.into_inner());
+    handles.retain(|(_, h)| !h.is_finished());
+    if let Ok(h) = in_handle {
+        handles.push((Arc::clone(&alive), h));
+    }
+    if let Ok(h) = out_handle {
+        handles.push((Arc::clone(&alive), h));
+    }
 }
 
 impl Drop for AdbUsbWatcher {
@@ -2059,6 +2059,19 @@ impl Drop for AdbUsbWatcher {
             let _ = h.join();
         }
         if let Some(h) = self.tcp_bridge_handle.take() {
+            let _ = h.join();
+        }
+        let pending: Vec<(Arc<AtomicBool>, std::thread::JoinHandle<()>)> = {
+            let mut handles = self
+                .session_handles
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *handles)
+        };
+        for (alive, _) in &pending {
+            alive.store(false, Ordering::Release);
+        }
+        for (_, h) in pending {
             let _ = h.join();
         }
     }
@@ -3003,9 +3016,10 @@ impl HostVolumeMonitor {
         #[cfg(target_os = "windows")]
         {
             // On Windows, OS master volume mirroring is strictly opt-in AND
-            // gated on Virtual Speaker being active (`should_mirror_windows_volume`).
-            // The monitor stays idle at zero COM cost until opted in and restores
-            // unity gain (`100`) immediately whenever mirroring turns off.
+            // gated on Virtual Speaker being active (`should_mirror_windows_volume`),
+            // restoring unity gain (`100`) immediately whenever mirroring turns off.
+            // When mirroring is off, the thread still performs a lightweight ~1.5 s
+            // endpoint-existence/mute health check without altering `host_volume`.
             let run_clone = Arc::clone(&running);
             let handle = std::thread::Builder::new()
                 .name("as-ultra-volume-monitor".into())
@@ -3027,14 +3041,17 @@ impl HostVolumeMonitor {
                 .spawn(move || {
                     let mut last_os_volume: Option<u8> = None;
                     let sync_volume = || {
-                        if let Some(volume) = read_linux_master_volume() {
+                        if let Some((volume_opt, muted)) = read_linux_master_volume_and_mute(&run_clone) {
+                            telemetry.os_output_muted.store(muted, Ordering::Relaxed);
                             // Only overwrite the telemetry when the OS value
                             // itself changed. A GUI slider adjustment therefore
                             // persists until the user actually presses a system
                             // volume/mute key.
-                            if last_os_volume != Some(volume) {
-                                telemetry.host_volume.store(volume, Ordering::Relaxed);
-                                last_os_volume = Some(volume);
+                            if let Some(volume) = volume_opt {
+                                if last_os_volume != Some(volume) {
+                                    telemetry.host_volume.store(volume, Ordering::Relaxed);
+                                    last_os_volume = Some(volume);
+                                }
                             }
                         }
                     };
@@ -3180,11 +3197,12 @@ fn run_linux_volume_subscribe_loop<FSpawn, FSync>(
 }
 
 #[cfg(target_os = "linux")]
-fn read_linux_master_volume() -> Option<u8> {
-    let mute = pactl_command()
-        .args(["get-sink-mute", "@DEFAULT_SINK@"])
-        .output()
-        .ok()?;
+fn read_linux_master_volume_and_mute(running: &AtomicBool) -> Option<(Option<u8>, bool)> {
+    let mute = pactl_output_with_timeout(
+        &["get-sink-mute", "@DEFAULT_SINK@"],
+        Duration::from_millis(500),
+        Some(running),
+    )?;
     if !mute.status.success() {
         return None;
     }
@@ -3192,26 +3210,26 @@ fn read_linux_master_volume() -> Option<u8> {
         .to_ascii_lowercase()
         .contains("yes");
     if muted {
-        return Some(0);
+        return Some((Some(0), true));
     }
 
-    let volume = pactl_command()
-        .args(["get-sink-volume", "@DEFAULT_SINK@"])
-        .output()
-        .ok()?;
-    if !volume.status.success() {
-        return None;
-    }
-    parse_pactl_volume_percent(&String::from_utf8_lossy(&volume.stdout))
+    let vol_opt = pactl_output_with_timeout(
+        &["get-sink-volume", "@DEFAULT_SINK@"],
+        Duration::from_millis(500),
+        Some(running),
+    )
+    .filter(|v| v.status.success())
+    .and_then(|v| parse_pactl_volume_percent(&String::from_utf8_lossy(&v.stdout)));
+    Some((vol_opt, false))
 }
 
 /// Zero-dependency Windows CoreAudio COM monitor for master speaker volume.
 ///
-/// Opt-in and gated on [`should_mirror_windows_volume`]: COM and the
-/// `IMMDeviceEnumerator` are initialized lazily only once mirroring is enabled
-/// with an active Virtual Speaker, and kept for the monitor thread lifetime.
-/// Whenever mirroring is disabled or Virtual Speaker deactivates,
+/// Volume mirroring is opt-in and gated on [`should_mirror_windows_volume`]:
+/// whenever mirroring is disabled or Virtual Speaker deactivates,
 /// `telemetry.host_volume` is restored to [`UNITY_HOST_VOLUME`] (`100` / `0 dB`).
+/// On health-only ticks (~1.5 s when mirroring is off), COM polls only endpoint
+/// availability (`E_NOTFOUND`) and mute state without reading volume scalar.
 #[cfg(target_os = "windows")]
 fn run_windows_volume_monitor(telemetry: &HostTelemetry, running: &AtomicBool) {
     use core::ffi::c_void;
@@ -3342,69 +3360,106 @@ fn run_windows_volume_monitor(telemetry: &HostTelemetry, running: &AtomicBool) {
         let mut enumerator: *mut IMMDeviceEnumerator = core::ptr::null_mut();
         let mut was_mirroring = false;
         let mut last_os_volume: Option<u8> = None;
+        let mut health_poll_tick: u32 = 0;
+
+        const E_NOTFOUND: i32 = 0x8007_0490_u32 as i32;
+        let poll_endpoint = |com_init: &mut Option<ComInit>,
+                             enumerator: &mut *mut IMMDeviceEnumerator,
+                             read_volume: bool| {
+            if com_init.is_none() {
+                *com_init = Some(ComInit::new());
+            }
+            if enumerator.is_null() {
+                if CoCreateInstance(
+                    &CLSID_MMDEVICE_ENUMERATOR,
+                    core::ptr::null_mut(),
+                    1, // CLSCTX_INPROC_SERVER
+                    &IID_IMMDEVICE_ENUMERATOR,
+                    enumerator as *mut _ as *mut *mut c_void,
+                ) < 0
+                    || enumerator.is_null()
+                {
+                    *enumerator = core::ptr::null_mut();
+                    return None;
+                }
+            }
+
+            let mut device: *mut IMMDevice = core::ptr::null_mut();
+            let hr_dev = ((*(*(*enumerator)).lp_vtbl).get_default_audio_endpoint)(
+                *enumerator,
+                0, // eRender
+                0, // eConsole
+                &mut device,
+            );
+            if hr_dev < 0 || device.is_null() {
+                if hr_dev == E_NOTFOUND && crate::app_routing::windows_target_capture_pid() == 0 {
+                    telemetry
+                        .capture_endpoint_missing
+                        .store(true, Ordering::Relaxed);
+                    telemetry.os_output_muted.store(false, Ordering::Relaxed);
+                }
+                return None;
+            }
+            telemetry
+                .capture_endpoint_missing
+                .store(false, Ordering::Relaxed);
+            let mut ep_vol: *mut IAudioEndpointVolume = core::ptr::null_mut();
+            let hr_act = ((*(*device).lp_vtbl).activate)(
+                device,
+                &IID_IAUDIO_ENDPOINT_VOLUME,
+                1,
+                core::ptr::null(),
+                &mut ep_vol,
+            );
+            ((*(*device).lp_vtbl).release)(device);
+            if hr_act < 0 || ep_vol.is_null() {
+                return None;
+            }
+            let mut muted: i32 = 0;
+            let ok_mute = ((*(*ep_vol).lp_vtbl).get_mute)(ep_vol, &mut muted) >= 0;
+            let mut scalar: f32 = 1.0;
+            let ok_vol = if read_volume {
+                ((*(*ep_vol).lp_vtbl).get_master_volume_level_scalar)(ep_vol, &mut scalar) >= 0
+            } else {
+                false
+            };
+            ((*(*ep_vol).lp_vtbl).release)(ep_vol);
+            if ok_mute {
+                telemetry
+                    .os_output_muted
+                    .store(muted != 0, Ordering::Relaxed);
+            }
+            if !read_volume {
+                return None;
+            }
+            if ok_mute && muted != 0 {
+                Some(0u8)
+            } else if ok_vol && scalar.is_finite() {
+                Some((scalar.clamp(0.0, 1.0) * 100.0).round() as u8)
+            } else {
+                None
+            }
+        };
 
         while running.load(Ordering::Relaxed) {
+            let mut polled_this_tick = false;
             apply_windows_volume_mirror_step(
                 telemetry,
                 &mut was_mirroring,
                 &mut last_os_volume,
                 || {
-                    if com_init.is_none() {
-                        com_init = Some(ComInit::new());
-                    }
-                    if enumerator.is_null() {
-                        if CoCreateInstance(
-                            &CLSID_MMDEVICE_ENUMERATOR,
-                            core::ptr::null_mut(),
-                            1, // CLSCTX_INPROC_SERVER
-                            &IID_IMMDEVICE_ENUMERATOR,
-                            &mut enumerator as *mut _ as *mut *mut c_void,
-                        ) < 0
-                            || enumerator.is_null()
-                        {
-                            enumerator = core::ptr::null_mut();
-                            return None;
-                        }
-                    }
-
-                    let mut device: *mut IMMDevice = core::ptr::null_mut();
-                    let hr_dev = ((*(*enumerator).lp_vtbl).get_default_audio_endpoint)(
-                        enumerator,
-                        0, // eRender
-                        0, // eConsole
-                        &mut device,
-                    );
-                    if hr_dev < 0 || device.is_null() {
-                        return None;
-                    }
-                    let mut ep_vol: *mut IAudioEndpointVolume = core::ptr::null_mut();
-                    let hr_act = ((*(*device).lp_vtbl).activate)(
-                        device,
-                        &IID_IAUDIO_ENDPOINT_VOLUME,
-                        1,
-                        core::ptr::null(),
-                        &mut ep_vol,
-                    );
-                    ((*(*device).lp_vtbl).release)(device);
-                    if hr_act < 0 || ep_vol.is_null() {
-                        return None;
-                    }
-                    let mut muted: i32 = 0;
-                    let mut scalar: f32 = 1.0;
-                    let ok_mute = ((*(*ep_vol).lp_vtbl).get_mute)(ep_vol, &mut muted) >= 0;
-                    let ok_vol =
-                        ((*(*ep_vol).lp_vtbl).get_master_volume_level_scalar)(ep_vol, &mut scalar)
-                            >= 0;
-                    ((*(*ep_vol).lp_vtbl).release)(ep_vol);
-                    if ok_mute && muted != 0 {
-                        Some(0u8)
-                    } else if ok_vol && scalar.is_finite() {
-                        Some((scalar.clamp(0.0, 1.0) * 100.0).round() as u8)
-                    } else {
-                        None
-                    }
+                    polled_this_tick = true;
+                    poll_endpoint(&mut com_init, &mut enumerator, true)
                 },
             );
+            // Even when opt-in volume mirroring is OFF, poll endpoint existence
+            // and master mute every ~1.5 s so the GUI can warn about unplugged
+            // speakers or a muted Windows master endpoint without modifying
+            // `telemetry.host_volume`.
+            if !polled_this_tick && health_poll_tick.is_multiple_of(3) {
+                let _ = poll_endpoint(&mut com_init, &mut enumerator, false);
+            }
+            health_poll_tick = health_poll_tick.wrapping_add(1);
             sleep_interruptible(Duration::from_millis(500));
         }
 
@@ -3468,6 +3523,10 @@ pub struct VirtualSpeakerAndRadioGuard {
     prev_default_sink: Option<String>,
     #[cfg(target_os = "linux")]
     prev_default_source: Option<String>,
+    /// Tracks the last failed `activate()` attempt on Linux so a broken
+    /// `pactl` invocation never spawns synchronous subprocesses every UI frame.
+    #[cfg(target_os = "linux")]
+    last_activate_attempt: Option<Instant>,
     #[cfg(target_os = "windows")]
     prev_default_sink_id: Option<Vec<u16>>,
     #[cfg(target_os = "windows")]
@@ -3478,43 +3537,36 @@ pub struct VirtualSpeakerAndRadioGuard {
 }
 
 #[cfg(target_os = "linux")]
+const VIRTUAL_SPEAKER_ACTIVATE_RETRY_COOLDOWN: Duration = Duration::from_secs(5);
+
+#[cfg(target_os = "linux")]
+fn should_skip_activate_retry(
+    last_attempt: Option<Instant>,
+    now: Instant,
+    cooldown: Duration,
+) -> bool {
+    last_attempt.is_some_and(|t| now.saturating_duration_since(t) < cooldown)
+}
+
+#[cfg(target_os = "linux")]
 fn pactl_get_default(kind: &str) -> Option<String> {
     let arg = format!("get-default-{}", kind);
-    let output = pactl_command().arg(arg).output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if value.is_empty() {
-        None
-    } else {
-        Some(value)
-    }
+    pactl_stdout_trimmed(&[arg.as_str()])
 }
 
 #[cfg(target_os = "linux")]
 fn pactl_set_default(kind: &str, value: &str) -> bool {
     let arg = format!("set-default-{}", kind);
-    pactl_command()
-        .args([arg.as_str(), value])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    pactl_run(&[arg.as_str(), value])
 }
 
 /// True when a PulseAudio sink with this exact name is already registered.
 #[cfg(target_os = "linux")]
 pub(crate) fn pactl_sink_exists(name: &str) -> bool {
-    let Ok(output) = pactl_command()
-        .args(["list", "short", "sinks"])
-        .output()
-    else {
+    let Some(stdout) = pactl_stdout_trimmed(&["list", "short", "sinks"]) else {
         return false;
     };
-    if !output.status.success() {
-        return false;
-    }
-    String::from_utf8_lossy(&output.stdout)
+    stdout
         .lines()
         .any(|line| line.split_whitespace().nth(1) == Some(name))
 }
@@ -3595,6 +3647,7 @@ impl VirtualSpeakerAndRadioGuard {
                 pactl_module_id,
                 prev_default_sink,
                 prev_default_source,
+                last_activate_attempt: None,
                 _radio_guard,
             }
         }
@@ -3641,6 +3694,12 @@ impl VirtualSpeakerAndRadioGuard {
         self.enabled
     }
 
+    /// Returns `true` when the virtual playback endpoint is actively routed as
+    /// the current default output.
+    pub fn is_virtual_speaker_active(&self) -> bool {
+        self.active
+    }
+
     /// Route the default output into the virtual speaker and capture its
     /// monitor. Idempotent; safe to call from the GUI update loop.
     pub fn activate(&mut self) {
@@ -3649,6 +3708,13 @@ impl VirtualSpeakerAndRadioGuard {
         }
         #[cfg(target_os = "linux")]
         {
+            if should_skip_activate_retry(
+                self.last_activate_attempt,
+                Instant::now(),
+                VIRTUAL_SPEAKER_ACTIVATE_RETRY_COOLDOWN,
+            ) {
+                return;
+            }
             // Re-snapshot the user's current default sink/source right before
             // switching so plugging in headphones between Start and client
             // connect restores the headphones on disconnect rather than stale speakers.
@@ -3663,9 +3729,13 @@ impl VirtualSpeakerAndRadioGuard {
             if pactl_set_default("sink", "AudioShare_Ultra") {
                 if pactl_set_default("source", "AudioShare_Ultra.monitor") {
                     self.active = true;
+                    self.last_activate_attempt = None;
                 } else if let Some(ref sink) = self.prev_default_sink {
                     let _ = pactl_set_default("sink", sink);
                 }
+            }
+            if !self.active {
+                self.last_activate_attempt = Some(Instant::now());
             }
         }
         #[cfg(target_os = "windows")]
@@ -3708,6 +3778,10 @@ impl VirtualSpeakerAndRadioGuard {
     }
 
     fn deactivate_inner(&mut self, preserve_source: bool) {
+        #[cfg(target_os = "linux")]
+        {
+            self.last_activate_attempt = None;
+        }
         if !self.active {
             return;
         }
@@ -3834,7 +3908,27 @@ impl VirtualSpeakerAndRadioGuard {
     pub fn unload_detached_virtual_speaker_module(module_id: Option<String>) {
         #[cfg(target_os = "linux")]
         if let Some(id) = module_id {
-            let _ = pactl_command().args(["unload-module", &id]).output();
+            let _ = pactl_run(&["unload-module", &id]);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = module_id;
+    }
+
+    /// Reclaim ownership of a detached Linux `module-null-sink` ID queued for
+    /// deferred unload so a rapid Stop->Start or Virtual Speaker re-enable
+    /// keeps the existing `AudioShare_Ultra` sink alive instead of letting a
+    /// background restore worker unload it out from under the active host.
+    /// No-op on non-Linux.
+    pub fn reclaim_detached_virtual_speaker_module(&mut self, module_id: Option<String>) {
+        #[cfg(target_os = "linux")]
+        if let Some(id) = module_id {
+            if self.pactl_module_id.is_none() {
+                self.pactl_module_id = Some(id);
+            } else if self.pactl_module_id.as_deref() != Some(id.as_str()) {
+                // Guard already owns a distinct module ID; unload the superseded
+                // detached module instead of leaking it.
+                Self::unload_detached_virtual_speaker_module(Some(id));
+            }
         }
         #[cfg(not(target_os = "linux"))]
         let _ = module_id;
@@ -3850,7 +3944,7 @@ impl Drop for VirtualSpeakerAndRadioGuard {
             if crate::app_routing::has_isolated_linux_apps() {
                 crate::app_routing::restore_created_sink_module_id(id);
             } else {
-                let _ = pactl_command().args(["unload-module", &id]).output();
+                let _ = pactl_run(&["unload-module", &id]);
             }
         }
 
@@ -4677,6 +4771,7 @@ mod tests {
             pactl_module_id: None,
             prev_default_sink: Some("alsa_output.test-speakers".into()),
             prev_default_source: Some("alsa_input.test-mic".into()),
+            last_activate_attempt: None,
             _radio_guard: RadioLowLatencyGuard::acquire(),
         };
         guard.deactivate_for_app_isolation();
@@ -4684,6 +4779,43 @@ mod tests {
         // Second call is a clean idempotent no-op.
         guard.deactivate_for_app_isolation();
         assert!(!guard.active);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_gui_linux_01_virtual_speaker_active_and_retry_cooldown() {
+        let base = Instant::now();
+        let cooldown = VIRTUAL_SPEAKER_ACTIVATE_RETRY_COOLDOWN;
+        // Never attempted -> must not skip.
+        assert!(!should_skip_activate_retry(None, base, cooldown));
+        // Attempted 100 ms ago -> must skip within 5 s cooldown.
+        assert!(should_skip_activate_retry(
+            Some(base),
+            base + Duration::from_millis(100),
+            cooldown
+        ));
+        // Exactly at cooldown boundary -> allow retry.
+        assert!(!should_skip_activate_retry(
+            Some(base),
+            base + cooldown,
+            cooldown
+        ));
+
+        let mut guard = VirtualSpeakerAndRadioGuard {
+            enabled: true,
+            active: false,
+            pactl_module_id: None,
+            prev_default_sink: Some("alsa_output.test-speakers".into()),
+            prev_default_source: Some("alsa_input.test-mic".into()),
+            last_activate_attempt: Some(Instant::now()),
+            _radio_guard: RadioLowLatencyGuard::acquire(),
+        };
+        // Available does NOT imply active.
+        assert!(guard.is_virtual_speaker_available());
+        assert!(!guard.is_virtual_speaker_active());
+        // deactivate() resets retry cooldown even when active is false.
+        guard.deactivate();
+        assert!(guard.last_activate_attempt.is_none());
     }
 
     #[cfg(target_os = "linux")]
@@ -4947,15 +5079,17 @@ mod tests {
             Some("d4-5d-64-11-22-33"),
             Some(&meta),
         );
+        // Plaintext Now-Playing metadata must never be broadcast in LAN beacons.
         assert_eq!(
             payload,
-            "ASULTRA_BEACON|Studio-PC|65530|1|mac=D4:5D:64:11:22:33|np_state=1|np_title=Instant Crush  Live|np_artist=Daft Punk"
+            "ASULTRA_BEACON|Studio-PC|65530|1|mac=D4:5D:64:11:22:33"
         );
+        assert!(!payload.contains("np_title="));
+        assert!(!payload.contains("np_artist="));
+        assert!(!payload.contains("np_state="));
         let rest = payload.strip_prefix(BEACON_PREFIX).unwrap();
 
-        // v1.1.x legacy 3-field parser ignores trailing mac & np_* attributes.
         assert_eq!(parse_beacon_fields(rest), Some(("Studio-PC", 65530, true)));
-        // MAC-only parser ignores trailing np_* attributes.
         assert_eq!(
             parse_beacon_fields_with_mac(rest),
             Some((
@@ -4965,7 +5099,6 @@ mod tests {
                 Some("D4:5D:64:11:22:33".to_string())
             ))
         );
-        // Full v1.2 parser extracts all fields cleanly.
         assert_eq!(
             parse_beacon_fields_with_metadata(rest),
             Some((
@@ -4973,7 +5106,7 @@ mod tests {
                 65530,
                 true,
                 Some("D4:5D:64:11:22:33".to_string()),
-                Some(meta),
+                None,
             ))
         );
 
@@ -4991,7 +5124,6 @@ mod tests {
             title: "Song | Name\r\n".to_string(),
             artist: "Artist\x00".to_string(),
             is_playing: true,
-            aura_rgb: None,
         }));
         assert_eq!(
             telemetry.now_playing(),
@@ -4999,7 +5131,6 @@ mod tests {
                 title: "Song  Name".to_string(),
                 artist: "Artist".to_string(),
                 is_playing: true,
-                aura_rgb: None,
             })
         );
 
@@ -5008,7 +5139,6 @@ mod tests {
             title: "|||".to_string(),
             artist: "\n\r".to_string(),
             is_playing: false,
-            aura_rgb: None,
         }));
         assert_eq!(telemetry.now_playing(), None);
     }
@@ -5036,7 +5166,7 @@ mod tests {
         assert_eq!(parse_beacon_fields(rest), Some(("Studio-Workstation-Main", 65530, true)));
         let (_, _, _, mac, np) = parse_beacon_fields_with_metadata(rest).unwrap();
         assert_eq!(mac, Some("AA:BB:CC:11:22:33".to_string()));
-        assert!(np.is_some());
+        assert_eq!(np, None);
 
         // Multi-byte UTF-8 (CJK + 4-byte emoji) must stay <= 255 bytes on clean char boundaries.
         let cjk_title = "夜に駆ける東京サウンドテスト🎵🎧".repeat(5);
@@ -5060,7 +5190,7 @@ mod tests {
         assert_eq!(parse_beacon_fields(rest_utf8), Some(("Studio-PC", 65530, true)));
         let (_, _, _, mac_utf8, np_utf8) = parse_beacon_fields_with_metadata(rest_utf8).unwrap();
         assert_eq!(mac_utf8, Some("D4:5D:64:AA:BB:CC".to_string()));
-        assert!(np_utf8.is_some());
+        assert_eq!(np_utf8, None);
 
         // When host_label + MAC leaves insufficient room for np_*, np_* must be omitted cleanly.
         let huge_label = "H".repeat(220);

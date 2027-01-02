@@ -2,6 +2,56 @@
 
 All notable changes to **AudioShare Ultra** are documented in this file.
 
+## [1.3.0] — `2027-01-02` (Android `versionCode 34`)
+
+Stable release consolidating all `v1.3.0-beta.1` and `v1.3.0-beta.2` upgrades alongside Session 5 hardening, Cinema Sync RTT/2 + VLC HTTP bridge, wake-rebind gating, OnePlus AAudio/Bluetooth resilience, dependency security bumps, and Windows release CI acceleration.
+
+### Audio, Bluetooth & OnePlus Field Hardening
+- **AAudio Callback Stall Watchdog (`client-engine`):** Detects stalled AAudio output callbacks and triggers a cooldown-guarded reopen while preserving unexpired cooldowns across non-stall reopens.
+- **Bluetooth Route-Change Reopen Skip & Precedence:** Tightened the post-disconnect BT route-change reopen skip window to a one-shot `750 ms` guard (`last_disconnected_reopen = None` once consumed), gated `scan_shield` telemetry cleanly, and enforced explicit Android route precedence **`A2DP > BLE > Hearing-Aid > SCO`** via a top-level JVM-testable helper (`selectPreferredBluetoothRoute`).
+- **Wake Rebind DTX Gating & Mixed-BT Scan-Shield:** Gated Android wake socket rebinds on RX staleness (`1500 ms` DTX threshold with drain deferral via `pending_wake_rebind_seq` to prevent double rebinds), fixed mixed-BT `scan_shield` behavior, and kept live telemetry/timestamps accurate across rebinds.
+- **AP Clump Absorption & Jitter-Gated Smart Auto:** Absorbed low-loss `sf=2` AP clumps in deep-cushion trim slack (`wifi_ap_clump_184` trims halved `4 → 2`, `session4_sf2_clump_regression` passes with `trims=0, xruns=0`), calibrated 4-sf jitter thresholds for Smart Auto Lossless probes, and tightened WSOLA Cauchy-Schwarz early-exit threshold (`1/1.002`).
+
+### Cinema Mode, Desktop GUI & Android Polish
+- **Cinema Mode RTT/2 & Coalesced VLC HTTP Bridge:** Switched Cinema Mode delay estimation to live `RTT/2` (with `20 ms` / `2× packet_interval` echo dwell guard and 3 s freshness tracking cleared on `BYE`/silence), smoothed capture delay with an EMA, coalesced `VlcHttpBridge` updates with a shared `last_sent_ms` handle, early HTTP status validation + timeout handling, and a `10 Hz` background ticker (`VLC_SHUTDOWN_WAIT = 1300 ms`).
+- **Session 5 Core, GUI, Android & Site Fixes:** Resolved Linux virtual speaker restart storms, UI stalls, config PIN/whitespace handling, Android teardown `NetworkCallback` leaks, deferred connect resets, package-scoped `shouldRelaxIdleDtxWifi` for JVM tests, and `site/` shell/UI hardening (`42/42` Bun tests passing).
+
+### Security, CI & Verification
+- **Zero Actionable CVEs:** Bumped `zbus` to `5.19.2` and `zvariant` to `5.15.2`, clearing all 3 actionable RustSec/OSV DoS advisories.
+- **Faster Windows Release CI:** Updated `.github/workflows/release.yml` to run Windows workspace tests with `--release --locked` (cutting Windows release runtime from `~21 m` to `~11–16 m` with zero relaxed gates, enabling `gate_hotpath_cpu_budgets` on Windows).
+- **86 Kani Proofs, 21 Sim Suites & 1,404 Rust Tests:** Expanded formal verification to **`86` `#[kani::proof]` harnesses** (`41` `protocol`, `20` `host-engine`, `23` `client-engine`, `2` `android-jni`), **`21` sim integration suites** (adding `session4_sf2_clump_regression`), **`1,381` default + `23` `#[ignore]` = `1,404` total workspace tests** (`0` failures, `0` `clippy -D warnings`), **`42/42` Bun tests**, and **`0` xruns / `0` major clicks / `0` clips / `0` switch clicks** across all `29/29` `sim_probe` presets (`partial_xruns` `287`, `click_micro` `4`, mean `tSNR` `19.70 dB`).
+
+## [1.3.0-beta.2] — `2026-12-29` (Android `versionCode 33`, Pre-release)
+
+### Bug Fixes & Stability
+- **Live-Edge PLC Clock-Loop Windup & Opus Trim Continuity (Issue #5):** Bounded live-edge PLC anchor offset in `ClockSetpointAnchor`, completed reset hygiene across clock/resampler resets (`clock_drift_ppm` zeroed on all resampler resets), reused the `OpusStreamDecoder` in place on backlog trims, and preserved resampler continuity on PLC resyncs—eliminating the sustained latency drift and glitching reported in Issue #5 (`Muxamed241`) with zero `sim_probe` regressions across all 29 presets.
+- **Windows USB Tethering Detection & Dongle Rejection:** Detected Windows USB tethering via adapter description on randomized subnets while rejecting USB Wi-Fi dongles, Bluetooth PAN, and cellular modems from the tethering check.
+- **Gaming Lock, USB Floor, SmartAuto & Rebind Hardening:** Clamped the Gaming Lock cushion, recovered the clean USB floor after transient stalls, gated pure live-edge PLC loss windows in `LossWindow::close` / `SmartAuto`, eliminated single-FEC-heal amplification, fixed `LossWindow::reset()` leaking `live_edge_plc`, and added exponential backoff on blackout socket rebinds plus bounded ADB bridge retries.
+- **Android Disconnect Telemetry & Host-Sync Hygiene:** Closed the 16 Hz poll disconnect race, stripped stale PC-client telemetry/VU/sparkline when Party Cast or Phone Mic stays active after disconnect, guarded Party Cast startup VU, and reset `HostSyncStateTracker` across disconnects/host switches.
+
+### Performance, Android UI & Site
+- **Android Telemetry Throttling & CI:** Throttled numeric telemetry readouts and sparkline recompositions to `~3 Hz` while keeping the `16 Hz` VU meter responsive (`TelemetryThrottle.kt`), and wired `:app:testDebugUnitTest` into Android CI.
+- **Website Auto-Updating Downloads & Changelog (`site/`):** Added Stable/Beta/Archive release downloads with SemVer sorting, asset-driven archive selector, hardened `localStorage` cache + safe Markdown rendering, and automated Pages rebuilds gated to actual release publishes.
+
+### Verification & Formal Proofs
+- **77 Kani Proofs & New Regression Suites:** Expanded formal verification from `62` to **`77` `#[kani::proof]` harnesses** (`41` in `protocol`, `15` in `host-engine`, `19` in `client-engine`, `2` in `android-jni`), covering `LossGovernor`, `SmartAutoProbeGate`, rebind exponential backoff, Gaming Lock cushion clamping, USB floor recovery, and live-edge PLC anchor bounds. Added `v1_3_regression_bugfixes` and `muxamed241_trace_regression` to `audioshare-sim-tests` (`20` integration suites; **`1,322` default + `23` `#[ignore]` = `1,345` total workspace tests**).
+
+## [1.3.0-beta.1] — `2026-12-27` (Android `versionCode 32`, Pre-release)
+
+### Performance, Protocol & Transport
+- **Hardware-Accelerated `AES-128-GCM` (`CAP_CIPHER_AES128_GCM`):** Negotiated via `ASULCAP1` with automatic `ChaCha20-Poly1305` fallback (`282.1 / 298.3 ns` enc/dec per `240 B` packet — `7.3×` / `6.8×` faster than ChaCha20).
+- **Adaptive Subframe Bundling (`0xB3` / `CAP_SUBFRAME_BUNDLE`):** Bundles 2–4 subframes per datagram on clean Wi-Fi (`3.52×` ChaCha / `1.63×` AES-128-GCM throughput gain, `-104 B/quad` overhead) with lock-free loss-gated hysteresis (`>= 45‰` fallback to 1 subframe, `<= 15‰` re-enable).
+- **`OpusComplexity` Tiers & Polyphase Sinc / SIMD Speedups:** Added `LowPower(5)` / `Balanced(8)` / `HighQuality(10)` Opus complexity tiers (`-19.4%` CPU at `LowPower(5)`), polyphase Kaiser-sinc tables (`sinc_resampler_simd` `-35.9%` vs `v1.2.0`, `-47.0%` vs `v1.1.1`; `resamp_48_44k1` `-27.0%`), early-break AVX2/AVX-512 `soft_limit_quiet` (`-41.0%`), and faster scalar/SIMD stereo `NSQ` (`-27.7%` / `-7.3%`).
+- **Linux/Android Batched Sockets & Clean USB `10 ms` Floor:** Added `recvmmsg` + `SO_TIMESTAMPNS` (`udp_batch.rs`), `sendmmsg` (`udp_batch_tx.rs`), `TCP_QUICKACK` on ADB tunnels, Android ADPF (`adpf.rs`), `USB · ADB` vs `USB · Tether` peer transport badges, and tightened the clean USB floor to `10.02 ms` (`0` xruns, `0` clicks).
+
+### Features & Audio Quality
+- **Cinema Mode Lip-Sync (`127.0.0.1:19847/v1/lipsync`):** Added loopback HTTP lip-sync endpoint, Desktop `cinema_sync.rs` integration, Linux PipeWire double-sync suppression, and `scripts/` `mpv` / `VLC` player sync helpers.
+- **Phone Mic Uplink Overhaul:** Switched Android mic capture to `AAUDIO_INPUT_PRESET_VOICE_RECOGNITION` (`preset = 6`), added `0..+24 dB` pre-RNNoise `MicInputGainSmoother` + soft-knee limiter, opt-in `-15 dB / 5 ms` `SpeakerBleedDucker` in `Advanced Mic Processing`, and collision-free bijective `stream_epoch` restart handling.
+- **RX Hardening & PLL Freeze:** Added tier-upgrading `150/600 ms` PLL freeze, deep-cushion backlog trim tightening (`wifi_loss_30pct` p50/p99 `239.5/249.1 → 207.5/207.5 ms`), and `rx_silence`-gated `scan_shield` escalation, achieving **`0` xruns, `0` major clicks, `0` clipped** across all `29/29` `sim_probe` scenarios (fixing `usb_coalesce_stall` xrun and `wifi_track_switch_short_gap` major click from `v1.2.0`).
+
+### Formal Verification & Bug Hunts
+- **62 Kani Formal Proofs & Multi-Wave Bug Hunts:** Expanded formal verification from `11` to **`62` `#[kani::proof]` harnesses** (`41` in `protocol`, `11` in `host-engine`, `8` in `client-engine`, `2` in `android-jni`), replaced runtime `powf` in `mic_input_gain_db_to_linear` with a bit-exact `const` LUT (`0..=24 dB`), fixed all adversarial audit findings across Waves 1–2 and final RX/hotpath audits, and expanded the workspace suite to **`1,287` default + `23` `#[ignore]` = `1,310` total tests** (`18` sim integration suites, `23` CI quality gates, `29` `sim_probe` presets, `0` clippy warnings).
+
 ## [1.2.0] — `2026-12-22` (Android `versionCode 31`)
 
 ### Architecture, Protocol & SIMD

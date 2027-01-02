@@ -147,20 +147,23 @@ where
 {
     let candidate_target = staged_handoff_target.unwrap_or(*config_server_addr);
     let new_socket = bind_fn(candidate_target)?;
-    // Send a best-effort BYE on the departing socket before committing the
-    // replacement socket/target so the host immediately evicts the old peer
-    // instead of keeping a ghost Wi-Fi client alive across a USB handoff.
-    // Skip BYE only when departing from a USB ADB loopback bridge (dead tunnel).
-    if let Some(old_sock) = departing_socket {
-        if !(*usb_link && effective_server_addr.ip().is_loopback()) {
-            if let Some(key) = active_key {
-                let mut auth_bye = [0u8; 8 + 4 + audioshare_protocol::crypto::AEAD_TAG_LEN];
-                auth_bye[..8].copy_from_slice(CONTROL_MAGIC_BYE);
-                auth_bye[8..12].copy_from_slice(&bye_seq.to_be_bytes());
-                auth_bye[12..].copy_from_slice(&key.sign_bye(bye_seq));
-                let _ = old_sock.send_to(&auth_bye, *effective_server_addr);
-            } else {
-                let _ = old_sock.send_to(CONTROL_MAGIC_BYE, *effective_server_addr);
+    // Send a best-effort BYE on the departing socket only when handing off to a
+    // different target (e.g. Wi-Fi <-> USB). Same-target Wi-Fi rebinds rely on
+    // `HostEngine::evict_same_ip_stale_ports` to replace the old port without
+    // evicting the client or resetting host governors.
+    // Skip BYE when departing from a USB ADB loopback bridge (dead tunnel).
+    if staged_handoff_target.is_some_and(|target| target != *effective_server_addr) {
+        if let Some(old_sock) = departing_socket {
+            if !(*usb_link && effective_server_addr.ip().is_loopback()) {
+                if let Some(key) = active_key {
+                    let mut auth_bye = [0u8; 8 + 4 + audioshare_protocol::crypto::AEAD_TAG_LEN];
+                    auth_bye[..8].copy_from_slice(CONTROL_MAGIC_BYE);
+                    auth_bye[8..12].copy_from_slice(&bye_seq.to_be_bytes());
+                    auth_bye[12..].copy_from_slice(&key.sign_bye(bye_seq));
+                    let _ = old_sock.send_to(&auth_bye, *effective_server_addr);
+                } else {
+                    let _ = old_sock.send_to(CONTROL_MAGIC_BYE, *effective_server_addr);
+                }
             }
         }
     }
@@ -248,6 +251,37 @@ pub(super) fn on_staged_handoff_bind_failed(
 #[inline]
 pub(super) fn on_staged_handoff_bind_succeeded(retry_state: &mut Option<StagedHandoffRetry>) {
     *retry_state = None;
+}
+
+/// Returns whether a direct-UDP USB route error may initiate a fresh
+/// USB -> Wi-Fi failover attempt on this RX loop pass.
+///
+/// Suppresses hot-spinning while a prior failed bind is already waiting on
+/// `STAGED_HANDOFF_RETRY_COOLDOWN` (`retry_state.is_some()`) or after the
+/// retry budget (`STAGED_HANDOFF_MAX_RETRIES`) has been exhausted for the
+/// current route-error episode (`failover_exhausted`).
+#[inline]
+pub(super) fn should_trigger_usb_route_error_failover(
+    has_wifi_fallback: bool,
+    usb_link: bool,
+    consecutive_send_route_errors: u32,
+    retry_state: Option<StagedHandoffRetry>,
+    failover_exhausted: bool,
+) -> bool {
+    has_wifi_fallback
+        && usb_link
+        && consecutive_send_route_errors >= 1
+        && retry_state.is_none()
+        && !failover_exhausted
+}
+
+/// Returns whether the output reopen lifecycle (`finish_output_reopen!`,
+/// hardware delay reset, and immediate feedback) should run for a reopen
+/// attempt: true only when a previous stream was torn down or a new stream
+/// actually opened.
+#[inline]
+pub(super) fn should_run_output_reopen_lifecycle(had_stream: bool, opened: bool) -> bool {
+    had_stream || opened
 }
 
 /// Discards stale departing-link loss/FEC/PLC/late-drop counters and cached
@@ -363,6 +397,322 @@ pub fn adaptive_hold_duration(usb_link: bool, wifi_ms: u64) -> Duration {
     }
 }
 
+/// Initial delay (ms) between silence-blackout or route-error UDP socket rebinds.
+pub(crate) const REBIND_BACKOFF_INITIAL_MS: u64 = 3_000;
+
+/// Maximum delay (ms) between silence-blackout or route-error UDP socket rebinds.
+pub(crate) const REBIND_BACKOFF_MAX_MS: u64 = 60_000;
+
+/// Initial delay between silence-blackout or route-error UDP socket rebinds.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const REBIND_BACKOFF_INITIAL: Duration = Duration::from_millis(REBIND_BACKOFF_INITIAL_MS);
+
+/// Maximum delay between silence-blackout or route-error UDP socket rebinds.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const REBIND_BACKOFF_MAX: Duration = Duration::from_millis(REBIND_BACKOFF_MAX_MS);
+
+/// Initial interval (ms) for capability probes during sustained silence blackout.
+pub(crate) const BLACKOUT_PROBE_INTERVAL_INITIAL_MS: u64 = 150;
+
+/// Maximum interval (ms) for capability probes during sustained silence blackout.
+pub(crate) const BLACKOUT_PROBE_INTERVAL_MAX_MS: u64 = 5_000;
+
+/// Pure, deterministic, overflow-free exponential backoff state machine backed
+/// by `u64` milliseconds.
+///
+/// Tracks consecutive failed attempts and computes `min(base_ms * 2^attempts, cap_ms)`
+/// using saturating arithmetic so it can never overflow `u32`, `u64`, or `Duration`.
+/// Shared by silence-blackout/route-error UDP rebinds (Wave 2 `lib.rs`) and
+/// `AdbTcpClientBridge` supervisor reconnects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RebindBackoff {
+    base_ms: u64,
+    cap_ms: u64,
+    consecutive_attempts: u32,
+}
+
+impl RebindBackoff {
+    /// Creates a backoff state machine starting at `base_ms` and capped at `cap_ms`.
+    /// Enforces `cap_ms >= base_ms` so the invariant always holds.
+    #[inline]
+    pub(crate) const fn new(base_ms: u64, cap_ms: u64) -> Self {
+        let normalized_cap = if cap_ms < base_ms { base_ms } else { cap_ms };
+        Self {
+            base_ms,
+            cap_ms: normalized_cap,
+            consecutive_attempts: 0,
+        }
+    }
+
+    /// Default backoff for UDP silence-blackout and route-error rebinds (3 s -> 60 s).
+    #[inline]
+    pub(crate) const fn default_blackout() -> Self {
+        Self::new(REBIND_BACKOFF_INITIAL_MS, REBIND_BACKOFF_MAX_MS)
+    }
+
+    /// Default backoff for capability probes during sustained silence blackout (150 ms -> 5 s).
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline]
+    pub(crate) const fn default_capability_probe() -> Self {
+        Self::new(
+            BLACKOUT_PROBE_INTERVAL_INITIAL_MS,
+            BLACKOUT_PROBE_INTERVAL_MAX_MS,
+        )
+    }
+
+    /// Returns the number of consecutive backoff steps taken since creation or last `reset()`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline]
+    pub(crate) const fn consecutive_attempts(&self) -> u32 {
+        self.consecutive_attempts
+    }
+
+    /// Computes the current backoff delay in milliseconds without advancing state.
+    #[inline]
+    pub(crate) const fn current_delay_ms(&self) -> u64 {
+        let shift = if self.consecutive_attempts > 63 {
+            63
+        } else {
+            self.consecutive_attempts
+        };
+        let scaled = if self.base_ms == 0 || shift == 0 {
+            self.base_ms
+        } else if shift > self.base_ms.leading_zeros() {
+            u64::MAX
+        } else {
+            self.base_ms << shift
+        };
+        if scaled > self.cap_ms {
+            self.cap_ms
+        } else {
+            scaled
+        }
+    }
+
+    /// Computes the current backoff delay as a `Duration` without advancing state.
+    #[inline]
+    pub(crate) const fn current_delay(&self) -> Duration {
+        Duration::from_millis(self.current_delay_ms())
+    }
+
+    /// Returns the current backoff delay in milliseconds and saturating-increments
+    /// `consecutive_attempts`.
+    #[inline]
+    pub(crate) fn next_delay_ms(&mut self) -> u64 {
+        let delay = self.current_delay_ms();
+        self.consecutive_attempts = self.consecutive_attempts.saturating_add(1);
+        delay
+    }
+
+    /// Returns the current backoff delay as a `Duration` and saturating-increments
+    /// `consecutive_attempts`.
+    #[inline]
+    pub(crate) fn next_delay(&mut self) -> Duration {
+        Duration::from_millis(self.next_delay_ms())
+    }
+
+    /// Resets the backoff state after packet receipt or a successful reconnect.
+    #[inline]
+    pub(crate) fn reset(&mut self) {
+        self.consecutive_attempts = 0;
+    }
+
+    /// Returns the bounded capability probe interval (ms) during a sustained
+    /// silence blackout, scaled by `self.consecutive_attempts` from 150 ms up to
+    /// 5_000 ms without mutating `self`.
+    #[inline]
+    pub(crate) const fn probe_interval_ms_during_blackout(&self) -> u64 {
+        let probe = Self {
+            base_ms: BLACKOUT_PROBE_INTERVAL_INITIAL_MS,
+            cap_ms: BLACKOUT_PROBE_INTERVAL_MAX_MS,
+            consecutive_attempts: self.consecutive_attempts,
+        };
+        probe.current_delay_ms()
+    }
+
+    /// Returns the bounded capability probe interval during a sustained silence
+    /// blackout as a `Duration` without mutating `self`.
+    #[inline]
+    pub(crate) const fn probe_interval_during_blackout(&self) -> Duration {
+        Duration::from_millis(self.probe_interval_ms_during_blackout())
+    }
+}
+
+#[cfg(test)]
+mod rebind_backoff_tests {
+    use super::*;
+
+    #[test]
+    fn blackout_backoff_doubles_to_cap_and_resets() {
+        let mut backoff = RebindBackoff::default_blackout();
+        assert_eq!(backoff.consecutive_attempts(), 0);
+        assert_eq!(backoff.current_delay(), REBIND_BACKOFF_INITIAL);
+
+        let expected_ms = [3_000, 6_000, 12_000, 24_000, 48_000, 60_000, 60_000];
+        for (idx, &expected) in expected_ms.iter().enumerate() {
+            assert_eq!(backoff.consecutive_attempts(), idx as u32);
+            assert_eq!(backoff.next_delay_ms(), expected);
+        }
+        assert_eq!(backoff.current_delay(), REBIND_BACKOFF_MAX);
+
+        backoff.reset();
+        assert_eq!(backoff.consecutive_attempts(), 0);
+        assert_eq!(backoff.current_delay_ms(), REBIND_BACKOFF_INITIAL_MS);
+    }
+
+    #[test]
+    fn blackout_capability_probe_interval_is_bounded() {
+        let mut backoff = RebindBackoff::default_blackout();
+        let expected_ms = [150, 300, 600, 1_200, 2_400, 4_800, 5_000, 5_000];
+        for &expected in &expected_ms {
+            assert_eq!(backoff.probe_interval_ms_during_blackout(), expected);
+            assert_eq!(
+                backoff.probe_interval_during_blackout(),
+                Duration::from_millis(expected)
+            );
+            let _ = backoff.next_delay_ms();
+        }
+        backoff.reset();
+        assert_eq!(
+            backoff.probe_interval_ms_during_blackout(),
+            BLACKOUT_PROBE_INTERVAL_INITIAL_MS
+        );
+
+        let mut probe_only = RebindBackoff::default_capability_probe();
+        assert_eq!(probe_only.next_delay_ms(), 150);
+        assert_eq!(probe_only.next_delay_ms(), 300);
+    }
+
+    #[test]
+    fn backoff_handles_extreme_values_without_overflow() {
+        let mut backoff = RebindBackoff::new(u64::MAX / 2, u64::MAX);
+        assert_eq!(backoff.next_delay_ms(), u64::MAX / 2);
+        assert_eq!(backoff.next_delay_ms(), u64::MAX - 1);
+        assert_eq!(backoff.next_delay_ms(), u64::MAX);
+
+        let mut cap_below_base = RebindBackoff::new(5_000, 1_000);
+        assert_eq!(cap_below_base.next_delay_ms(), 5_000);
+        assert_eq!(cap_below_base.next_delay_ms(), 5_000);
+    }
+
+    #[test]
+    fn backoff_does_not_interfere_with_staged_handoff_retry() {
+        let now = Instant::now();
+        let target: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        let mut retry_state = Some(StagedHandoffRetry {
+            retries_used: 1,
+            rebind_seq: 42,
+            target,
+            retry_after: now + STAGED_HANDOFF_RETRY_COOLDOWN,
+        });
+        let snapshot = retry_state;
+
+        let mut backoff = RebindBackoff::default_blackout();
+        let _ = backoff.next_delay();
+        let _ = backoff.next_delay();
+        backoff.reset();
+
+        assert_eq!(retry_state, snapshot);
+        on_staged_handoff_bind_succeeded(&mut retry_state);
+        assert!(retry_state.is_none());
+    }
+}
+
+#[cfg(kani)]
+mod kani_rebind_backoff_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn kani_rebind_backoff_bounded_and_no_overflow() {
+        let base_ms: u64 = kani::any();
+        let cap_ms: u64 = kani::any();
+        let attempts: u32 = kani::any();
+        kani::assume(cap_ms >= base_ms);
+
+        let backoff = RebindBackoff {
+            base_ms,
+            cap_ms,
+            consecutive_attempts: attempts,
+        };
+        let delay_ms = backoff.current_delay_ms();
+        assert!(delay_ms >= base_ms);
+        assert!(delay_ms <= cap_ms);
+
+        // Concrete totality check: `Duration::from_millis` handles `u64::MAX` without overflow.
+        let max_backoff = RebindBackoff::new(u64::MAX, u64::MAX);
+        assert!(max_backoff.current_delay() == Duration::from_millis(u64::MAX));
+    }
+
+    #[kani::proof]
+    fn kani_rebind_backoff_monotonic_up_to_cap() {
+        let base_ms: u64 = kani::any();
+        let cap_ms: u64 = kani::any();
+        let attempts: u32 = kani::any();
+        kani::assume(cap_ms >= base_ms);
+
+        let mut backoff = RebindBackoff {
+            base_ms,
+            cap_ms,
+            consecutive_attempts: attempts,
+        };
+        let d1 = backoff.next_delay_ms();
+        let d2 = backoff.next_delay_ms();
+        let d3 = backoff.current_delay_ms();
+
+        assert!(d1 >= base_ms && d1 <= cap_ms);
+        assert!(d2 >= d1 && d2 <= cap_ms);
+        assert!(d3 >= d2 && d3 <= cap_ms);
+        assert!(backoff.consecutive_attempts() >= attempts);
+    }
+
+    #[kani::proof]
+    fn kani_rebind_backoff_reset_clears_state() {
+        let base_ms: u64 = kani::any();
+        let cap_ms: u64 = kani::any();
+        let attempts: u32 = kani::any();
+
+        let mut backoff = RebindBackoff::new(base_ms, cap_ms);
+        backoff.consecutive_attempts = attempts;
+        let _ = backoff.next_delay_ms();
+        backoff.reset();
+
+        assert!(backoff.consecutive_attempts() == 0);
+        assert!(backoff.current_delay_ms() == base_ms);
+    }
+
+    #[kani::proof]
+    fn kani_rebind_backoff_blackout_probe_bounded() {
+        let attempts: u32 = kani::any();
+        let mut backoff = RebindBackoff::default_blackout();
+        backoff.consecutive_attempts = attempts;
+
+        let p1 = backoff.probe_interval_ms_during_blackout();
+        assert!(p1 >= BLACKOUT_PROBE_INTERVAL_INITIAL_MS);
+        assert!(p1 <= BLACKOUT_PROBE_INTERVAL_MAX_MS);
+
+        let _ = backoff.next_delay_ms();
+        let p2 = backoff.probe_interval_ms_during_blackout();
+        assert!(p2 >= p1);
+        assert!(p2 <= BLACKOUT_PROBE_INTERVAL_MAX_MS);
+    }
+
+    #[kani::proof]
+    fn kani_rebind_backoff_does_not_interfere_with_staged_handoff_retry() {
+        let mut backoff = RebindBackoff::default_blackout();
+        let mut retry_state: Option<StagedHandoffRetry> = None;
+
+        let attempts: u32 = kani::any();
+        backoff.consecutive_attempts = attempts;
+        let _ = backoff.next_delay_ms();
+        backoff.reset();
+
+        assert!(retry_state.is_none());
+        on_staged_handoff_bind_succeeded(&mut retry_state);
+        assert!(retry_state.is_none());
+        assert!(backoff.consecutive_attempts() == 0);
+    }
+}
+
 #[cfg(test)]
 mod r2_t01_tests {
     use super::*;
@@ -445,5 +795,67 @@ mod r2_t01_tests {
             rx.adaptive_wifi_subframes
         );
     }
-}
 
+    #[test]
+    fn test_ce_rebind_02_same_target_wifi_rebind_does_not_send_bye() {
+        let host_sock = UdpSocket::bind("127.0.0.1:0").expect("bind host");
+        host_sock
+            .set_read_timeout(Some(Duration::from_millis(80)))
+            .unwrap();
+        let host_addr = host_sock.local_addr().unwrap();
+        let old_sock = UdpSocket::bind("127.0.0.1:0").expect("bind old");
+
+        let mut cfg_addr = host_addr;
+        let mut eff_addr = host_addr;
+        let active_addr = Mutex::new(host_addr);
+        let mut usb_link = false;
+        let mut cfg_floor = 6.0f32;
+        let mut init_floor = 6.0f32;
+        let mut cur_target = 6.0f32;
+
+        execute_udp_rebind(
+            Some(&old_sock),
+            None,
+            &mut cfg_addr,
+            &mut eff_addr,
+            &active_addr,
+            &mut usb_link,
+            &mut cfg_floor,
+            2,
+            &mut init_floor,
+            &mut cur_target,
+            None,
+            1,
+            |_| Ok(()),
+        )
+        .expect("rebind succeeds");
+
+        let mut buf = [0u8; 64];
+        assert!(
+            host_sock.recv_from(&mut buf).is_err(),
+            "same-target Wi-Fi rebind (staged_handoff_target=None) must not send ASULBYE1"
+        );
+
+        // Passing Some(host_addr) matching effective_server_addr must also skip BYE.
+        execute_udp_rebind(
+            Some(&old_sock),
+            Some(host_addr),
+            &mut cfg_addr,
+            &mut eff_addr,
+            &active_addr,
+            &mut usb_link,
+            &mut cfg_floor,
+            2,
+            &mut init_floor,
+            &mut cur_target,
+            None,
+            2,
+            |_| Ok(()),
+        )
+        .expect("same-target Some rebind succeeds");
+        assert!(
+            host_sock.recv_from(&mut buf).is_err(),
+            "same-target rebind (staged_handoff_target=Some(effective_server_addr)) must not send ASULBYE1"
+        );
+    }
+}

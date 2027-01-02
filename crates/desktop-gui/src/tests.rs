@@ -1249,6 +1249,48 @@ fn test_adaptive_repaint_interval_throttles_when_silent_or_hidden() {
 }
 
 #[test]
+fn test_unfocused_and_minimized_toast_repaint_policy() {
+    // Hidden/minimized idle window must not wake at 4 Hz for an unseen toast/bg task.
+    assert_eq!(
+        adaptive_repaint_interval_ms(
+            WorkspaceTab::Broadcast,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            true
+        ),
+        None
+    );
+
+    // Focused active window keeps full 60 ms meter cadence.
+    assert_eq!(apply_unfocused_repaint_throttle(Some(60), true, false), Some(60));
+    // Visible but unfocused window throttles 60 ms meter cadence to 250 ms (4 Hz).
+    assert_eq!(
+        apply_unfocused_repaint_throttle(Some(60), false, false),
+        Some(250)
+    );
+    // Slower intervals and 0 Hz idle are untouched when unfocused.
+    assert_eq!(
+        apply_unfocused_repaint_throttle(Some(500), false, false),
+        Some(500)
+    );
+    assert_eq!(
+        apply_unfocused_repaint_throttle(Some(1000), false, false),
+        Some(1000)
+    );
+    assert_eq!(apply_unfocused_repaint_throttle(None, false, false), None);
+    // Minimized/hidden windows pass through unchanged.
+    assert_eq!(
+        apply_unfocused_repaint_throttle(Some(500), false, true),
+        Some(500)
+    );
+}
+
+#[test]
 fn test_firewall_probe_in_flight_lifecycle() {
     let mut app = AudioShareApp::test_instance();
     assert!(!app.firewall_probe_in_flight);
@@ -1465,6 +1507,10 @@ fn test_latency_debug_modal_flag_not_restored_from_config() {
     let mut app = AudioShareApp::test_instance();
     app.latency_debug = true;
     let serialized = app.format_persistent_config();
+    assert!(
+        !serialized.contains("\n\n"),
+        "serialized config must not contain blank lines: {serialized}"
+    );
     assert!(
         !serialized.contains("latency_debug="),
         "transient latency_debug modal flag must not be persisted to config"
@@ -1837,6 +1883,7 @@ fn test_settings_v1_2_roundtrip_and_v1_1_1_backward_compat_defaults() {
     );
     assert!(!legacy.enable_volume_mirror);
     assert!(!legacy.phone_rx_rnnoise);
+    assert!(!legacy.phone_rx_speaker_bleed_ducking);
     assert!(!legacy.phone_rx_ptt_mode);
     assert!(!legacy.phone_rx_ptt_active);
 
@@ -1844,11 +1891,13 @@ fn test_settings_v1_2_roundtrip_and_v1_1_1_backward_compat_defaults() {
     // phone_rx_ptt_active is never persisted or restored.
     legacy.enable_volume_mirror = true;
     legacy.phone_rx_rnnoise = true;
+    legacy.phone_rx_speaker_bleed_ducking = true;
     legacy.phone_rx_ptt_mode = true;
     legacy.phone_rx_ptt_active = true;
     let serialized = legacy.format_persistent_config();
     assert!(serialized.contains("enable_volume_mirror=true"));
     assert!(serialized.contains("phone_rx_rnnoise=true"));
+    assert!(serialized.contains("phone_rx_speaker_bleed_ducking=true"));
     assert!(serialized.contains("phone_rx_ptt_mode=true"));
     assert!(!serialized.contains("phone_rx_ptt_active"));
 
@@ -1856,6 +1905,7 @@ fn test_settings_v1_2_roundtrip_and_v1_1_1_backward_compat_defaults() {
     restored.parse_config_string(&serialized);
     assert!(restored.enable_volume_mirror);
     assert!(restored.phone_rx_rnnoise);
+    assert!(restored.phone_rx_speaker_bleed_ducking);
     assert!(restored.phone_rx_ptt_mode);
     assert!(!restored.phone_rx_ptt_active);
 }
@@ -2439,31 +2489,6 @@ fn test_format_web_listener_url_and_client_count() {
     assert_eq!(format_web_listener_client_count(4), "4 browsers");
 }
 
-#[test]
-fn test_blend_aura_tint_fallback_and_clamping() {
-    use crate::state::blend_aura_tint;
-    let base = egui::Color32::from_rgba_unmultiplied(100, 100, 100, 220);
-
-    // None falls back cleanly to exact base color.
-    assert_eq!(blend_aura_tint(base, None, 0.5), base);
-    // Strength 0 keeps base; strength 1 matches target RGB while preserving alpha.
-    assert_eq!(blend_aura_tint(base, Some([200, 0, 50]), 0.0), base);
-    assert_eq!(
-        blend_aura_tint(base, Some([200, 0, 50]), 1.0),
-        egui::Color32::from_rgba_unmultiplied(200, 0, 50, 220)
-    );
-    // Out-of-range strengths are clamped safely.
-    assert_eq!(blend_aura_tint(base, Some([200, 0, 50]), -2.0), base);
-    assert_eq!(
-        blend_aura_tint(base, Some([200, 0, 50]), 5.0),
-        egui::Color32::from_rgba_unmultiplied(200, 0, 50, 220)
-    );
-    // 50% blend check.
-    assert_eq!(
-        blend_aura_tint(base, Some([200, 0, 100]), 0.5),
-        egui::Color32::from_rgba_unmultiplied(150, 50, 100, 220)
-    );
-}
 
 #[test]
 fn test_linux_tray_capability_detection_and_safe_fallback() {
@@ -3062,21 +3087,37 @@ fn test_r3_t03_sync_phone_mic_runtime_state_applies_latest_pin_and_dsp() {
 
     struct FakePhoneMicTarget {
         rnnoise: RefCell<bool>,
+        speaker_bleed_ducking: RefCell<bool>,
         ptt_mode: RefCell<bool>,
         ptt_active: RefCell<bool>,
+        pickup_mode: RefCell<audioshare_host_engine::virtual_mic::MicPickupMode>,
+        gate_threshold_db: RefCell<i8>,
         session_key: RefCell<Option<SessionKey>>,
         session_key_updates: RefCell<usize>,
+        input_gain_db: RefCell<i8>,
     }
 
     impl PhoneMicRuntimeTarget for FakePhoneMicTarget {
         fn set_rnnoise_enabled(&self, enabled: bool) {
             *self.rnnoise.borrow_mut() = enabled;
         }
+        fn set_speaker_bleed_ducking(&self, enabled: bool) {
+            *self.speaker_bleed_ducking.borrow_mut() = enabled;
+        }
         fn set_ptt_mode(&self, enabled: bool) {
             *self.ptt_mode.borrow_mut() = enabled;
         }
         fn set_ptt_active(&self, active: bool) {
             *self.ptt_active.borrow_mut() = active;
+        }
+        fn set_pickup_mode(&self, mode: audioshare_host_engine::virtual_mic::MicPickupMode) {
+            *self.pickup_mode.borrow_mut() = mode;
+        }
+        fn set_gate_threshold_db(&self, db: i8) {
+            *self.gate_threshold_db.borrow_mut() = db;
+        }
+        fn set_input_gain_db(&self, db: i8) {
+            *self.input_gain_db.borrow_mut() = db;
         }
         fn set_session_key(&self, key: Option<SessionKey>) {
             *self.session_key.borrow_mut() = key;
@@ -3088,21 +3129,36 @@ fn test_r3_t03_sync_phone_mic_runtime_state_applies_latest_pin_and_dsp() {
     app.enable_pin_encryption = true;
     app.pairing_pin = " 4829 ".into();
     app.phone_rx_rnnoise = true;
+    app.phone_rx_speaker_bleed_ducking = true;
     app.phone_rx_ptt_mode = true;
     app.phone_rx_ptt_active = true;
 
     let target = FakePhoneMicTarget {
         rnnoise: RefCell::new(false),
+        speaker_bleed_ducking: RefCell::new(false),
         ptt_mode: RefCell::new(false),
         ptt_active: RefCell::new(false),
+        pickup_mode: RefCell::new(audioshare_host_engine::virtual_mic::MicPickupMode::Close),
+        gate_threshold_db: RefCell::new(-45),
         session_key: RefCell::new(None),
         session_key_updates: RefCell::new(0),
+        input_gain_db: RefCell::new(0),
     };
 
+    app.phone_rx_pickup_mode = audioshare_host_engine::virtual_mic::MicPickupMode::Far;
+    app.phone_rx_gate_threshold_db = -52;
+    app.phone_rx_input_gain_db = 18;
     app.sync_phone_mic_runtime_state(&target);
     assert!(*target.rnnoise.borrow());
+    assert!(*target.speaker_bleed_ducking.borrow());
     assert!(*target.ptt_mode.borrow());
     assert!(*target.ptt_active.borrow());
+    assert_eq!(
+        *target.pickup_mode.borrow(),
+        audioshare_host_engine::virtual_mic::MicPickupMode::Far
+    );
+    assert_eq!(*target.gate_threshold_db.borrow(), -52);
+    assert_eq!(*target.input_gain_db.borrow(), 18);
     assert_eq!(*target.session_key_updates.borrow(), 1);
     assert!(target.session_key.borrow().is_some());
     assert!(
@@ -3113,9 +3169,11 @@ fn test_r3_t03_sync_phone_mic_runtime_state_applies_latest_pin_and_dsp() {
     // Turning off encryption while a start/restart is in flight must clear the key.
     app.enable_pin_encryption = false;
     app.phone_rx_rnnoise = false;
+    app.phone_rx_speaker_bleed_ducking = false;
     app.phone_rx_ptt_active = false;
     app.sync_phone_mic_runtime_state(&target);
     assert!(!*target.rnnoise.borrow());
+    assert!(!*target.speaker_bleed_ducking.borrow());
     assert!(*target.ptt_mode.borrow());
     assert!(!*target.ptt_active.borrow());
     assert_eq!(*target.session_key_updates.borrow(), 2);
@@ -3141,12 +3199,14 @@ fn test_update_install_blocked_by_in_flight_start_tasks_and_guards_hotspot() {
         "/tmp/does-not-exist.AppImage",
     ));
 
-    for flag in 0..3 {
+    for flag in 0..5 {
         let mut app = AudioShareApp::test_instance();
         match flag {
             0 => app.phone_mic_task_in_flight = true,
             1 => app.hotspot_task_in_flight = true,
-            _ => app.app_route_task_in_flight = true,
+            2 => app.app_route_task_in_flight = true,
+            3 => app.firewall_task_in_flight = true,
+            _ => app.snapshot_export_in_flight = true,
         }
         app.dispatch_update_install(offer_asset.clone(), cap.clone(), &ctx);
         assert!(
@@ -3246,3 +3306,419 @@ fn test_vbcable_onboarding_card_gating_and_dismiss() {
         true
     ));
 }
+
+#[test]
+fn test_no_audio_output_and_muted_banner_gating_and_dismiss() {
+    // No-audio-output banner: shown only when live, not test tone, missing endpoint, and not dismissed.
+    assert!(!should_show_no_audio_output_banner(false, false, true, false));
+    assert!(!should_show_no_audio_output_banner(true, true, true, false));
+    assert!(!should_show_no_audio_output_banner(true, false, false, false));
+    assert!(should_show_no_audio_output_banner(true, false, true, false));
+    assert!(!should_show_no_audio_output_banner(true, false, true, true));
+
+    let win_no_out = format_no_audio_output_banner(true);
+    assert!(win_no_out.contains("CABLE Input"));
+    let lin_no_out = format_no_audio_output_banner(false);
+    assert!(lin_no_out.contains("Virtual Speaker"));
+
+    // Muted-output banner: only when live, endpoint exists, muted, silent VU, and not dismissed.
+    assert!(!should_show_os_output_muted_banner(false, false, false, true, 0, false));
+    assert!(!should_show_os_output_muted_banner(true, true, false, true, 0, false));
+    assert!(!should_show_os_output_muted_banner(true, false, true, true, 0, false));
+    assert!(!should_show_os_output_muted_banner(true, false, false, false, 0, false));
+    assert!(!should_show_os_output_muted_banner(true, false, false, true, 12, false));
+    assert!(should_show_os_output_muted_banner(true, false, false, true, 0, false));
+    assert!(!should_show_os_output_muted_banner(true, false, false, true, 0, true));
+
+    let win_muted = format_os_output_muted_banner(true);
+    assert!(win_muted.contains("CABLE Input"));
+    let lin_muted = format_os_output_muted_banner(false);
+    assert!(lin_muted.contains("Virtual Speaker"));
+}
+
+#[test]
+fn test_cinematic_lipsync_opt_in_default_off_and_persistence_round_trip() {
+    let mut app = AudioShareApp::test_instance();
+    assert!(!app.enable_media_lipsync_server);
+    assert!(!app.cinematic_mode);
+    assert!(!app.vlc_auto_sync);
+    assert!(app.lipsync_server.is_none());
+    assert!(app.vlc_bridge.is_none());
+
+    // Legacy config without cinema keys keeps strict opt-in default OFF.
+    app.parse_config_string("dark_mode=true\n");
+    assert!(!app.enable_media_lipsync_server);
+    assert!(!app.cinematic_mode);
+
+    // Safety invariant: cinematic_mode=true with enable_media_lipsync_server=false forces OFF.
+    app.parse_config_string("enable_media_lipsync_server=false\ncinematic_mode=true\n");
+    assert!(!app.enable_media_lipsync_server);
+    assert!(!app.cinematic_mode);
+
+    // Full round-trip when opt-in is enabled.
+    app.enable_media_lipsync_server = true;
+    app.cinematic_mode = true;
+    app.vlc_auto_sync = true;
+    app.vlc_http_password = "cinema_pass".to_string();
+    let serialized = app.format_persistent_config();
+    let mut reloaded = AudioShareApp::test_instance();
+    reloaded.parse_config_string(&serialized);
+    assert!(reloaded.enable_media_lipsync_server);
+    assert!(reloaded.cinematic_mode);
+    assert!(reloaded.vlc_auto_sync);
+    assert_eq!(reloaded.vlc_http_password, "cinema_pass");
+}
+
+#[test]
+fn test_cinematic_mode_switching_preset_or_disabling_opt_in_resets_delay() {
+    let mut app = AudioShareApp::test_instance();
+    app.enable_media_lipsync_server = true;
+    app.cinematic_mode = true;
+    app.lipsync_state.publish(LipsyncSnapshot {
+        total_latency_ms: 280,
+        rtt_half_ms: 15,
+        jitter_ms: 65,
+        hw_output_ms: 200,
+        bt_active: true,
+        scan_shield_active: false,
+        active_peers: 1,
+        streaming: true,
+    });
+    assert_eq!(app.lipsync_state.load().recommended_audio_delay_ms(), -280);
+
+    // Switching back to Balanced exits Cinematic Mode and resets published delay to 0.
+    app.apply_stream_preset(StreamPreset::Balanced);
+    assert!(!app.cinematic_mode);
+    assert!(app.lipsync_server.is_none());
+    assert!(app.vlc_bridge.is_none());
+    assert_eq!(app.lipsync_state.load().recommended_audio_delay_ms(), 0);
+
+    // Disabling opt-in also guarantees cinematic_mode is cleared.
+    app.cinematic_mode = true;
+    app.set_media_lipsync_server_enabled(false);
+    assert!(!app.enable_media_lipsync_server);
+    assert!(!app.cinematic_mode);
+    assert!(app.lipsync_server.is_none());
+    assert!(app.vlc_bridge.is_none());
+    assert_eq!(app.lipsync_state.load().recommended_audio_delay_ms(), 0);
+}
+
+#[test]
+fn test_quality_profile_change_to_lossless_exits_cinematic_mode() {
+    let mut app = AudioShareApp::test_instance();
+    app.enable_media_lipsync_server = true;
+    app.cinematic_mode = true;
+    app.lipsync_state.publish(LipsyncSnapshot {
+        total_latency_ms: 210,
+        rtt_half_ms: 10,
+        jitter_ms: 20,
+        hw_output_ms: 180,
+        bt_active: true,
+        scan_shield_active: false,
+        active_peers: 1,
+        streaming: true,
+    });
+    assert_eq!(app.lipsync_state.load().recommended_audio_delay_ms(), -210);
+
+    app.sync_stream_preset_from_quality_profile(QualityProfile::StudioLossless);
+    assert_eq!(app.stream_preset, StreamPreset::Audiophile);
+    assert!(!app.cinematic_mode);
+    assert!(app.lipsync_server.is_none());
+    assert!(app.vlc_bridge.is_none());
+    assert_eq!(app.lipsync_state.load().recommended_audio_delay_ms(), 0);
+}
+
+#[test]
+fn test_phone_rx_pickup_mode_and_gate_threshold_persistence_and_clamping() {
+    use audioshare_host_engine::virtual_mic::{
+        MicPickupMode, MIC_GATE_THRESHOLD_DEFAULT_DB, MIC_GATE_THRESHOLD_MAX_DB,
+        MIC_GATE_THRESHOLD_MIN_DB,
+    };
+
+    let mut app = AudioShareApp::test_instance();
+    assert_eq!(app.phone_rx_pickup_mode, MicPickupMode::Auto);
+    assert_eq!(app.phone_rx_gate_threshold_db, MIC_GATE_THRESHOLD_DEFAULT_DB);
+
+    for (mode, thresh) in [
+        (MicPickupMode::Auto, -45),
+        (MicPickupMode::Close, -35),
+        (MicPickupMode::Far, -58),
+        (MicPickupMode::Raw, -65),
+    ] {
+        app.phone_rx_pickup_mode = mode;
+        app.phone_rx_gate_threshold_db = thresh;
+        let serialized = app.format_persistent_config();
+        let mut reloaded = AudioShareApp::test_instance();
+        reloaded.parse_config_string(&serialized);
+        assert_eq!(reloaded.phone_rx_pickup_mode, mode);
+        assert_eq!(reloaded.phone_rx_gate_threshold_db, thresh);
+    }
+
+    // Out-of-range values clamp cleanly.
+    let mut clamped_low = AudioShareApp::test_instance();
+    clamped_low.parse_config_string("phone_rx_pickup_mode=99\nphone_rx_gate_threshold_db=-120\n");
+    assert_eq!(clamped_low.phone_rx_pickup_mode, MicPickupMode::Auto);
+    assert_eq!(clamped_low.phone_rx_gate_threshold_db, MIC_GATE_THRESHOLD_MIN_DB);
+
+    let mut clamped_high = AudioShareApp::test_instance();
+    clamped_high.parse_config_string("phone_rx_pickup_mode=250\nphone_rx_gate_threshold_db=200\n");
+    assert_eq!(clamped_high.phone_rx_pickup_mode, MicPickupMode::Auto);
+    assert_eq!(clamped_high.phone_rx_gate_threshold_db, MIC_GATE_THRESHOLD_MAX_DB);
+
+    let mut overflow_low = AudioShareApp::test_instance();
+    overflow_low.parse_config_string("phone_rx_pickup_mode=abc\nphone_rx_gate_threshold_db=-200\n");
+    assert_eq!(overflow_low.phone_rx_pickup_mode, MicPickupMode::Auto);
+    assert_eq!(overflow_low.phone_rx_gate_threshold_db, MIC_GATE_THRESHOLD_MIN_DB);
+
+    let mut legacy = AudioShareApp::test_instance();
+    legacy.parse_config_string("phone_rx_rnnoise=true\n");
+    assert_eq!(legacy.phone_rx_pickup_mode, MicPickupMode::Auto);
+    assert_eq!(legacy.phone_rx_gate_threshold_db, MIC_GATE_THRESHOLD_DEFAULT_DB);
+    assert!(!legacy.phone_rx_speaker_bleed_ducking);
+}
+
+#[test]
+fn test_phone_rx_input_gain_persistence_and_clamping() {
+    use audioshare_host_engine::virtual_mic::{
+        MIC_INPUT_GAIN_DEFAULT_DB, MIC_INPUT_GAIN_MAX_DB, MIC_INPUT_GAIN_MIN_DB,
+    };
+
+    let mut app = AudioShareApp::test_instance();
+    assert_eq!(app.phone_rx_input_gain_db, MIC_INPUT_GAIN_DEFAULT_DB);
+
+    for gain in [0, 6, 12, 18, 24] {
+        app.phone_rx_input_gain_db = gain;
+        let serialized = app.format_persistent_config();
+        let mut reloaded = AudioShareApp::test_instance();
+        reloaded.parse_config_string(&serialized);
+        assert_eq!(reloaded.phone_rx_input_gain_db, gain);
+    }
+
+    let mut low = AudioShareApp::test_instance();
+    low.parse_config_string("phone_rx_input_gain_db=-12\n");
+    assert_eq!(low.phone_rx_input_gain_db, MIC_INPUT_GAIN_MIN_DB);
+
+    let mut high = AudioShareApp::test_instance();
+    high.parse_config_string("phone_rx_input_gain_db=99\n");
+    assert_eq!(high.phone_rx_input_gain_db, MIC_INPUT_GAIN_MAX_DB);
+
+    let mut invalid = AudioShareApp::test_instance();
+    invalid.parse_config_string("phone_rx_input_gain_db=abc\n");
+    assert_eq!(invalid.phone_rx_input_gain_db, MIC_INPUT_GAIN_DEFAULT_DB);
+}
+
+#[test]
+fn test_client_transport_badge_distinguishes_adb_and_tether() {
+    use crate::host_views::client_transport_badge;
+    use std::net::IpAddr;
+
+    let wifi_ip: IpAddr = "192.168.1.50".parse().unwrap();
+    let adb_v4: IpAddr = "127.0.0.1".parse().unwrap();
+    let adb_v6: IpAddr = "::1".parse().unwrap();
+    let adb_v4_mapped: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+    let tether_legacy: IpAddr = "192.168.42.129".parse().unwrap();
+    let tether_android11: IpAddr = "10.42.0.55".parse().unwrap();
+
+    assert_eq!(client_transport_badge(false, wifi_ip), "Wi-Fi");
+    assert_eq!(client_transport_badge(true, adb_v4), "USB · ADB");
+    assert_eq!(client_transport_badge(true, adb_v6), "USB · ADB");
+    assert_eq!(client_transport_badge(true, adb_v4_mapped), "USB · ADB");
+    assert_eq!(client_transport_badge(true, tether_legacy), "USB · Tether");
+    assert_eq!(client_transport_badge(true, tether_android11), "USB · Tether");
+}
+
+#[test]
+fn test_activate_cinematic_mode_bind_failure_preserves_error_and_pipewire_sync() {
+    let blocker = std::net::TcpListener::bind(("127.0.0.1", DEFAULT_LIPSYNC_SYNC_PORT))
+        .expect("bind blocker on DEFAULT_LIPSYNC_SYNC_PORT");
+
+    let mut app = AudioShareApp::test_instance();
+    app.enable_media_lipsync_server = true;
+    app.vlc_auto_sync = false;
+    app.activate_cinematic_mode();
+
+    assert!(app.lipsync_server.is_none());
+    assert!(app.vlc_bridge.is_none());
+    let toast_msg = app
+        .toast
+        .as_ref()
+        .map(|(m, _)| m.as_str())
+        .expect("error toast should be set");
+    assert!(
+        toast_msg.contains("unavailable"),
+        "expected bind error toast, got: {toast_msg}"
+    );
+    assert!(
+        !toast_msg.contains("Cinematic Mode active"),
+        "error toast must not be overwritten: {toast_msg}"
+    );
+    assert!(
+        !app.should_suppress_pipewire_lipsync_now(),
+        "PipeWire lip-sync must not be suppressed when neither lipsync_server nor vlc_bridge is active"
+    );
+
+    drop(blocker);
+}
+
+#[test]
+fn test_reclaim_pending_deferred_null_sink_module_from_queued_and_in_flight() {
+    let mut app = AudioShareApp::test_instance();
+    app.pending_restore_deferred_module = Some("42".into());
+    assert_eq!(
+        app.reclaim_pending_deferred_null_sink_module().as_deref(),
+        Some("42")
+    );
+    assert!(app.pending_restore_deferred_module.is_none());
+
+    *app.in_flight_restore_deferred_module.lock().unwrap() = Some("99".into());
+    assert_eq!(
+        app.reclaim_pending_deferred_null_sink_module().as_deref(),
+        Some("99")
+    );
+    assert!(app.in_flight_restore_deferred_module.lock().unwrap().is_none());
+    assert!(app.reclaim_pending_deferred_null_sink_module().is_none());
+}
+
+#[test]
+fn test_remote_preset_change_clears_cinematic_mode() {
+    let mut app = AudioShareApp::test_instance();
+    app.enable_media_lipsync_server = true;
+    app.stream_preset = StreamPreset::Balanced;
+    app.cinematic_mode = true;
+
+    let telemetry = audioshare_host_engine::HostTelemetry::new();
+    telemetry
+        .stream_preset
+        .store(StreamPreset::Gaming.as_u8(), Ordering::Relaxed);
+    app.sync_host_telemetry_controls(&telemetry);
+    assert_eq!(app.stream_preset, StreamPreset::Gaming);
+    assert!(
+        !app.cinematic_mode,
+        "remote host transition to Gaming must clear cinematic_mode"
+    );
+
+    // Sibling client-side host sync path.
+    app.stream_preset = StreamPreset::Balanced;
+    app.cinematic_mode = true;
+    let packed: u64 = (1u64 << 16) | (StreamPreset::Gaming.as_u8() as u64);
+    assert!(app.apply_client_host_synced_state_with_host_active(packed, false));
+    assert_eq!(app.stream_preset, StreamPreset::Gaming);
+    assert!(
+        !app.cinematic_mode,
+        "client host-synced transition to Gaming must clear cinematic_mode"
+    );
+
+    // Direct Gaming Hard Lock toggle ON while in Cinematic Mode must clear cinematic_mode.
+    app.apply_stream_preset(StreamPreset::Balanced);
+    app.cinematic_mode = true;
+    app.gaming_hard_lock = true;
+    app.apply_gaming_hard_lock_toggle_with_host(Some(&telemetry));
+    assert!(
+        !app.cinematic_mode,
+        "toggling gaming_hard_lock ON must clear cinematic_mode"
+    );
+
+    // Remote telemetry host_gaming_lock=true with Balanced preset must also clear cinematic_mode.
+    app.apply_stream_preset(StreamPreset::Balanced);
+    app.cinematic_mode = true;
+    telemetry
+        .stream_preset
+        .store(StreamPreset::Balanced.as_u8(), Ordering::Relaxed);
+    telemetry.host_gaming_lock.store(true, Ordering::Relaxed);
+    app.sync_host_telemetry_controls(&telemetry);
+    assert!(
+        !app.cinematic_mode,
+        "remote host_gaming_lock=true must clear cinematic_mode"
+    );
+}
+
+#[test]
+fn test_gui_cfg_missing_pairing_pin_generates_random_and_disables_encryption() {
+    let mut app = AudioShareApp::test_instance();
+    app.pairing_pin = "4829".into();
+    app.enable_pin_encryption = true;
+    app.parse_config_string("dark_mode=true\nenable_pin_encryption=true\n");
+    assert!(
+        !app.enable_pin_encryption,
+        "omitted pairing_pin must disable enable_pin_encryption"
+    );
+    assert_ne!(
+        app.pairing_pin, "4829",
+        "omitted pairing_pin must replace static default with a fresh random PIN"
+    );
+    assert_eq!(app.pairing_pin.len(), 6);
+    assert!(app.pairing_pin.chars().all(|c| c.is_ascii_digit()));
+}
+
+#[test]
+fn test_gui_cfg_hotspot_ssid_pass_preserves_leading_trailing_whitespace_roundtrip() {
+    let mut app = AudioShareApp::test_instance();
+    app.hotspot_ssid = "  Studio 5G  ".into();
+    app.hotspot_pass = " secret pass ".into();
+    let serialized = app.format_persistent_config();
+
+    let mut reloaded = AudioShareApp::test_instance();
+    reloaded.parse_config_string(&serialized);
+    assert_eq!(reloaded.hotspot_ssid, "  Studio 5G  ");
+    assert_eq!(reloaded.hotspot_pass, " secret pass ");
+
+    // Embedded CR/LF must still be stripped to prevent config-key injection.
+    reloaded.parse_config_string("hotspot_ssid= MyNet\r\nhotspot_pass= pw \r\n");
+    assert_eq!(reloaded.hotspot_ssid, " MyNet");
+    assert_eq!(reloaded.hotspot_pass, " pw ");
+}
+
+#[test]
+fn test_gui_ui_phone_mic_sync_skips_pbkdf2_when_pin_unchanged_and_applies_when_changed() {
+    use super::os_worker::PhoneMicRuntimeTarget;
+    use audioshare_protocol::crypto::SessionKey;
+    use std::cell::RefCell;
+
+    struct CountingTarget {
+        rnnoise: RefCell<bool>,
+        session_key_updates: RefCell<usize>,
+        last_key: RefCell<Option<SessionKey>>,
+    }
+    impl PhoneMicRuntimeTarget for CountingTarget {
+        fn set_rnnoise_enabled(&self, enabled: bool) {
+            *self.rnnoise.borrow_mut() = enabled;
+        }
+        fn set_speaker_bleed_ducking(&self, _enabled: bool) {}
+        fn set_ptt_mode(&self, _enabled: bool) {}
+        fn set_ptt_active(&self, _active: bool) {}
+        fn set_pickup_mode(&self, _mode: audioshare_host_engine::virtual_mic::MicPickupMode) {}
+        fn set_gate_threshold_db(&self, _db: i8) {}
+        fn set_input_gain_db(&self, _db: i8) {}
+        fn set_session_key(&self, key: Option<SessionKey>) {
+            *self.last_key.borrow_mut() = key;
+            *self.session_key_updates.borrow_mut() += 1;
+        }
+    }
+
+    let mut app = AudioShareApp::test_instance();
+    app.enable_pin_encryption = true;
+    app.pairing_pin = " 90210 ".into();
+    app.phone_rx_rnnoise = true;
+    let target = CountingTarget {
+        rnnoise: RefCell::new(false),
+        session_key_updates: RefCell::new(0),
+        last_key: RefCell::new(None),
+    };
+
+    // Unchanged PIN snapshot -> DSP applied, PBKDF2 / set_session_key skipped.
+    app.sync_phone_mic_runtime_state_if_needed(&target, true);
+    assert!(*target.rnnoise.borrow());
+    assert_eq!(*target.session_key_updates.borrow(), 0);
+
+    // Changed PIN snapshot -> set_session_key IS applied.
+    app.pairing_pin = "654321".into();
+    let dispatched_pin = Some(Some("90210".to_string()));
+    let pin_unchanged = dispatched_pin
+        .as_ref()
+        .is_some_and(|p| p == &app.effective_phone_mic_pin());
+    assert!(!pin_unchanged);
+    app.sync_phone_mic_runtime_state_if_needed(&target, pin_unchanged);
+    assert_eq!(*target.session_key_updates.borrow(), 1);
+    assert!(target.last_key.borrow().as_ref() == Some(&SessionKey::from_pin("654321")));
+}
+

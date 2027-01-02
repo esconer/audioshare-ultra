@@ -1,5 +1,15 @@
 use super::*;
 
+/// Authenticated/decrypted Host -> Client Now-Playing text metadata received
+/// over `ASULMET1` (never touched by the real-time audio callback).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientNowPlaying {
+    pub title: String,
+    pub artist: String,
+    pub is_playing: bool,
+}
+
+
 #[derive(Debug, Clone, Copy)]
 pub struct ClientConfig {
     pub server_addr: SocketAddr,
@@ -733,6 +743,9 @@ pub struct ClientTelemetry {
     /// Android's `NetworkCallback`) to trigger an immediate (<50 ms) UDP socket
     /// rebind instead of waiting for the 3 s silence blackout timer.
     pub force_rebind_seq: AtomicU32,
+    /// Monotonic counter bumped on screen wake / Doze exit; the RX loop
+    /// only rebinds the UDP socket if inbound traffic is actually stale.
+    pub wake_rebind_seq: AtomicU32,
     /// Android: `true` keeps the shared mixer + OEM post-processing path
     /// (Dolby/Atmos/system EQ); `false` selects the raw low-latency path.
     pub enable_dolby_effects: AtomicBool,
@@ -822,6 +835,8 @@ pub struct ClientTelemetry {
     /// default (with 32-entry RX-thread batching to cut mutex RMWs by 32×) so
     /// out-of-the-box CSV export always works; callers may opt out with `false`.
     pub packet_trace_enabled: AtomicBool,
+    /// Authenticated/decrypted Host -> Client Now-Playing metadata (`ASULMET1`).
+    pub(crate) now_playing: Mutex<Option<ClientNowPlaying>>,
 }
 
 impl ClientTelemetry {
@@ -846,6 +861,7 @@ impl ClientTelemetry {
             latency_preset: AtomicU8::new(0),
             host_synced_state_packed: AtomicU64::new(0),
             force_rebind_seq: AtomicU32::new(0),
+            wake_rebind_seq: AtomicU32::new(0),
             enable_dolby_effects: AtomicBool::new(false),
             reclaim_exclusive_mmap: AtomicBool::new(false),
             downstream_bt_delay_ms: AtomicU16::new(0),
@@ -883,7 +899,22 @@ impl ClientTelemetry {
             scan_shield_us: AtomicU32::new(0),
             work_duration_p95_us: AtomicU64::new(0),
             packet_trace_enabled: AtomicBool::new(true),
+            now_playing: Mutex::new(None),
         }
+    }
+
+    /// Return the latest authenticated/decrypted Now-Playing track metadata.
+    pub fn now_playing(&self) -> Option<ClientNowPlaying> {
+        self.now_playing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Update or clear the authenticated/decrypted Now-Playing track metadata.
+    pub fn set_now_playing(&self, np: Option<ClientNowPlaying>) {
+        let cleaned = np.filter(|m| !m.title.is_empty() || !m.artist.is_empty());
+        *self.now_playing.lock().unwrap_or_else(|e| e.into_inner()) = cleaned;
     }
 
     /// Returns whether live packet-arrival tracing is currently enabled.
@@ -1010,6 +1041,14 @@ impl ClientTelemetry {
     /// `NetworkCallback`).
     pub fn request_socket_rebind(&self) {
         self.force_rebind_seq.fetch_add(1, Ordering::Release);
+    }
+
+    /// Signal a screen-wake / Doze-exit freshness check. Unlike
+    /// [`Self::request_socket_rebind`], the RX loop keeps the existing UDP
+    /// socket when packets are actively arriving and only rebinds if traffic
+    /// has stalled (`>= 500 ms` without DTX silence or zero packets received).
+    pub fn request_wake_socket_rebind(&self) {
+        self.wake_rebind_seq.fetch_add(1, Ordering::Release);
     }
 
     /// Measured p95 active audio-refill quantum work duration in microseconds

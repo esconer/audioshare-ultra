@@ -3403,14 +3403,22 @@ fn test_should_reopen_aaudio_soft_dolby_skip_and_exclusive_reclaim() {
 fn test_should_skip_bt_route_reopen_avoids_double_open_on_a2dp_connect() {
     // Reproduces v1.2 log (+510.487s -> +510.788s): disconnect reopen already
     // yielded shared non-MMAP double-buffered stream (sharing=1, buf=384 >= 2*192).
-    assert!(should_skip_bt_route_reopen(false, true, false, true));
+    assert!(should_skip_bt_route_reopen(false, true, false, true, true));
+    // Genuine non-BT -> BT switch on a long-lived shared double-buffered speaker
+    // stream MUST reopen so the stream acquires the BT route profile.
+    assert!(!should_skip_bt_route_reopen(false, true, false, true, false));
     // Must still reopen when BT connects if stream is exclusive or only 1x burst.
-    assert!(!should_skip_bt_route_reopen(false, true, true, true));
-    assert!(!should_skip_bt_route_reopen(false, true, false, false));
+    assert!(!should_skip_bt_route_reopen(false, true, true, true, true));
+    assert!(!should_skip_bt_route_reopen(false, true, true, true, false));
+    assert!(!should_skip_bt_route_reopen(false, true, false, false, true));
+    assert!(!should_skip_bt_route_reopen(false, true, false, false, false));
     // Dolby ON skips regardless; leaving BT skips when already Exclusive.
-    assert!(should_skip_bt_route_reopen(true, false, false, false));
-    assert!(should_skip_bt_route_reopen(false, false, true, false));
-    assert!(!should_skip_bt_route_reopen(false, false, false, true));
+    assert!(should_skip_bt_route_reopen(true, false, false, false, false));
+    assert!(should_skip_bt_route_reopen(true, false, false, false, true));
+    assert!(should_skip_bt_route_reopen(false, false, true, false, false));
+    assert!(should_skip_bt_route_reopen(false, false, true, false, true));
+    assert!(!should_skip_bt_route_reopen(false, false, false, true, false));
+    assert!(!should_skip_bt_route_reopen(false, false, false, true, true));
 }
 
 #[test]
@@ -3585,6 +3593,7 @@ fn test_cushion_wait_clock_anchor_and_hal_trim_margin() {
         wm_sf: 14.0,
         hal_burst_sf: 3.0,
         pkt_subframes: 2,
+        group_sync_active: false,
     };
     for _ in 0..24 {
         assert!(anchor.update(sample(13.5, 16.0), &mut resampler).is_none());
@@ -3617,6 +3626,7 @@ fn test_cushion_wait_clock_anchor_and_hal_trim_margin() {
         wm_sf,
         hal_burst_sf: 3.0,
         pkt_subframes: 2,
+        group_sync_active: false,
     };
     let mut win_anchor = ClockSetpointAnchor::default();
     for _ in 0..224 {
@@ -3689,6 +3699,7 @@ fn test_cushion_wait_clock_anchor_and_hal_trim_margin() {
         wm_sf: 110.0,
         hal_burst_sf: 8.0,
         pkt_subframes: 2,
+        group_sync_active: false,
     };
     for _ in 0..223 {
         assert!(bh_anchor.update(deep_wm_sample(58.0), &mut resampler).is_none());
@@ -4287,6 +4298,7 @@ fn test_clock_setpoint_anchor_does_not_ratchet_up_onto_steady_excess_above_floor
         wm_sf: wm,
         hal_burst_sf: 2.0,
         pkt_subframes: 4,
+        group_sync_active: false,
     };
     for _ in 0..224 {
         let _ = anchor.update(make(9.5, 9.5, 10.0), &mut resampler);
@@ -4311,6 +4323,7 @@ fn test_clock_setpoint_anchor_tracks_expanded_cushion_without_deadzone_windup() 
         wm_sf: wm,
         hal_burst_sf: 2.0,
         pkt_subframes: 2,
+        group_sync_active: false,
     };
     for _ in 0..224 {
         let _ = anchor.update(make(15.5, 15.5, 16.0), &mut resampler);
@@ -5833,6 +5846,7 @@ fn test_p5_client_clock_anchor_no_panic_when_base_exceeds_wm_and_gaming_mode() {
         wm_sf: 4.0,
         hal_burst_sf: 1.0,
         pkt_subframes: 1,
+        group_sync_active: false,
     };
     assert_eq!(anchor.update(bad_nan, &mut resampler), None);
 
@@ -5843,6 +5857,7 @@ fn test_p5_client_clock_anchor_no_panic_when_base_exceeds_wm_and_gaming_mode() {
         wm_sf: 4.0,
         hal_burst_sf: 1.0,
         pkt_subframes: 1,
+        group_sync_active: false,
     };
     let mut last = None;
     for _ in 0..230 {
@@ -5875,6 +5890,7 @@ fn test_p5_client_clock_anchor_no_panic_when_base_exceeds_wm_and_gaming_mode() {
         wm_sf: 4.0,
         hal_burst_sf: burst_sf,
         pkt_subframes: 1,
+        group_sync_active: false,
     };
     let mut settled = None;
     for _ in 0..230 {
@@ -6519,9 +6535,86 @@ fn test_bh1_bug2_staged_handoff_retry_restores_and_bounds_attempts() {
 }
 
 #[test]
+fn w2_h3_1_usb_route_error_failover_respects_retry_cooldown_and_budget() {
+    let target: SocketAddr = "192.168.1.50:59483".parse().unwrap();
+    let pending: Mutex<Option<SocketAddr>> = Mutex::new(None);
+    let mut retry_state: Option<StagedHandoffRetry> = None;
+    let mut failover_exhausted = false;
+    let t0 = Instant::now();
+
+    // Initial route error on direct-UDP USB with Wi-Fi fallback triggers once.
+    assert!(should_trigger_usb_route_error_failover(
+        true,
+        true,
+        1,
+        retry_state,
+        failover_exhausted,
+    ));
+
+    // Simulate persistent bind failures: initial attempt + STAGED_HANDOFF_MAX_RETRIES retries.
+    for attempt in 0..=STAGED_HANDOFF_MAX_RETRIES {
+        let now = t0 + STAGED_HANDOFF_RETRY_COOLDOWN * u32::from(attempt);
+        let scheduled = on_staged_handoff_bind_failed(
+            Some(target),
+            1,
+            &pending,
+            &mut retry_state,
+            now,
+        );
+        if attempt < STAGED_HANDOFF_MAX_RETRIES {
+            assert!(scheduled, "attempt {attempt} should schedule a cooled-down retry");
+            // On the very next RX loop pass (1 ms later), route errors are still >= 1,
+            // but usb_route_error_failover MUST stay suppressed while retry_state is pending.
+            assert!(!should_trigger_usb_route_error_failover(
+                true,
+                true,
+                1,
+                retry_state,
+                failover_exhausted,
+            ));
+            assert!(!is_staged_handoff_retry_due(
+                retry_state,
+                now + Duration::from_millis(1)
+            ));
+            assert_eq!(pending.lock().unwrap().take(), Some(target));
+        } else {
+            assert!(!scheduled, "retry budget must exhaust after STAGED_HANDOFF_MAX_RETRIES");
+            failover_exhausted = true;
+            // After exhaustion, retry_state is None, yet persistent route errors MUST NOT hot-spin.
+            assert!(retry_state.is_none());
+            assert!(!should_trigger_usb_route_error_failover(
+                true,
+                true,
+                2,
+                retry_state,
+                failover_exhausted,
+            ));
+        }
+    }
+
+    // Recovery (e.g. send succeeds or forced rebind resets failover_exhausted) re-enables failover.
+    failover_exhausted = false;
+    assert!(should_trigger_usb_route_error_failover(
+        true,
+        true,
+        1,
+        retry_state,
+        failover_exhausted,
+    ));
+}
+
+#[test]
+fn w2_h3_3_output_reopen_lifecycle_skips_when_stream_stays_none() {
+    assert!(!should_run_output_reopen_lifecycle(false, false));
+    assert!(should_run_output_reopen_lifecycle(true, false));
+    assert!(should_run_output_reopen_lifecycle(false, true));
+    assert!(should_run_output_reopen_lifecycle(true, true));
+}
+
+#[test]
 fn t01_client_capability_probe_and_ack_auth() {
     use audioshare_protocol::wire::{
-        CapabilityPacket, CAPABILITY_LEN, CAP_ASULVID1, CAP_EXT_NEGOTIATION, LOCAL_SUPPORTED_CAPS,
+        local_supported_caps, CapabilityPacket, CAPABILITY_LEN, CAP_ASULVID1, CAP_EXT_NEGOTIATION,
     };
 
     let key = SessionKey::from_pin("4321");
@@ -6531,7 +6624,7 @@ fn t01_client_capability_probe_and_ack_auth() {
         .set_read_timeout(Some(Duration::from_millis(500)))
         .unwrap();
 
-    // Probe emits valid signed 48-byte ASULCAP1 client frame.
+    // Probe emits valid signed 48-byte ASULCAP1 client frame advertising live local caps.
     send_capability_probe(&client, server.local_addr().unwrap(), Some(&key));
     let mut buf = [0u8; 64];
     let (n, _) = server.recv_from(&mut buf).unwrap();
@@ -6540,16 +6633,16 @@ fn t01_client_capability_probe_and_ack_auth() {
         .expect("probe must verify with session key");
     assert!(!probe.is_host);
     assert!(!probe.is_ack);
-    assert_eq!(probe.cap_bits, LOCAL_SUPPORTED_CAPS);
+    assert_eq!(probe.cap_bits, local_supported_caps());
 
-    // Valid host ACK is accepted and negotiated.
+    // Valid host ACK is accepted and negotiated (host without AES -> base ext cap only).
     let tel = ClientTelemetry::default();
     let ack = CapabilityPacket::new(true, true, CAP_EXT_NEGOTIATION | CAP_ASULVID1);
     let mut ack_buf = [0u8; CAPABILITY_LEN];
     ack.encode_signed(Some(&key), &mut ack_buf);
     assert_eq!(
         apply_capability_ack(&ack_buf, Some(&key), &tel),
-        Some(LOCAL_SUPPORTED_CAPS)
+        Some(CAP_EXT_NEGOTIATION)
     );
     assert_eq!(tel.auth_failures.load(Ordering::Relaxed), 0);
 
@@ -6570,6 +6663,94 @@ fn t01_client_capability_probe_and_ack_auth() {
 }
 
 #[test]
+fn w5_01_client_rx_seamless_aes128_and_chacha20_switching() {
+    use audioshare_protocol::crypto::CipherSuite;
+    use audioshare_protocol::wire::{pack_datagram_with_capabilities, WireHeader};
+
+    let host_base = SessionKey::from_pin("8421");
+    let host_chacha = host_base.with_cipher_suite(CipherSuite::ChaCha20Poly1305);
+    let host_aes = host_base.with_cipher_suite(CipherSuite::Aes128Gcm);
+    let client_pair = RxSessionKeyPair::from_base(SessionKey::from_pin("8421"));
+
+    let make_pkt = |seq: u16, ts: u32, payload: &[u8], key: &SessionKey| {
+        let hdr = WireHeader {
+            mode: CodecMode::StudioLosslessLpc,
+            subframe_count: 1,
+            encrypted: true,
+            sequence: seq,
+            tx_timestamp_us: ts,
+            primary_len: 0,
+            fec_n1_len: 0,
+            fec_n2_len: 0,
+            host_volume: 100,
+            stream_id: 0,
+            header_crc16: 0,
+        };
+        let mut buf = [0u8; MAX_SAFE_UDP_PAYLOAD];
+        let n = pack_datagram_with_capabilities(hdr, true, payload, &[], &[], Some(key), &mut buf)
+            .expect("pack");
+        (buf, n)
+    };
+
+    // 1. Homogeneous HW-AES fleet: client accepts Aes128Gcm and pins preferred_suite.
+    let mut preferred = CipherSuite::ChaCha20Poly1305;
+    let payload_1 = b"aes-frame-one";
+    let (mut pkt1, n1) = make_pkt(1, 1000, payload_1, &host_aes);
+    let p1 = parse_and_decrypt_negotiated(&mut pkt1[..n1], Some(&client_pair), true, &mut preferred)
+        .expect("AES packet must decrypt when negotiated");
+    assert_eq!(p1.primary_payload, payload_1);
+    assert_eq!(preferred, CipherSuite::Aes128Gcm);
+
+    // 2. Mixed-fleet downgrade: host switches to ChaCha20Poly1305 without re-ACKing client.
+    let payload_2 = b"chacha-downgrade";
+    let (mut pkt2, n2) = make_pkt(2, 3500, payload_2, &host_chacha);
+    let p2 = parse_and_decrypt_negotiated(&mut pkt2[..n2], Some(&client_pair), true, &mut preferred)
+        .expect("ChaCha20 downgrade packet must decrypt seamlessly");
+    assert_eq!(p2.primary_payload, payload_2);
+    assert_eq!(preferred, CipherSuite::ChaCha20Poly1305);
+
+    // 3. Legacy peer leaves: host upgrades back to Aes128Gcm seamlessly.
+    let payload_3 = b"aes-upgrade-again";
+    let (mut pkt3, n3) = make_pkt(3, 6000, payload_3, &host_aes);
+    let p3 = parse_and_decrypt_negotiated(&mut pkt3[..n3], Some(&client_pair), true, &mut preferred)
+        .expect("AES re-upgrade packet must decrypt seamlessly");
+    assert_eq!(p3.primary_payload, payload_3);
+    assert_eq!(preferred, CipherSuite::Aes128Gcm);
+
+    // 4. Legacy client (aes_negotiated == false): strictly accepts ChaCha20, rejects AES.
+    let mut legacy_pref = CipherSuite::ChaCha20Poly1305;
+    let (mut pkt_chacha_ok, n_ok) = make_pkt(4, 8500, b"legacy-ok", &host_chacha);
+    let p4 = parse_and_decrypt_negotiated(
+        &mut pkt_chacha_ok[..n_ok],
+        Some(&client_pair),
+        false,
+        &mut legacy_pref,
+    )
+    .expect("legacy client must decrypt ChaCha20");
+    assert_eq!(p4.primary_payload, b"legacy-ok");
+    assert_eq!(legacy_pref, CipherSuite::ChaCha20Poly1305);
+
+    let (mut pkt_aes_rej, n_rej) = make_pkt(5, 11000, b"aes-blocked", &host_aes);
+    assert!(matches!(
+        parse_and_decrypt_negotiated(
+            &mut pkt_aes_rej[..n_rej],
+            Some(&client_pair),
+            false,
+            &mut legacy_pref
+        ),
+        Err(WireError::AuthenticationFailed)
+    ));
+
+    // 5. Tampered packet fails under both suites even when AES is negotiated.
+    let (mut tampered, n_t) = make_pkt(6, 13500, b"tamper-check", &host_aes);
+    tampered[n_t - 1] ^= 0xAA;
+    assert!(matches!(
+        parse_and_decrypt_negotiated(&mut tampered[..n_t], Some(&client_pair), true, &mut preferred),
+        Err(WireError::AuthenticationFailed)
+    ));
+}
+
+#[test]
 fn rx_core_config_presets_preserve_calibrated_i04_thresholds() {
     let prod = RxCoreConfig::production(4.0, false);
     let sim = RxCoreConfig::simulation(4.0, false);
@@ -6577,10 +6758,10 @@ fn rx_core_config_presets_preserve_calibrated_i04_thresholds() {
     assert_eq!(prod.initial_jitter_estimate_us, 2500.0);
     assert_eq!(sim.initial_jitter_estimate_us, 0.0);
 
-    assert_eq!(prod.non_bt_short_pkt_spike_shield_us, 140_000.0);
+    assert_eq!(prod.non_bt_short_pkt_spike_shield_us, 82_500.0);
     assert_eq!(sim.non_bt_short_pkt_spike_shield_us, 50_000.0);
 
-    assert_eq!(prod.backwards_resync_min_silence, Duration::ZERO);
+    assert_eq!(prod.backwards_resync_min_silence, Duration::from_millis(500));
     assert_eq!(sim.backwards_resync_min_silence, Duration::from_millis(20));
 
     assert_eq!(prod.prebuffer_base_floor_cap_subframes, None);
@@ -6652,8 +6833,8 @@ fn rx_core_dtx_enter_stale_filter_and_wake_resync() {
 #[test]
 fn rx_core_backwards_resync_silence_gate() {
     let t0 = Instant::now();
-    // Both presets require 2 consecutive forward-advancing packets from the new epoch.
-    // Simulation additionally requires >= 20ms since last_audio_rx_instant.
+    // Both presets require consecutive forward-advancing packets from the new epoch
+    // plus a minimum silence gap since last_audio_rx_instant (500ms prod, 20ms sim).
     let mut prod_rx = RxCore::new(RxCoreConfig::production(4.0, false), SAMPLE_RATE, t0);
     prod_rx.evaluate_packet_resync(1000, 1, 0, 0, t0);
     prod_rx.last_audio_rx_instant = Some(t0);
@@ -6661,8 +6842,12 @@ fn rx_core_backwards_resync_silence_gate() {
         prod_rx.evaluate_packet_resync(10, 1, 0, 0, t0 + Duration::from_millis(5)),
         ResyncDecision::DropLate
     );
-    assert!(matches!(
+    assert_eq!(
         prod_rx.evaluate_packet_resync(11, 1, 0, 0, t0 + Duration::from_millis(5)),
+        ResyncDecision::DropLate
+    );
+    assert!(matches!(
+        prod_rx.evaluate_packet_resync(12, 1, 0, 0, t0 + Duration::from_millis(505)),
         ResyncDecision::Resynced { was_dtx: false, .. }
     ));
 
@@ -7123,5 +7308,1239 @@ fn test_apply_dtx_heartbeat_telemetry_gates_stale_heartbeat() {
     assert_eq!(rx.last_observed_ring_underruns, 7);
 }
 
+#[test]
+fn test_rx_core_opus_ring_wraparound_and_red_priority() {
+    let now = Instant::now();
+    let mut rx = RxCore::new(RxCoreConfig::simulation(4.0, false), 48_000, now);
+    rx.stream_initialized = true;
+    rx.next_play_seq = 65_530;
+    rx.latest_rx_seq = 65_530;
+
+    let red_payload = [audioshare_protocol::opus_codec::TAG_OPUS_RLD, 1, 2, 3];
+    let pri_payload = [audioshare_protocol::opus_codec::TAG_OPUS_RLD, 9, 8, 7, 6];
+
+    // Store RED across u16 wraparound (seq 2 == 65530 + 8).
+    rx.store_opus_red(2, &red_payload);
+    let idx = 2usize & (RING_SLOTS - 1);
+    assert_eq!(rx.opus_ring[idx].seq, Some(2));
+    assert!(rx.opus_ring[idx].from_red);
+
+    // Primary must overwrite RED at the same wrapped sequence number.
+    rx.store_opus_primary(2, &pri_payload, 1, false);
+    assert_eq!(rx.opus_ring[idx].seq, Some(2));
+    assert!(!rx.opus_ring[idx].from_red);
+    assert_eq!(rx.opus_ring[idx].len as usize, pri_payload.len());
+
+    // Subsequent RED must NOT overwrite primary.
+    rx.store_opus_red(2, &red_payload);
+    assert!(!rx.opus_ring[idx].from_red);
+    assert_eq!(rx.opus_ring[idx].len as usize, pri_payload.len());
+
+    // Late packet behind next_play_seq across wraparound must be ignored.
+    rx.store_opus_red(65_529, &red_payload);
+    assert_ne!(rx.opus_ring[65_529 & (RING_SLOTS - 1)].seq, Some(65_529));
+
+    // Advance playhead across wraparound without dropping latest_rx_seq.
+    assert_eq!(rx.latest_rx_seq, 2);
+}
+
+#[test]
+fn test_client_unpack_primary_subframes_bundled_and_legacy() {
+    use audioshare_protocol::bundle::{
+        pack_bundle, BUNDLE_MAGIC, MAX_BUNDLE_PAYLOAD, MAX_BUNDLE_SUBFRAMES,
+    };
+    use audioshare_protocol::wire::CAP_SUBFRAME_BUNDLE;
+
+    // Client advertises CAP_SUBFRAME_BUNDLE automatically via local_supported_caps().
+    assert_ne!(local_supported_caps() & CAP_SUBFRAME_BUNDLE, 0);
+
+    let f0: &[u8] = b"opus-a";
+    let f1: &[u8] = b"opus-b-123";
+    let f2: &[u8] = b"opus-c";
+    let f3: &[u8] = b"opus-d-end";
+    let frames = [f0, f1, f2, f3];
+
+    // 1. Legacy unbundled [u16 BE len][payload] path remains 100% intact.
+    let mut legacy = Vec::new();
+    for &f in &frames[..2] {
+        legacy.extend_from_slice(&(f.len() as u16).to_be_bytes());
+        legacy.extend_from_slice(f);
+    }
+    let mut out: [&[u8]; MAX_BUNDLE_SUBFRAMES] = [&[]; MAX_BUNDLE_SUBFRAMES];
+    let (n, bundled) = unpack_primary_subframes(&legacy, 2, &mut out);
+    assert!(!bundled);
+    assert_eq!(n, 2);
+    assert_eq!(&out[..n], &frames[..2]);
+
+    // 2. Bundled 0xB3 dual (2 subframes) round-trip.
+    let mut bundle_buf = [0u8; MAX_BUNDLE_PAYLOAD];
+    let blen2 = pack_bundle(&frames[..2], &mut bundle_buf).expect("pack 2");
+    assert_eq!(bundle_buf[0], BUNDLE_MAGIC);
+    let (n2, bundled2) = unpack_primary_subframes(&bundle_buf[..blen2], 2, &mut out);
+    assert!(bundled2);
+    assert_eq!(n2, 2);
+    assert_eq!(&out[..n2], &frames[..2]);
+
+    // 3. Bundled 0xB3 quad (4 subframes) round-trip.
+    let mut bundle_buf4 = [0u8; MAX_BUNDLE_PAYLOAD];
+    let blen4 = pack_bundle(&frames, &mut bundle_buf4).expect("pack 4");
+    let mut out4: [&[u8]; MAX_BUNDLE_SUBFRAMES] = [&[]; MAX_BUNDLE_SUBFRAMES];
+    let (n4, bundled4) = unpack_primary_subframes(&bundle_buf4[..blen4], 4, &mut out4);
+    assert!(bundled4);
+    assert_eq!(n4, 4);
+    assert_eq!(&out4[..n4], &frames[..]);
+
+    // 4. Malformed 0xB3 bundle is rejected cleanly without panicking.
+    let (n_bad, bundled_bad) = unpack_primary_subframes(&[BUNDLE_MAGIC, 2, 10, 0], 2, &mut out);
+    assert!(bundled_bad);
+    assert_eq!(n_bad, 0);
+}
+
+#[test]
+fn w9_1_usb_clean_floor_subframes_gating() {
+    // Hold 6.0 sf (15.0 ms) until 6 consecutive clean windows on low HAL burst.
+    assert_eq!(usb_clean_floor_subframes(2.0, 0, false), USB_ADAPTIVE_MIN_SUBFRAMES);
+    assert_eq!(
+        usb_clean_floor_subframes(2.0, USB_CLEAN_STEPDOWN_WINDOWS - 1, false),
+        USB_ADAPTIVE_MIN_SUBFRAMES
+    );
+    // Step down to 4.0 sf (10.0 ms) at threshold (6 clean windows = 3.0 s).
+    assert_eq!(
+        usb_clean_floor_subframes(2.0, USB_CLEAN_STEPDOWN_WINDOWS, false),
+        USB_CLEAN_FLOOR_SUBFRAMES
+    );
+    assert_eq!(
+        usb_clean_floor_subframes(1.0, u16::MAX, false),
+        USB_CLEAN_FLOOR_SUBFRAMES
+    );
+    // Gaming lock immediately unlocks 4.0 sf when HAL burst <= 2.0 sf.
+    assert_eq!(usb_clean_floor_subframes(2.0, 0, true), USB_CLEAN_FLOOR_SUBFRAMES);
+    // Larger or non-finite HAL burst always stays at 6.0 sf even with gaming lock.
+    assert_eq!(
+        usb_clean_floor_subframes(2.01, u16::MAX, true),
+        USB_ADAPTIVE_MIN_SUBFRAMES
+    );
+    assert_eq!(
+        usb_clean_floor_subframes(4.0, u16::MAX, false),
+        USB_ADAPTIVE_MIN_SUBFRAMES
+    );
+    assert_eq!(
+        usb_clean_floor_subframes(-1.0, u16::MAX, true),
+        USB_ADAPTIVE_MIN_SUBFRAMES
+    );
+    assert_eq!(
+        usb_clean_floor_subframes(f32::NAN, u16::MAX, true),
+        USB_ADAPTIVE_MIN_SUBFRAMES
+    );
+    assert_eq!(
+        usb_clean_floor_subframes(f32::INFINITY, u16::MAX, true),
+        USB_ADAPTIVE_MIN_SUBFRAMES
+    );
+    assert_eq!(
+        usb_clean_floor_subframes(f32::NEG_INFINITY, u16::MAX, true),
+        USB_ADAPTIVE_MIN_SUBFRAMES
+    );
+}
+
+#[test]
+fn w9_1_enable_tcp_quickack_loopback_no_panic() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let client = std::net::TcpStream::connect(addr).expect("connect loopback");
+    let (_server, _) = listener.accept().expect("accept loopback");
+    let sock_ref = socket2::SockRef::from(&client);
+    let _ = sock_ref.set_recv_buffer_size(32_768);
+    enable_tcp_quickack(&client);
+}
+
+#[test]
+fn w1_h3_1_primary_is_opus_handles_0xb3_bundles_and_malformed() {
+    use audioshare_protocol::bundle::pack_bundle;
+
+    // False-positive regression: 0xB3 bundle where len_0 == 127 (0x7F == TAG_OPUS_RLD)
+    // but payload_0[0] is TAG_VBR_BFP (not Opus).
+    let mut vbr_sub = [0u8; 127];
+    vbr_sub[0] = TAG_VBR_BFP;
+    let mut bundle_vbr = [0u8; 256];
+    let n_vbr = pack_bundle(&[&vbr_sub], &mut bundle_vbr).expect("pack vbr bundle");
+    assert_eq!(bundle_vbr[0], BUNDLE_MAGIC);
+    assert_eq!(bundle_vbr[2], TAG_OPUS_RLD); // len_0_lo == 0x7F
+    assert!(!primary_is_opus(
+        CodecMode::CompressedLowDelay,
+        &bundle_vbr[..n_vbr]
+    ));
+
+    // False-negative regression: 0xB3 bundle where len_0 == 100 (!= 0x7F)
+    // and payload_0[0] is TAG_OPUS_RLD.
+    let mut opus_sub = [0u8; 100];
+    opus_sub[0] = TAG_OPUS_RLD;
+    let mut bundle_opus = [0u8; 256];
+    let n_opus = pack_bundle(&[&opus_sub], &mut bundle_opus).expect("pack opus bundle");
+    assert_eq!(bundle_opus[0], BUNDLE_MAGIC);
+    assert_ne!(bundle_opus[2], TAG_OPUS_RLD); // len_0_lo == 100
+    assert!(primary_is_opus(
+        CodecMode::CompressedLowDelay,
+        &bundle_opus[..n_opus]
+    ));
+
+    // Multi-subframe 0xB3 bundle with Opus first subframe and VBR second subframe.
+    let mut opus_sub2 = [0u8; 40];
+    opus_sub2[0] = TAG_OPUS_RLD;
+    let mut vbr_sub2 = [0u8; 64];
+    vbr_sub2[0] = TAG_VBR_BFP;
+    let mut bundle_mix = [0u8; 256];
+    let n_mix = pack_bundle(&[&opus_sub2, &vbr_sub2], &mut bundle_mix).expect("pack mix bundle");
+    assert!(primary_is_opus(
+        CodecMode::CompressedLowDelay,
+        &bundle_mix[..n_mix]
+    ));
+
+    // Malformed / truncated 0xB3 bundles must return false without panicking.
+    assert!(!primary_is_opus(CodecMode::CompressedLowDelay, &[BUNDLE_MAGIC]));
+    assert!(!primary_is_opus(
+        CodecMode::CompressedLowDelay,
+        &[BUNDLE_MAGIC, 1]
+    ));
+    assert!(!primary_is_opus(
+        CodecMode::CompressedLowDelay,
+        &[BUNDLE_MAGIC, 1, 10, 0, TAG_OPUS_RLD]
+    ));
+    assert!(!primary_is_opus(
+        CodecMode::CompressedLowDelay,
+        &[BUNDLE_MAGIC, 0]
+    ));
+    assert!(!primary_is_opus(
+        CodecMode::CompressedLowDelay,
+        &[BUNDLE_MAGIC, 5, 1, 0, TAG_OPUS_RLD]
+    ));
+    assert!(!primary_is_opus(
+        CodecMode::CompressedLowDelay,
+        &[BUNDLE_MAGIC, 1, 0, 0]
+    ));
+
+    // Mode override and legacy [u16 BE len][payload] still work.
+    assert!(primary_is_opus(CodecMode::OpusRld, &bundle_vbr[..n_vbr]));
+    assert!(primary_is_opus(
+        CodecMode::CompressedLowDelay,
+        &[0u8, 2, TAG_OPUS_RLD, 0xAA]
+    ));
+    assert!(!primary_is_opus(
+        CodecMode::CompressedLowDelay,
+        &[0u8, 2, TAG_VBR_BFP, 0xAA]
+    ));
+}
+
+#[test]
+fn w1_h3_2_status_empty_clears_usb_clean_boot_and_clean_recovery_windows() {
+    let t0 = Instant::now();
+    let mut cfg = RxCoreConfig::production(6.0, false);
+    cfg.usb_link = true;
+    let mut rx = RxCore::new(cfg, SAMPLE_RATE, t0);
+    assert!(rx.usb_clean_boot);
+    rx.stream_initialized = true;
+    rx.prebuffer_ready = true;
+    rx.clean_recovery_windows = 2;
+    rx.next_play_seq = 10;
+    rx.latest_rx_seq = 12;
+
+    let plan = RxTargetPlan {
+        hal_burst_sf: 2.0,
+        hal_margin_sf: 3.0,
+        base_target: 4.0,
+        base_fifo_subframes: 4,
+        target_buf: 4.0,
+        target_fifo_subframes: 4,
+        fifo_watermark: 4 * SUBFRAME_STEREO_SAMPLES,
+        plc_emergency_watermark: 2 * SUBFRAME_STEREO_SAMPLES,
+        one_subframe_samples: SUBFRAME_STEREO_SAMPLES,
+    };
+    let mut raw = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+    let outcome = rx.pop_and_decode_subframe(&plan, false, true, t0, &mut raw);
+    match outcome {
+        PopDecodeOutcome::Popped { status, .. } => {
+            assert_eq!(status, STATUS_EMPTY);
+        }
+        other => panic!("expected PopDecodeOutcome::Popped(STATUS_EMPTY), got {other:?}"),
+    }
+    assert!(
+        !rx.usb_clean_boot,
+        "STATUS_EMPTY PLC stall must clear usb_clean_boot"
+    );
+    assert_eq!(
+        rx.clean_recovery_windows, 0,
+        "STATUS_EMPTY PLC stall must reset clean_recovery_windows"
+    );
+}
+
+#[test]
+fn w1_h3_3_observe_hal_burst_sf_restores_floor_on_late_large_burst() {
+    let t0 = Instant::now();
+    let mut cfg = RxCoreConfig::production(6.0, false);
+    cfg.usb_link = true;
+    let mut rx = RxCore::new(cfg, SAMPLE_RATE, t0);
+    assert!(rx.usb_clean_boot);
+    assert!(!rx.prebuffer_ready);
+
+    // Initial default burst of 2.0 sf seeds 4.0 sf clean boot floor.
+    rx.observe_hal_burst_sf(2.0);
+    assert!(rx.usb_clean_boot);
+    assert_eq!(rx.initial_wifi_floor, USB_CLEAN_FLOOR_SUBFRAMES);
+    assert_eq!(rx.adaptive_wifi_subframes, USB_CLEAN_FLOOR_SUBFRAMES);
+
+    // Real AAudio/CPAL burst arrives as 4.0 sf before prebuffer_ready.
+    rx.observe_hal_burst_sf(4.0);
+    assert!(
+        !rx.usb_clean_boot,
+        "real HAL burst > 2.0 sf before prebuffer_ready must clear usb_clean_boot"
+    );
+    assert!(
+        rx.initial_wifi_floor >= 6.0,
+        "expected restored floor >= 6.0, got {}",
+        rx.initial_wifi_floor
+    );
+    assert!(
+        rx.adaptive_wifi_subframes >= 6.0,
+        "expected restored adaptive_wifi_subframes >= 6.0, got {}",
+        rx.adaptive_wifi_subframes
+    );
+}
+
+#[test]
+fn gs2_hw_latency_filter_rejects_sawtooth_snaps_on_shift_and_resets() {
+    let mut filter = HwLatencyFilter::new();
+
+    // First sample snaps immediately.
+    assert_eq!(filter.push(5), 5);
+    assert_eq!(filter.published(), 5);
+
+    // Sawtooth HAL-burst peaks (5 -> 20 ms spikes) are rejected by lower-median.
+    assert_eq!(filter.push(20), 5);
+    assert_eq!(filter.push(5), 5);
+    assert_eq!(filter.push(19), 5);
+    assert_eq!(filter.push(6), 5); // baseline 6 is within +-2 ms deadband of 5 -> hold 5
+
+    // +-2 ms deadband holds published value.
+    assert_eq!(filter.push(7), 5);
+    assert_eq!(filter.push(4), 5);
+    assert_eq!(filter.push(7), 5);
+    assert_eq!(filter.push(6), 5);
+
+    // Genuine >= 6 ms sustained shift snaps immediately once baseline moves >= 6 ms.
+    let mut shifted = 0;
+    for _ in 0..5 {
+        shifted = filter.push(18);
+    }
+    assert_eq!(shifted, 18);
+
+    // Route-switch / reopen reset clears history so next sample snaps immediately.
+    filter.reset();
+    assert_eq!(filter.published(), 0);
+    assert_eq!(filter.push(6), 6);
+}
+
+#[test]
+fn gs2_clock_setpoint_anchor_symmetric_group_sync_and_transitions() {
+    let mut anchor = ClockSetpointAnchor::default();
+    let mut resampler = ClockDriftResampler::new();
+    let make = |obs: f32, raw_sp: f32, gs: bool| ClockAnchorSample {
+        obs,
+        raw_setpoint: raw_sp,
+        base_setpoint: 10.0,
+        wm_sf: 14.0,
+        hal_burst_sf: 2.0,
+        pkt_subframes: 1,
+        group_sync_active: gs,
+    };
+
+    // Baseline calibration with group_sync_active = false.
+    for _ in 0..224 {
+        let _ = anchor.update(make(12.0, 12.0, false), &mut resampler);
+    }
+    let a0 = anchor.update(make(12.0, 12.0, false), &mut resampler).unwrap();
+    assert!((a0 - 12.0).abs() < 1e-4);
+
+    // Baseline (group_sync_active = false) ignores small upward +0.4 sf step.
+    let baseline_up = anchor.update(make(12.0, 12.4, false), &mut resampler).unwrap();
+    assert!((baseline_up - 12.0).abs() < 1e-4);
+
+    // Transition false -> true: symmetric tracking of +0.4 sf shift.
+    let gs_up = anchor.update(make(12.0, 12.8, true), &mut resampler).unwrap();
+    assert!((gs_up - 12.4).abs() < 1e-4, "expected 12.4, got {gs_up}");
+
+    // While group_sync_active = true, -0.4 sf shift tracks symmetrically down.
+    let gs_down = anchor.update(make(12.0, 12.4, true), &mut resampler).unwrap();
+    assert!((gs_down - 12.0).abs() < 1e-4, "expected 12.0, got {gs_down}");
+
+    // Small <= 0.05 sf jitter inside Group Sync does not perturb anchor.
+    let gs_deadband = anchor.update(make(12.0, 12.44, true), &mut resampler).unwrap();
+    assert!((gs_deadband - 12.0).abs() < 1e-4);
+
+    // Transition true -> false reverts to baseline (small upward +0.4 sf ignored).
+    let back_off = anchor.update(make(12.0, 12.84, false), &mut resampler).unwrap();
+    assert!((back_off - 12.0).abs() < 1e-4);
+}
+
+#[test]
+fn gs2_clock_setpoint_anchor_tracks_cumulative_sub_deadband_drift_in_group_sync() {
+    let mut anchor = ClockSetpointAnchor::default();
+    let mut resampler = ClockDriftResampler::new();
+    let make = |obs: f32, raw_sp: f32| ClockAnchorSample {
+        obs,
+        raw_setpoint: raw_sp,
+        base_setpoint: 10.0,
+        wm_sf: 14.0,
+        hal_burst_sf: 2.0,
+        pkt_subframes: 1,
+        group_sync_active: true,
+    };
+
+    for _ in 0..224 {
+        let _ = anchor.update(make(10.0, 10.0), &mut resampler);
+    }
+    let a0 = anchor.update(make(10.0, 10.0), &mut resampler).unwrap();
+    assert!((a0 - 10.0).abs() < 1e-4);
+
+    // Bounded +/- 0.03 sf oscillation inside the 0.05 sf deadband stays pinned at 10.0.
+    for raw in [10.03, 10.0, 9.97, 10.0, 10.04, 9.96, 10.0] {
+        let a = anchor.update(make(10.0, raw), &mut resampler).unwrap();
+        assert!((a - 10.0).abs() < 1e-4, "oscillation {raw} perturbed anchor to {a}");
+    }
+
+    // 100 consecutive +0.04 sf ticks (cumulative +4.0 sf) must accumulate and track to ~14.0.
+    let mut last = a0;
+    for i in 1..=100 {
+        let raw = 10.0 + (i as f32) * 0.04;
+        last = anchor.update(make(raw, raw), &mut resampler).unwrap();
+    }
+    assert!(
+        (last - 14.0).abs() <= 0.05,
+        "cumulative +0.04 sf ramp must track to ~14.0, got {last}"
+    );
+}
+
+#[test]
+fn gs2_step_clock_sample_with_group_sync_preserves_fractional_target_and_usb_guard() {
+    let t0 = Instant::now();
+    let mut cfg = RxCoreConfig::production(6.0, false);
+    cfg.usb_link = true;
+    let mut rx = RxCore::new(cfg, SAMPLE_RATE, t0);
+    rx.stream_initialized = true;
+    rx.prebuffer_ready = true;
+    rx.server_dtx_silent = false;
+    rx.consecutive_empty_ticks = 0;
+    rx.last_pkt_subframe_count = 1;
+    rx.adaptive_wifi_subframes = 4.0;
+    rx.initial_wifi_floor = 4.0;
+    rx.usb_clean_boot = true;
+
+    // Seed burst_fifo with 6.4 sf of audio so clock loop observes ~6.4 sf.
+    let one_sf = rx.resampler.subframes_to_samples(1);
+    let fill_samples = (((6.4 * one_sf as f32).round() as usize) & !1).max(2);
+    let silence = vec![0.0f32; fill_samples];
+    let _ = rx.burst_fifo.push_samples(&silence);
+
+    let base_target = 6.0;
+    let physical_wm_sf = 7.0;
+    let fractional_target_sf = 6.4;
+    let hal_burst_sf = 2.0;
+    let hal_margin_sf = 3.0; // usb_link relaxed margin is smaller, must NOT wipe out Group Sync
+
+    // Run warmup (24) + calibration (200) + 1 step with group_sync_active = true.
+    let mut last_outcome = ClockSampleOutcome::Skipped;
+    for i in 0..225 {
+        last_outcome = rx.step_clock_sample_with_group_sync(
+            false,
+            base_target,
+            hal_burst_sf,
+            hal_margin_sf,
+            physical_wm_sf,
+            fractional_target_sf,
+            true,
+            t0 + Duration::from_micros(2_500 * i),
+        );
+    }
+    assert!(matches!(last_outcome, ClockSampleOutcome::Updated { .. }));
+
+    // Now test downward fractional shift (-0.4 sf) vs upward (+0.4 sf):
+    // If USB clean-link relaxation had wiped out Group Sync, physical_wm_sf would
+    // have collapsed to 4.0 sf and raw_setpoint would have ignored fractional_target_sf.
+    let paused_outcome = rx.step_clock_sample_with_group_sync(
+        false,
+        base_target,
+        hal_burst_sf,
+        hal_margin_sf,
+        physical_wm_sf,
+        fractional_target_sf,
+        true,
+        t0 + Duration::from_secs(1),
+    );
+    assert!(
+        matches!(paused_outcome, ClockSampleOutcome::Updated { .. }),
+        "expected Updated (not Paused against physical_wm_sf=7.0), got {paused_outcome:?}"
+    );
+    // Overflow physical_wm_sf + 2.0 (= 9.0 sf) must trigger Paused even with lower clock_target_sf.
+    let extra_fill = vec![0.0f32; one_sf * 4];
+    let _ = rx.burst_fifo.push_samples(&extra_fill);
+    let overflow_outcome = rx.step_clock_sample_with_group_sync(
+        false,
+        base_target,
+        hal_burst_sf,
+        hal_margin_sf,
+        physical_wm_sf,
+        fractional_target_sf,
+        true,
+        t0 + Duration::from_secs(2),
+    );
+    assert!(
+        matches!(overflow_outcome, ClockSampleOutcome::Paused),
+        "expected Paused when fifo exceeds physical_wm_sf + 2.0, got {overflow_outcome:?}"
+    );
+}
+
+#[test]
+fn gs2_group_sync_fractional_pad_samples_is_stereo_aligned() {
+    let one_sf_samples = 240.0; // 120 stereo frames @ 48 kHz (2.5 ms)
+    // Extra 1.37 sf => 328.8 samples => rounded to 329 => masked & !1 => 328 samples (164 frames).
+    let pad = group_sync_fractional_pad_samples(11.37, 10.0, 4.0, 6.0, one_sf_samples);
+    assert_eq!(pad % 2, 0, "pad must be stereo-aligned");
+    let expected = 1.37 * one_sf_samples;
+    assert!(
+        ((pad as f32) - expected).abs() <= 2.0,
+        "pad {pad} must be within 1 stereo frame (2 samples) of {expected}"
+    );
+
+    // Zero or negative deficit produces zero padding.
+    assert_eq!(
+        group_sync_fractional_pad_samples(10.5, 10.0, 5.0, 6.0, one_sf_samples),
+        0
+    );
+    // Clamped to max (target_buf - base_target).
+    let clamped = group_sync_fractional_pad_samples(10.4, 10.0, 2.0, 2.0, one_sf_samples);
+    assert_eq!(clamped % 2, 0);
+    let expected_clamped = 0.4 * one_sf_samples;
+    assert!(((clamped as f32) - expected_clamped).abs() <= 2.0);
+    // Non-finite inputs safely return 0.
+    assert_eq!(
+        group_sync_fractional_pad_samples(f32::NAN, 10.0, 4.0, 6.0, one_sf_samples),
+        0
+    );
+}
+
+#[test]
+fn t05_reset_on_plc_burst_resync_zeros_clock_drift_ppm() {
+    let telemetry = ClientTelemetry::default();
+    telemetry.clock_drift_ppm.store(142, Ordering::Relaxed);
+    let mut sequencer = ZeroJitterSequencer::new();
+    let burst_fifo = BurstDecouplerRing::new();
+    let mut resampler = ClockDriftResampler::new();
+    let mut clock_anchor = ClockSetpointAnchor::default();
+    let mut opus_decoder = None;
+    let mut opus_ring = vec![codec_dsp::OpusPacketSlot::default(); RING_SLOTS];
+    let mut slot_codec_mode = vec![None; RING_SLOTS];
+
+    reset_on_plc_burst_resync(
+        &telemetry,
+        &mut sequencer,
+        &burst_fifo,
+        &mut resampler,
+        &mut clock_anchor,
+        &mut opus_decoder,
+        &mut opus_ring,
+        &mut slot_codec_mode,
+    );
+
+    assert_eq!(
+        telemetry.clock_drift_ppm.load(Ordering::Relaxed),
+        0,
+        "reset_on_plc_burst_resync must zero clock_drift_ppm"
+    );
+}
+
+#[test]
+fn t05_apply_dtx_heartbeat_zeros_clock_drift_ppm() {
+    let telemetry = ClientTelemetry::default();
+    telemetry.clock_drift_ppm.store(-87, Ordering::Relaxed);
+    let mut rx = RxCore::new(RxCoreConfig::production(10.0, false), 48_000, Instant::now());
+    rx.stream_initialized = true;
+    rx.latest_rx_seq = 100;
+    let mut batch_was_dtx = false;
+    let mut batch_packets = 5usize;
+
+    assert!(apply_dtx_heartbeat_telemetry(
+        &mut rx,
+        &telemetry,
+        105,
+        &mut batch_was_dtx,
+        &mut batch_packets,
+        0,
+    ));
+    assert_eq!(
+        telemetry.clock_drift_ppm.load(Ordering::Relaxed),
+        0,
+        "DTX silence entry must zero clock_drift_ppm"
+    );
+}
+
+#[test]
+fn backwards_resync_non_empty_fifo_requires_streak_3_after_silence() {
+    let t0 = Instant::now();
+    let mut rx = RxCore::new(RxCoreConfig::production(10.0, false), 48_000, t0);
+    rx.stream_initialized = true;
+    rx.next_play_seq = 500;
+    rx.latest_rx_seq = 500;
+    rx.consecutive_empty_ticks = 0;
+    rx.last_audio_rx_instant = Some(t0);
+
+    // Push enough stereo samples so fifo_now_sf > 0 (2.5 ms @ 48 kHz = 120 frames = 240 samples).
+    let pcm = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+    assert!(rx.burst_fifo.push_samples(&pcm) > 0);
+    assert!(rx.fifo_subframes() >= 1.0);
+
+    // Before 500 ms silence elapsed, even 3 backwards packets must DropLate.
+    let t_early = t0 + Duration::from_millis(100);
+    for seq in [10u16, 12, 14] {
+        assert!(matches!(
+            rx.evaluate_packet_resync(seq, 2, 0, seq, t_early),
+            rx_core::ResyncDecision::DropLate
+        ));
+    }
+
+    // After >= 500 ms silence with non-empty FIFO, streak 1 and 2 drop late, streak 3 resyncs.
+    rx.backwards_resync_candidate = None;
+    let t_silent = t0 + Duration::from_millis(600);
+    assert!(matches!(
+        rx.evaluate_packet_resync(20, 2, 0, 20, t_silent),
+        rx_core::ResyncDecision::DropLate
+    ));
+    assert!(matches!(
+        rx.evaluate_packet_resync(22, 2, 0, 22, t_silent),
+        rx_core::ResyncDecision::DropLate
+    ));
+    assert!(matches!(
+        rx.evaluate_packet_resync(24, 2, 0, 24, t_silent),
+        rx_core::ResyncDecision::Resynced { .. }
+    ));
+}
+
+#[test]
+fn backwards_resync_fractional_fifo_requires_streak_3_after_silence() {
+    let t0 = Instant::now();
+    let mut rx = RxCore::new(RxCoreConfig::production(10.0, false), 48_000, t0);
+    rx.stream_initialized = true;
+    rx.next_play_seq = 500;
+    rx.latest_rx_seq = 500;
+    rx.consecutive_empty_ticks = 0;
+    rx.last_audio_rx_instant = Some(t0);
+
+    // Push a partial subframe (half a subframe) so 0.0 < fifo_subframes() < 1.0.
+    let pcm = [0.0f32; SUBFRAME_STEREO_SAMPLES / 2];
+    assert!(rx.burst_fifo.push_samples(&pcm) > 0);
+    let fifo_sf = rx.fifo_subframes();
+    assert!(fifo_sf > 0.0 && fifo_sf < 1.0, "expected fractional fifo_sf in (0, 1), got {fifo_sf}");
+
+    // After >= 500 ms silence, fractional occupancy must NOT truncate to 0:
+    // streak 1 and 2 DropLate, streak 3 Resynced.
+    let t_silent = t0 + Duration::from_millis(600);
+    assert!(matches!(
+        rx.evaluate_packet_resync(20, 2, 0, 20, t_silent),
+        rx_core::ResyncDecision::DropLate
+    ));
+    assert!(matches!(
+        rx.evaluate_packet_resync(22, 2, 0, 22, t_silent),
+        rx_core::ResyncDecision::DropLate
+    ));
+    assert!(matches!(
+        rx.evaluate_packet_resync(24, 2, 0, 24, t_silent),
+        rx_core::ResyncDecision::Resynced { .. }
+    ));
+}
 
 
+#[test]
+fn sm_m356b_wifi_periodic_scan_burst_arms_and_holds_shield_then_recovers() {
+    let t0 = Instant::now();
+    // Production non-BT 2-sf Wi-Fi (matching SM-M356B Sessions 1 & 4).
+    let mut rx = RxCore::new(RxCoreConfig::production(10.0, false), 48_000, t0);
+    rx.stream_initialized = true;
+    rx.prebuffer_ready = true;
+    rx.last_pkt_subframe_count = 2;
+
+    // 1. Sub-85ms jitter (60ms spike) stays below spike shield threshold and never arms scan_shield.
+    let mut rx_us = 0u32;
+    let mut tx_us = 0u32;
+    let mut t = t0;
+    rx.observe_packet_timing(rx_us, tx_us, true, false, 0.8, t, true);
+    rx_us = rx_us.wrapping_add(65_000);
+    tx_us = tx_us.wrapping_add(5_000);
+    t += Duration::from_millis(65);
+    rx.observe_packet_timing(rx_us, tx_us, true, false, 0.8, t, true);
+    assert!(rx.scan_shield_until.is_none(), "60 ms spike must not arm non-BT scan_shield");
+    assert_eq!(rx.scan_shield_subframes, 0.0);
+
+    // 2. First 115ms off-channel scan pause (missed by legacy 140ms threshold) arms scan_shield
+    //    above the 70ms base ceiling, without activating repeat-burst hold yet.
+    rx_us = rx_us.wrapping_add(120_000);
+    tx_us = tx_us.wrapping_add(5_000);
+    t += Duration::from_millis(120);
+    rx.observe_packet_timing(rx_us, tx_us, true, false, 0.8, t, true);
+    assert!(rx.scan_shield_until.is_some(), "115 ms scan burst must arm scan_shield");
+    assert!(
+        rx.scan_shield_subframes >= 48.0,
+        "expected shield >= 48 sf (120 ms), got {}",
+        rx.scan_shield_subframes
+    );
+    assert!(
+        rx.scan_shield_repeat_burst_until.is_none(),
+        "isolated first burst must keep fast 3s clean-window disarm"
+    );
+
+    // Same-clump follow-up packet 20ms later is debounced and does not trigger repeat-burst hold.
+    rx_us = rx_us.wrapping_add(20_000);
+    tx_us = tx_us.wrapping_add(5_000);
+    t += Duration::from_millis(20);
+    rx.observe_packet_timing(rx_us, tx_us, true, false, 0.8, t, true);
+    assert!(rx.scan_shield_repeat_burst_until.is_none());
+
+    // 3. Second distinct 120ms scan burst 4s later arms repeat-burst hold (6s), preventing
+    //    premature 3s clean-window disarm while periodic scans are ongoing.
+    rx_us = rx_us.wrapping_add(4_000_000);
+    tx_us = tx_us.wrapping_add(4_000_000);
+    t += Duration::from_secs(4);
+    rx.observe_packet_timing(rx_us, tx_us, true, false, 0.8, t, true);
+    rx_us = rx_us.wrapping_add(125_000);
+    tx_us = tx_us.wrapping_add(5_000);
+    t += Duration::from_millis(125);
+    rx.observe_packet_timing(rx_us, tx_us, true, false, 0.8, t, true);
+    assert!(
+        rx.scan_shield_repeat_burst_until.is_some(),
+        "second distinct burst within 20s must arm repeat-burst hold"
+    );
+
+    // 4s of clean 500ms windows (inside the 6s repeat-burst hold) must NOT disarm scan_shield.
+    let burst2 = t;
+    for i in 1..=8 {
+        rx.close_feedback_window(burst2 + Duration::from_millis(i * 500), false);
+    }
+    assert!(
+        rx.scan_shield_subframes > 0.0,
+        "scan_shield must stay armed during active 6s repeat-burst hold"
+    );
+
+    // 4. Once clean Wi-Fi persists past the 6s hold + clean windows, scan_shield disarms cleanly
+    //    and adaptive cushion recovers back toward floor.
+    for i in 13..=30 {
+        let win_t = burst2 + Duration::from_millis(i * 500);
+        // Feed clean 5ms packets across the 500ms window so jitter_estimate_us and OWD p95 settle.
+        for p in 0..20u32 {
+            rx_us = rx_us.wrapping_add(5_000);
+            tx_us = tx_us.wrapping_add(5_000);
+            rx.observe_packet_timing(
+                rx_us,
+                tx_us,
+                true,
+                false,
+                0.8,
+                win_t + Duration::from_millis(u64::from(p) * 5),
+                true,
+            );
+        }
+        rx.close_feedback_window(win_t + Duration::from_millis(105), false);
+    }
+    assert_eq!(rx.scan_shield_subframes, 0.0, "scan_shield must disarm after clean recovery");
+    assert!(
+        rx.adaptive_wifi_subframes <= rx.initial_wifi_floor + 1.0,
+        "adaptive cushion must recover cleanly: {} vs floor {}",
+        rx.adaptive_wifi_subframes,
+        rx.initial_wifi_floor
+    );
+}
+
+#[test]
+fn sm_m356b_usb_repeat_stall_lifts_ceiling_temporarily_and_recovers() {
+    let t0 = Instant::now();
+    // Production USB tethering (target_buffer_subframes = 3.5, matching SM-M356B Session 2).
+    let mut rx = RxCore::new(RxCoreConfig::production(2.0, false), 48_000, t0);
+    assert!(rx.usb_link);
+    rx.stream_initialized = true;
+    rx.prebuffer_ready = true;
+    rx.last_pkt_subframe_count = 1;
+
+    // 1. Baseline clean USB keeps 30ms (12 sf) ceiling.
+    assert_eq!(
+        rx.link_ceiling(false, t0, 0.8, 1.5),
+        USB_ADAPTIVE_MAX_SUBFRAMES
+    );
+
+    // 2. First isolated 36ms USB stall stays capped at 30ms (12 sf) — zero impact on isolated glitches.
+    let mut rx_us = 0u32;
+    let mut tx_us = 0u32;
+    let mut t = t0;
+    rx.observe_packet_timing(rx_us, tx_us, true, false, 0.8, t, true);
+    rx_us = rx_us.wrapping_add(38_500);
+    tx_us = tx_us.wrapping_add(2_500);
+    t += Duration::from_micros(38_500);
+    rx.observe_packet_timing(rx_us, tx_us, true, false, 0.8, t, true);
+    assert!(rx.usb_repeat_stall_until.is_none());
+    assert_eq!(
+        rx.link_ceiling(false, t, 0.8, 1.5),
+        USB_ADAPTIVE_MAX_SUBFRAMES
+    );
+    assert!(rx.adaptive_wifi_subframes <= USB_ADAPTIVE_MAX_SUBFRAMES + 0.01);
+
+    // 3. Second 39.3ms USB stall 1.5s later activates temporary 42.5ms (17 sf) repeat-stall ceiling.
+    rx_us = rx_us.wrapping_add(1_500_000);
+    tx_us = tx_us.wrapping_add(1_500_000);
+    t += Duration::from_millis(1_500);
+    rx.observe_packet_timing(rx_us, tx_us, true, false, 0.8, t, true);
+    rx_us = rx_us.wrapping_add(41_800);
+    tx_us = tx_us.wrapping_add(2_500);
+    t += Duration::from_micros(41_800);
+    rx.observe_packet_timing(rx_us, tx_us, true, false, 0.8, t, true);
+    assert!(rx.usb_repeat_stall_until.is_some());
+    assert_eq!(
+        rx.link_ceiling(false, t, 0.8, 1.5),
+        clock_sync::USB_REPEAT_STALL_MAX_SUBFRAMES
+    );
+    assert!(
+        rx.adaptive_wifi_subframes > USB_ADAPTIVE_MAX_SUBFRAMES,
+        "repeat USB stall must lift cushion above 30ms cap: got {} sf",
+        rx.adaptive_wifi_subframes
+    );
+
+    // 4. After 8s of clean USB, ceiling reverts to 30ms (12 sf) cleanly.
+    let t_after = t + clock_sync::USB_REPEAT_STALL_HOLD + Duration::from_millis(100);
+    assert_eq!(
+        rx.link_ceiling(false, t_after, 0.8, 1.5),
+        USB_ADAPTIVE_MAX_SUBFRAMES
+    );
+    assert!(rx.usb_repeat_stall_until.is_none());
+}
+
+#[test]
+fn non_bt_spike_shield_respects_route_normal_ceiling_plus_margin() {
+    let t0 = Instant::now();
+
+    // 1. Standard 2-sf non-BT Wi-Fi (normal_ceiling = 28 sf / 70 ms):
+    //    33 sf (82.5 ms) must NOT arm; 34 sf (85 ms = 28 + 6) MUST arm with +6 sf headroom.
+    let mut until = None;
+    let mut shield_sf = 0.0f32;
+    assert!(!clock_sync::update_scan_shield_from_spike(
+        false,
+        28.0,
+        33,
+        t0,
+        &mut until,
+        &mut shield_sf,
+    ));
+    assert!(until.is_none());
+    assert!(clock_sync::update_scan_shield_from_spike(
+        false,
+        28.0,
+        34,
+        t0,
+        &mut until,
+        &mut shield_sf,
+    ));
+    assert!(until.is_some());
+    assert!((shield_sf - 40.0).abs() < 0.01);
+
+    // 2. High-HAL 2-sf non-BT Wi-Fi (e.g. 20 ms HAL, normal_ceiling = 37 sf / 92.5 ms):
+    //    85..=105 ms (34..=42 sf) must NOT falsely arm scan_shield; 43 sf (107.5 ms = 37 + 6) arms.
+    let mut until_hal = None;
+    let mut shield_hal = 0.0f32;
+    for sf in [34u16, 37, 40, 42] {
+        assert!(
+            !clock_sync::update_scan_shield_from_spike(
+                false,
+                37.0,
+                sf,
+                t0,
+                &mut until_hal,
+                &mut shield_hal,
+            ),
+            "spike {} sf should stay inside normal_ceiling 37 sf + 6 sf margin",
+            sf
+        );
+    }
+    assert!(until_hal.is_none());
+    assert!(clock_sync::update_scan_shield_from_spike(
+        false,
+        37.0,
+        43,
+        t0,
+        &mut until_hal,
+        &mut shield_hal,
+    ));
+    assert!((shield_hal - 49.0).abs() < 0.01);
+
+    // 3. 4-sf non-BT Wi-Fi (normal_ceiling = 36 sf / 90 ms): 41 sf does NOT arm, 42 sf arms.
+    let mut until_4sf = None;
+    let mut shield_4sf = 0.0f32;
+    assert!(!clock_sync::update_scan_shield_from_spike(
+        false,
+        36.0,
+        41,
+        t0,
+        &mut until_4sf,
+        &mut shield_4sf,
+    ));
+    assert!(clock_sync::update_scan_shield_from_spike(
+        false,
+        36.0,
+        42,
+        t0,
+        &mut until_4sf,
+        &mut shield_4sf,
+    ));
+
+    // 4. BT coex still arms at 20 sf (50 ms) regardless of normal_ceiling.
+    let mut until_bt = None;
+    let mut shield_bt = 0.0f32;
+    assert!(clock_sync::update_scan_shield_from_spike(
+        true,
+        40.0,
+        20,
+        t0,
+        &mut until_bt,
+        &mut shield_bt,
+    ));
+    assert!((shield_bt - 32.0).abs() < 0.01);
+
+    // 5. End-to-end RxCore check on a 20 ms HAL route (hal_burst_sf = 8.0, hal_margin_sf = 7.0 ->
+    //    normal_ceiling = 28 + (15 - 6) = 37 sf / 92.5 ms): a 95 ms (38 sf) batch arrival spike
+    //    must NOT arm scan_shield or reset the clock window.
+    let mut rx = RxCore::new(RxCoreConfig::simulation(4.0, false), 48_000, t0);
+    rx.stream_initialized = true;
+    rx.prebuffer_ready = true;
+    rx.last_pkt_subframe_count = 2;
+    let (shield_newly_armed, _) = rx.apply_batch_arrival_spike(95_000.0, false, 8.0, 7.0, t0);
+    assert!(!shield_newly_armed, "95 ms spike on 20 ms HAL route must not falsely arm scan_shield");
+    assert!(rx.scan_shield_until.is_none());
+}
+
+#[test]
+fn single_continuous_stall_does_not_self_promote_repeat_burst_hold() {
+    let t0 = Instant::now();
+    let mut rx = RxCore::new(RxCoreConfig::production(10.0, false), 48_000, t0);
+    rx.stream_initialized = true;
+    rx.prebuffer_ready = true;
+    rx.last_pkt_subframe_count = 2;
+    rx.last_audio_rx_instant = Some(t0);
+    rx.next_play_seq = 10;
+    rx.latest_rx_seq = 10;
+
+    let plan = RxTargetPlan {
+        hal_burst_sf: 0.8,
+        hal_margin_sf: 3.0,
+        base_target: 10.0,
+        base_fifo_subframes: 10,
+        target_buf: 10.0,
+        target_fifo_subframes: 10,
+        fifo_watermark: 10 * SUBFRAME_STEREO_SAMPLES,
+        plc_emergency_watermark: 2 * SUBFRAME_STEREO_SAMPLES,
+        one_subframe_samples: SUBFRAME_STEREO_SAMPLES,
+    };
+    let mut raw = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+
+    // Establish initial packet timing reference before the stall.
+    rx.observe_packet_timing(0, 0, true, false, 0.8, t0, true);
+
+    // Run a single continuous 650 ms empty stall (260 ticks * 2.5 ms).
+    let mut now = t0;
+    for _ in 0..260 {
+        now += Duration::from_micros(2_500);
+        let _ = rx.pop_and_decode_subframe(&plan, false, true, now, &mut raw);
+    }
+    assert!(
+        rx.scan_shield_until.is_some(),
+        "single 650 ms stall must still arm scan_shield"
+    );
+    assert!(
+        rx.last_scan_shield_burst_instant.is_some(),
+        "single stall must record its first burst timestamp"
+    );
+    assert!(
+        rx.scan_shield_repeat_burst_until.is_none(),
+        "single continuous >= 620 ms stall must not self-promote into repeat_burst_hold"
+    );
+
+    // Recovery packet arrival & batch spike from the SAME stall must not double-record.
+    rx.observe_packet_timing(650_000, 5_000, true, false, 0.8, now, true);
+    let _ = rx.apply_batch_arrival_spike(650_000.0, false, 0.8, 3.0, now);
+    assert!(
+        rx.scan_shield_repeat_burst_until.is_none(),
+        "recovery packet from the same stall must not self-promote into repeat_burst_hold"
+    );
+
+    // Playing a real primary packet clears the per-stall latch so a genuinely distinct
+    // burst arriving 2 s later DOES promote repeat_burst_hold.
+    let pcm = [0.1f32; SUBFRAME_STEREO_SAMPLES];
+    let recovery_seq = rx.next_play_seq;
+    assert!(rx.sequencer.push_primary(recovery_seq, &pcm));
+    rx.latest_rx_seq = recovery_seq.wrapping_add(1);
+    let outcome = rx.pop_and_decode_subframe(&plan, false, true, now, &mut raw);
+    assert!(
+        matches!(
+            outcome,
+            PopDecodeOutcome::Popped {
+                status: STATUS_PRIMARY_LOSSLESS,
+                ..
+            }
+        ),
+        "expected STATUS_PRIMARY_LOSSLESS, got {outcome:?}"
+    );
+
+    let later = now + Duration::from_secs(2);
+    rx.observe_packet_timing(2_650_000, 2_005_000, true, false, 0.8, later, true);
+    rx.observe_packet_timing(
+        2_770_000,
+        2_010_000,
+        true,
+        false,
+        0.8,
+        later + Duration::from_millis(120),
+        true,
+    );
+    assert!(
+        rx.scan_shield_repeat_burst_until.is_some(),
+        "second distinct burst after playback recovery must arm repeat_burst_hold"
+    );
+}
+
+#[test]
+fn repeat_burst_state_cleared_on_resets_rebind_and_usb_handoff() {
+    let t0 = Instant::now();
+    let seed = |rx: &mut RxCore| {
+        rx.last_scan_shield_burst_instant = Some(t0);
+        rx.scan_shield_repeat_burst_until = Some(t0 + Duration::from_secs(6));
+    };
+    let assert_cleared = |rx: &RxCore, label: &str| {
+        assert!(
+            rx.last_scan_shield_burst_instant.is_none(),
+            "{label}: last_scan_shield_burst_instant must be cleared"
+        );
+        assert!(
+            rx.scan_shield_repeat_burst_until.is_none(),
+            "{label}: scan_shield_repeat_burst_until must be cleared"
+        );
+    };
+
+    let mut rx = RxCore::new(RxCoreConfig::production(10.0, false), 48_000, t0);
+    seed(&mut rx);
+    rx.reset_stream_pipeline();
+    assert_cleared(&rx, "reset_stream_pipeline");
+
+    seed(&mut rx);
+    let _ = rx.finish_output_reopen();
+    assert_cleared(&rx, "finish_output_reopen");
+
+    seed(&mut rx);
+    rx.complete_plc_burst_resync();
+    assert_cleared(&rx, "complete_plc_burst_resync");
+
+    seed(&mut rx);
+    rx.on_udp_rebind();
+    assert_cleared(&rx, "on_udp_rebind");
+
+    // Wi-Fi -> USB link_ceiling -> Wi-Fi must not leak last_scan_shield_burst_instant.
+    seed(&mut rx);
+    rx.usb_link = true;
+    let _ = rx.link_ceiling(false, t0 + Duration::from_millis(100), 1.0, 2.0);
+    rx.usb_link = false;
+    assert_cleared(&rx, "usb link_ceiling handoff");
+
+    // Medium-blackout relock branch in evaluate_batch_jump clears repeat-burst history.
+    seed(&mut rx);
+    rx.stream_initialized = true;
+    rx.prebuffer_ready = true;
+    rx.pre_blackout_scan_shield_active = false;
+    rx.medium_blackout_relock_until = Some(t0 + Duration::from_secs(2));
+    rx.next_play_seq = 100;
+    let relock_outcome = rx.evaluate_batch_jump(
+        30,
+        100,
+        Some(t0),
+        105,
+        125,
+        false,
+        0.8,
+        3.0,
+        t0 + Duration::from_millis(80),
+    );
+    assert!(
+        matches!(
+            relock_outcome,
+            BatchJumpOutcome::Jumped {
+                medium_relock: true,
+                ..
+            }
+        ),
+        "expected medium_relock jump, got {relock_outcome:?}"
+    );
+    assert_cleared(&rx, "medium_relock");
+}
+
+#[test]
+fn non_bt_spike_boundary_parity_and_non_finite_ceiling_guard() {
+    let t0 = Instant::now();
+
+    // Non-finite normal_ceiling_sf must fail closed instead of wrapping to min_trigger=34.
+    for bad_ceiling in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut until = None;
+        let mut shield = 0.0f32;
+        assert!(
+            !clock_sync::update_scan_shield_from_spike(
+                false,
+                bad_ceiling,
+                60,
+                t0,
+                &mut until,
+                &mut shield,
+            ),
+            "non-finite ceiling {bad_ceiling} must fail closed"
+        );
+        assert!(until.is_none());
+        assert_eq!(shield, 0.0);
+    }
+
+    // Prod and sim must agree strictly across 82_500 us (ceil=33 -> no arm)
+    // and 83_000 us (ceil=34 -> arm).
+    for (label, cfg) in [
+        ("production", RxCoreConfig::production(4.0, false)),
+        ("simulation", RxCoreConfig::simulation(4.0, false)),
+    ] {
+        let mut rx = RxCore::new(cfg, 48_000, t0);
+        rx.stream_initialized = true;
+        rx.prebuffer_ready = true;
+        rx.last_pkt_subframe_count = 2;
+        let (armed_below, _) = rx.apply_batch_arrival_spike(82_500.0, false, 0.8, 3.0, t0);
+        assert!(!armed_below, "{label}: 82_500 us (ceil=33) must not arm");
+
+        let (armed_above, _) = rx.apply_batch_arrival_spike(83_000.0, false, 0.8, 3.0, t0);
+        assert!(armed_above, "{label}: 83_000 us (ceil=34) must arm in both prod and sim");
+    }
+}
+
+
+#[test]
+fn test_should_rebind_on_wake_gates_on_rx_staleness_and_dtx() {
+    use crate::should_rebind_on_wake;
+
+    // Active stream receiving packets must NOT tear down the live UDP socket on SCREEN_ON.
+    assert!(!should_rebind_on_wake(Duration::from_millis(5), false, 100));
+    assert!(!should_rebind_on_wake(Duration::from_millis(499), false, 100));
+
+    // Stale non-DTX stream (>= 500 ms without packets) MUST rebind immediately on wake.
+    assert!(should_rebind_on_wake(Duration::from_millis(500), false, 100));
+    assert!(should_rebind_on_wake(Duration::from_millis(2500), false, 100));
+
+    // Confirmed host DTX silence sends 200 ms heartbeats: keep live socket while
+    // heartbeats arrive, and rebind only if silent >= 1500 ms.
+    assert!(!should_rebind_on_wake(Duration::from_millis(200), true, 100));
+    assert!(!should_rebind_on_wake(Duration::from_millis(1499), true, 100));
+    assert!(should_rebind_on_wake(Duration::from_millis(1500), true, 100));
+    assert!(should_rebind_on_wake(Duration::from_secs(10), true, 100));
+
+    // Unconnected / zero-packet startup always allows wake rebind.
+    assert!(should_rebind_on_wake(Duration::from_millis(10), false, 0));
+
+    // Wake counter is independent from forced network-change counter.
+    let tel = ClientTelemetry::default();
+    assert_eq!(tel.wake_rebind_seq.load(Ordering::Relaxed), 0);
+    assert_eq!(tel.force_rebind_seq.load(Ordering::Relaxed), 0);
+    tel.request_wake_socket_rebind();
+    assert_eq!(tel.wake_rebind_seq.load(Ordering::Relaxed), 1);
+    assert_eq!(tel.force_rebind_seq.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn test_callback_stall_watchdog_lifecycle_and_guards() {
+    let t0 = Instant::now();
+    let mut wd = CallbackStallWatchdog::new(t0);
+
+    // Grace period after open: even with active playback and queued audio,
+    // no stall is reported during the first STALL_THRESHOLD (750 ms).
+    assert!(!wd.poll(t0 + Duration::from_millis(500), 0, true, true));
+    assert!(!wd.poll(t0 + Duration::from_millis(749), 0, true, true));
+
+    // After grace period expires, stalled_since anchors on the first stalled poll
+    // and triggers only after another STALL_THRESHOLD without progress.
+    let first_check = t0 + Duration::from_millis(800);
+    assert!(!wd.poll(first_check, 0, true, true));
+    assert!(!wd.poll(first_check + Duration::from_millis(749), 0, true, true));
+    assert!(wd.poll(first_check + Duration::from_millis(750), 0, true, true));
+
+    // Reopen from stall arms the anti-thrash cooldown (1500 ms).
+    let reopened = first_check + Duration::from_millis(750);
+    wd.on_stream_opened(reopened, 0, true);
+    assert!(!wd.poll(reopened + Duration::from_millis(800), 0, true, true));
+    assert!(!wd.poll(reopened + Duration::from_millis(1499), 0, true, true));
+    // Once cooldown ends, stall detection arms and fires after STALL_THRESHOLD.
+    let post_cd = reopened + Duration::from_millis(1500);
+    assert!(!wd.poll(post_cd, 0, true, true));
+    assert!(wd.poll(post_cd + Duration::from_millis(750), 0, true, true));
+
+    // Normal progress resets stalled_since and clears any pending cooldown.
+    let reopen2 = post_cd + Duration::from_millis(800);
+    wd.on_stream_opened(reopen2, 10, true);
+    let progressed = reopen2 + Duration::from_millis(100);
+    assert!(!wd.poll(progressed, 11, true, true));
+    // First stalled poll after grace anchors stalled_since; trigger fires 750 ms later.
+    let stall_anchor = reopen2 + Duration::from_millis(800);
+    assert!(!wd.poll(stall_anchor, 11, true, true));
+    assert!(!wd.poll(stall_anchor + Duration::from_millis(749), 11, true, true));
+    assert!(wd.poll(stall_anchor + Duration::from_millis(750), 11, true, true));
+
+    // Counter wraparound safety: u64::MAX -> 0 counts as progress.
+    let wrap_base = progressed + Duration::from_millis(1000);
+    wd.on_stream_opened(wrap_base, u64::MAX, false);
+    let after_open = wrap_base + Duration::from_millis(1000);
+    assert!(!wd.poll(after_open, u64::MAX, true, true));
+    assert!(!wd.poll(after_open + Duration::from_millis(500), 0, true, true));
+    let wrap_stall_anchor = after_open + Duration::from_millis(501);
+    assert!(!wd.poll(wrap_stall_anchor, 0, true, true));
+    assert!(!wd.poll(wrap_stall_anchor + Duration::from_millis(749), 0, true, true));
+    assert!(wd.poll(wrap_stall_anchor + Duration::from_millis(750), 0, true, true));
+
+    // DTX silence / prebuffer inactive / empty FIFO must suppress stall detection
+    // and clear stalled_since.
+    let guard_t = after_open + Duration::from_millis(2000);
+    assert!(!wd.poll(guard_t, 0, false, true));
+    assert!(!wd.poll(guard_t + Duration::from_millis(2000), 0, true, false));
+    assert!(!wd.poll(guard_t + Duration::from_millis(2100), 0, true, true));
+}
+
+#[test]
+fn test_reported_scan_shield_telemetry_gates_on_gaming_lock() {
+    let now = Instant::now();
+    let active_until = Some(now + Duration::from_secs(5));
+    let expired = now.checked_sub(Duration::from_secs(1));
+
+    // Under Gaming Lock, both fields MUST be suppressed.
+    assert_eq!(
+        reported_scan_shield_telemetry(true, active_until, 48.0, now),
+        (false, 0)
+    );
+    assert_eq!(
+        reported_scan_shield_telemetry(true, expired, 12.0, now),
+        (false, 0)
+    );
+
+    // With Gaming Lock OFF, active and decaying states report normally.
+    assert_eq!(
+        reported_scan_shield_telemetry(false, active_until, 48.0, now),
+        (true, 120_000)
+    );
+    assert_eq!(
+        reported_scan_shield_telemetry(false, expired, 4.0, now),
+        (true, 10_000)
+    );
+    assert_eq!(
+        reported_scan_shield_telemetry(false, expired, 0.0, now),
+        (false, 0)
+    );
+    assert_eq!(
+        reported_scan_shield_telemetry(false, None, -3.0, now),
+        (false, 0)
+    );
+}

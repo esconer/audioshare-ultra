@@ -275,10 +275,20 @@ impl BauerCrossfeedFilter {
                     unsafe {
                         self.process_steady_avx2_fma(&mut stereo[..n_frames * 2]);
                     }
+                    if stereo.len() % 2 == 1 {
+                        if let Some(last) = stereo.last_mut() {
+                            *last = sanitize_audio_sample(*last);
+                        }
+                    }
                     return;
                 }
             }
             self.process_steady_scalar(stereo);
+            if stereo.len() % 2 == 1 {
+                if let Some(last) = stereo.last_mut() {
+                    *last = sanitize_audio_sample(*last);
+                }
+            }
             return;
         }
 
@@ -322,6 +332,11 @@ impl BauerCrossfeedFilter {
             }
 
             self.idx = (self.idx + 1) & 15;
+        }
+        if stereo.len() % 2 == 1 {
+            if let Some(last) = stereo.last_mut() {
+                *last = sanitize_audio_sample(*last);
+            }
         }
         if !enabled && self.wet_mix <= 1.0e-5 {
             self.wet_mix = 0.0;
@@ -732,6 +747,11 @@ impl StereoBiquad {
                 let d = 1.0 - w;
                 frame[0] = in_l * d + out_l * w;
                 frame[1] = in_r * d + out_r * w;
+            }
+        }
+        if stereo.len() % 2 == 1 {
+            if let Some(last) = stereo.last_mut() {
+                *last = sanitize_audio_sample(*last);
             }
         }
 
@@ -1322,6 +1342,11 @@ impl NightModeCompressor {
             frame[0] = (l * self.gain_env).clamp(-0.98, 0.98);
             frame[1] = (r * self.gain_env).clamp(-0.98, 0.98);
         }
+        if stereo.len() % 2 == 1 {
+            if let Some(last) = stereo.last_mut() {
+                *last = sanitize_audio_sample(*last);
+            }
+        }
         if (self.gain_env - 1.0).abs() <= 1.0e-4 {
             self.gain_env = 1.0;
             self.env = 0.0;
@@ -1355,6 +1380,7 @@ impl NightModeCompressor {
             let sign_bit = _mm256_set1_ps(-0.0);
             let v_inf = _mm256_set1_ps(f32::INFINITY);
             let v_eps4 = _mm_set1_ps(1.0e-25);
+
             let v_ea4 = _mm_set1_ps(ENV_ATT);
             let v_er4 = _mm_set1_ps(ENV_REL);
 
@@ -1551,10 +1577,20 @@ impl NightModeCompressor {
                 }
                 self.env = env;
                 self.gain_env = gain_env;
+                if stereo.len() % 2 == 1 {
+                    if let Some(last) = stereo.last_mut() {
+                        *last = sanitize_audio_sample(*last);
+                    }
+                }
                 return;
             }
         }
         self.process_in_place_scalar(stereo);
+        if stereo.len() % 2 == 1 {
+            if let Some(last) = stereo.last_mut() {
+                *last = sanitize_audio_sample(*last);
+            }
+        }
     }
 }
 
@@ -2266,7 +2302,6 @@ impl NoiseShapedQuantizer {
         src_f32: &[f32; 240],
         dst_i16: &mut [i16; 240],
     ) -> i16 {
-        const INV_65535: f32 = 1.0 / 65535.0;
         const ONE_BITS: u32 = 1.0f32.to_bits();
 
         // Hoisted NaN/Inf/clamp scan: 4-way unrolled integer bit-max catches
@@ -2292,6 +2327,41 @@ impl NoiseShapedQuantizer {
             &clean_buf
         };
 
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("fma") {
+                // SAFETY: `fma` feature verified by runtime CPUID check above.
+                return unsafe { self.quantize_stereo_subframe_scalar_fma(clean, dst_i16) };
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            self.quantize_stereo_subframe_scalar_loop::<true>(clean, dst_i16)
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            self.quantize_stereo_subframe_scalar_loop::<false>(clean, dst_i16)
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "fma")]
+    #[inline]
+    unsafe fn quantize_stereo_subframe_scalar_fma(
+        &mut self,
+        clean: &[f32; 240],
+        dst_i16: &mut [i16; 240],
+    ) -> i16 {
+        self.quantize_stereo_subframe_scalar_loop::<true>(clean, dst_i16)
+    }
+
+    #[inline(always)]
+    fn quantize_stereo_subframe_scalar_loop<const USE_FMA: bool>(
+        &mut self,
+        clean: &[f32; 240],
+        dst_i16: &mut [i16; 240],
+    ) -> i16 {
+        const INV_65535: f32 = 1.0 / 65535.0;
         let mut err_l = if self.err_l.is_finite() { self.err_l } else { 0.0 };
         let mut err_r = if self.err_r.is_finite() { self.err_r } else { 0.0 };
         let mut prev_diff_abs = self.prev_diff_abs;
@@ -2327,16 +2397,32 @@ impl NoiseShapedQuantizer {
                 r1 - r2
             };
 
-            // Dual-channel L+R ILP + shortened error recurrence matching AVX2 path:
-            // `base` is independent of `err`, and `round_ties_even` lowers to single-cycle hardware rounding.
-            let base_l = in_l * 32766.0 + dither_l;
-            let base_r = in_r * 32766.0 + dither_r;
-            let sum_l = base_l - 0.85 * err_l;
-            let sum_r = base_r - 0.85 * err_r;
-            let q_l = sum_l.round_ties_even().clamp(-32767.0, 32767.0);
-            let q_r = sum_r.round_ties_even().clamp(-32767.0, 32767.0);
-            err_l = (q_l - sum_l) + dither_l;
-            err_r = (q_r - sum_r) + dither_r;
+            let (q_l, q_r) = if USE_FMA {
+                // Hardware-FMA shortened error recurrence (bit-exact with AVX2+FMA path):
+                // err' = (q - (scaled + d - 0.85*err)) + d = q + (0.85*err - scaled)
+                let scaled_l = in_l * 32766.0;
+                let scaled_r = in_r * 32766.0;
+                let base_l = scaled_l + dither_l;
+                let base_r = scaled_r + dither_r;
+                let sum_l = (-0.85f32).mul_add(err_l, base_l);
+                let sum_r = (-0.85f32).mul_add(err_r, base_r);
+                let q_l = sum_l.round_ties_even().clamp(-32767.0, 32767.0);
+                let q_r = sum_r.round_ties_even().clamp(-32767.0, 32767.0);
+                err_l = q_l + 0.85f32.mul_add(err_l, -scaled_l);
+                err_r = q_r + 0.85f32.mul_add(err_r, -scaled_r);
+                (q_l, q_r)
+            } else {
+                // Baseline non-FMA scalar path (avoids slow libm `fmaf` calls):
+                let base_l = in_l * 32766.0 + dither_l;
+                let base_r = in_r * 32766.0 + dither_r;
+                let sum_l = base_l - 0.85 * err_l;
+                let sum_r = base_r - 0.85 * err_r;
+                let q_l = sum_l.round_ties_even().clamp(-32767.0, 32767.0);
+                let q_r = sum_r.round_ties_even().clamp(-32767.0, 32767.0);
+                err_l = (q_l - sum_l) + dither_l;
+                err_r = (q_r - sum_r) + dither_r;
+                (q_l, q_r)
+            };
 
             let out_l = q_l as i16;
             let out_r = q_r as i16;
@@ -2475,11 +2561,9 @@ impl NoiseShapedQuantizer {
             // so clamp(-32767, 32767) is provably a no-op (saves 8 cycles/frame on critical path!).
             let v_abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFF_FFFFu32 as i32));
             let v_safe_lim = _mm256_set1_ps(0.999);
-            let v_one = _mm256_set1_ps(1.0);
             let v_sil = _mm256_set1_ps(1.0e-7);
             let v_mono = _mm256_set1_ps(1.0e-5);
             let mut acc_gt_safe = _mm256_setzero_ps();
-            let mut acc_bad = _mm256_setzero_ps();
             let mut acc_sil = _mm256_setzero_ps();
             let mut acc_mono = _mm256_setzero_ps();
             let mut k = 0usize;
@@ -2490,8 +2574,6 @@ impl NoiseShapedQuantizer {
                 let a1 = _mm256_and_ps(x1, v_abs_mask);
                 acc_gt_safe = _mm256_or_ps(acc_gt_safe, _mm256_cmp_ps(a0, v_safe_lim, _CMP_NLE_UQ));
                 acc_gt_safe = _mm256_or_ps(acc_gt_safe, _mm256_cmp_ps(a1, v_safe_lim, _CMP_NLE_UQ));
-                acc_bad = _mm256_or_ps(acc_bad, _mm256_cmp_ps(a0, v_one, _CMP_NLE_UQ));
-                acc_bad = _mm256_or_ps(acc_bad, _mm256_cmp_ps(a1, v_one, _CMP_NLE_UQ));
                 let s0 = _mm256_cmp_ps(a0, v_sil, _CMP_LT_OQ);
                 let s1 = _mm256_cmp_ps(a1, v_sil, _CMP_LT_OQ);
                 acc_sil = _mm256_or_ps(acc_sil, _mm256_and_ps(s0, _mm256_permute_ps::<0xB1>(s0)));
@@ -2513,6 +2595,16 @@ impl NoiseShapedQuantizer {
                 if !self.err_r.is_finite() {
                     self.err_r = 0.0;
                 }
+                let v_one = _mm256_set1_ps(1.0);
+                let mut acc_bad = _mm256_setzero_ps();
+                let mut kb = 0usize;
+                while kb < 240 {
+                    let a0 = _mm256_and_ps(_mm256_loadu_ps(sp.add(kb)), v_abs_mask);
+                    let a1 = _mm256_and_ps(_mm256_loadu_ps(sp.add(kb + 8)), v_abs_mask);
+                    acc_bad = _mm256_or_ps(acc_bad, _mm256_cmp_ps(a0, v_one, _CMP_NLE_UQ));
+                    acc_bad = _mm256_or_ps(acc_bad, _mm256_cmp_ps(a1, v_one, _CMP_NLE_UQ));
+                    kb += 16;
+                }
                 return self.quantize_stereo_subframe_avx2_fma_fallback(
                     src_f32,
                     dst_i16,
@@ -2521,6 +2613,8 @@ impl NoiseShapedQuantizer {
             }
 
             // Zero-copy, branchless, clamp-free 8-frame-batched AVX2 dither/base + unrolled SSE feedback.
+            // Uses algebraic identity: err' = (q - (scaled + d - 0.85*err)) + d = q + (0.85*err - scaled)
+            // so `0.85*err - scaled` runs in parallel with `v_sum` and `round_ps` removes the int round-trip.
             let v_mask_ffff = _mm256_set1_epi32(0xFFFF);
             let v_inv = _mm256_set1_ps(INV_65535);
             let v_half = _mm256_set1_ps(0.5);
@@ -2540,12 +2634,12 @@ impl NoiseShapedQuantizer {
             }
 
             macro_rules! step_frame_unclamped {
-                ($vb:expr, $vd:expr) => {{
+                ($vb:expr, $vs:expr) => {{
                     let v_sum = _mm_fnmadd_ps(v_fb, v_err, $vb);
-                    let v_i32 = _mm_cvtps_epi32(v_sum);
-                    let v_q = _mm_cvtepi32_ps(v_i32);
-                    v_err = _mm_add_ps(_mm_sub_ps(v_q, v_sum), $vd);
-                    v_i32
+                    let v_err_p = _mm_fmsub_ps(v_fb, v_err, $vs);
+                    let v_q = _mm_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(v_sum);
+                    v_err = _mm_add_ps(v_q, v_err_p);
+                    _mm_cvttps_epi32(v_q)
                 }};
             }
 
@@ -2574,19 +2668,21 @@ impl NoiseShapedQuantizer {
 
                 let in0 = _mm256_loadu_ps(sp.add(off));
                 let in1 = _mm256_loadu_ps(sp.add(off + 8));
-                let base0 = _mm256_add_ps(_mm256_mul_ps(in0, v_scale8), dith0);
-                let base1 = _mm256_add_ps(_mm256_mul_ps(in1, v_scale8), dith1);
+                let scaled0 = _mm256_mul_ps(in0, v_scale8);
+                let scaled1 = _mm256_mul_ps(in1, v_scale8);
+                let base0 = _mm256_add_ps(scaled0, dith0);
+                let base1 = _mm256_add_ps(scaled1, dith1);
 
                 // Frames 0..4
                 let b01 = _mm256_castps256_ps128(base0);
-                let d01 = _mm256_castps256_ps128(dith0);
+                let s01 = _mm256_castps256_ps128(scaled0);
                 let b23 = _mm256_extractf128_ps(base0, 1);
-                let d23 = _mm256_extractf128_ps(dith0, 1);
+                let s23 = _mm256_extractf128_ps(scaled0, 1);
 
-                let q0 = step_frame_unclamped!(b01, d01);
-                let q1 = step_frame_unclamped!(_mm_movehl_ps(b01, b01), _mm_movehl_ps(d01, d01));
-                let q2 = step_frame_unclamped!(b23, d23);
-                let q3 = step_frame_unclamped!(_mm_movehl_ps(b23, b23), _mm_movehl_ps(d23, d23));
+                let q0 = step_frame_unclamped!(b01, s01);
+                let q1 = step_frame_unclamped!(_mm_movehl_ps(b01, b01), _mm_movehl_ps(s01, s01));
+                let q2 = step_frame_unclamped!(b23, s23);
+                let q3 = step_frame_unclamped!(_mm_movehl_ps(b23, b23), _mm_movehl_ps(s23, s23));
 
                 let q01 = _mm_unpacklo_epi64(q0, q1);
                 let q23 = _mm_unpacklo_epi64(q2, q3);
@@ -2596,14 +2692,14 @@ impl NoiseShapedQuantizer {
 
                 // Frames 4..8
                 let b45 = _mm256_castps256_ps128(base1);
-                let d45 = _mm256_castps256_ps128(dith1);
+                let s45 = _mm256_castps256_ps128(scaled1);
                 let b67 = _mm256_extractf128_ps(base1, 1);
-                let d67 = _mm256_extractf128_ps(dith1, 1);
+                let s67 = _mm256_extractf128_ps(scaled1, 1);
 
-                let q4 = step_frame_unclamped!(b45, d45);
-                let q5 = step_frame_unclamped!(_mm_movehl_ps(b45, b45), _mm_movehl_ps(d45, d45));
-                let q6 = step_frame_unclamped!(b67, d67);
-                let q7 = step_frame_unclamped!(_mm_movehl_ps(b67, b67), _mm_movehl_ps(d67, d67));
+                let q4 = step_frame_unclamped!(b45, s45);
+                let q5 = step_frame_unclamped!(_mm_movehl_ps(b45, b45), _mm_movehl_ps(s45, s45));
+                let q6 = step_frame_unclamped!(b67, s67);
+                let q7 = step_frame_unclamped!(_mm_movehl_ps(b67, b67), _mm_movehl_ps(s67, s67));
 
                 let q45 = _mm_unpacklo_epi64(q4, q5);
                 let q67 = _mm_unpacklo_epi64(q6, q7);
@@ -2652,16 +2748,278 @@ impl Default for NoiseShapedQuantizer {
 
 /// 9. Phone Microphone 80Hz High-Pass Rumble Filter & Soft-Knee Downward Noise Gate
 ///
-/// Eliminates desk thumps, AC hum, and PC fan bleed when using Phone-as-PC-Mic.
+/// Minimum configurable manual noise-gate threshold in dBFS (most sensitive).
+pub const MIC_GATE_THRESHOLD_MIN_DB: i8 = -65;
+/// Maximum configurable manual noise-gate threshold in dBFS (strictest).
+pub const MIC_GATE_THRESHOLD_MAX_DB: i8 = -30;
+/// Default manual noise-gate threshold in dBFS for `MicPickupMode::Close`.
+pub const MIC_GATE_THRESHOLD_DEFAULT_DB: i8 = -45;
+
+/// Convert a clamped dBFS gate threshold (`-65..=-30`) into a linear amplitude.
+#[inline]
+pub fn mic_gate_db_to_linear(db: i8) -> f32 {
+    let clamped = db.clamp(MIC_GATE_THRESHOLD_MIN_DB, MIC_GATE_THRESHOLD_MAX_DB);
+    10.0f32.powf((clamped as f32) / 20.0)
+}
+
+/// Minimum configurable pre-RNNoise virtual microphone input boost in dB (0 = bit-exact bypass).
+pub const MIC_INPUT_GAIN_MIN_DB: i8 = 0;
+/// Maximum configurable pre-RNNoise virtual microphone input boost in dB.
+pub const MIC_INPUT_GAIN_MAX_DB: i8 = 24;
+/// Default pre-RNNoise virtual microphone input boost in dB.
+pub const MIC_INPUT_GAIN_DEFAULT_DB: i8 = 0;
+
+/// Precomputed linear gain table for `0..=24` dB (`10^(db/20)` rounded to nearest `f32`).
+/// Guarantees bit-exact cross-platform results with zero runtime `powf` overhead.
+const MIC_INPUT_GAIN_LINEAR_LUT: [f32; 25] = [
+    1.0, // +0 dB
+    1.1220185, // +1 dB
+    1.2589254, // +2 dB
+    1.412_537_6, // +3 dB
+    1.5848932, // +4 dB
+    1.7782794, // +5 dB
+    1.9952623, // +6 dB
+    2.2387211, // +7 dB
+    2.5118864, // +8 dB
+    2.818383, // +9 dB
+    3.1622777, // +10 dB
+    3.5481339, // +11 dB
+    3.9810717, // +12 dB
+    4.466836, // +13 dB
+    5.0118723, // +14 dB
+    5.623413, // +15 dB
+    6.309_573_7, // +16 dB
+    7.0794578, // +17 dB
+    7.943282, // +18 dB
+    8.912509, // +19 dB
+    10.0, // +20 dB
+    11.220_184, // +21 dB
+    12.589254, // +22 dB
+    14.125_376, // +23 dB
+    15.848932, // +24 dB
+];
+
+/// Convert a clamped pre-RNNoise mic input boost (`0..=24` dB) into a linear gain multiplier.
+/// Returns exact `1.0` when `db <= 0`.
+#[inline]
+pub const fn mic_input_gain_db_to_linear(db: i8) -> f32 {
+    if db <= MIC_INPUT_GAIN_MIN_DB {
+        return 1.0;
+    }
+    let clamped = if db > MIC_INPUT_GAIN_MAX_DB {
+        MIC_INPUT_GAIN_MAX_DB
+    } else {
+        db
+    };
+    MIC_INPUT_GAIN_LINEAR_LUT[clamped as usize]
+}
+
+/// Apply pre-RNNoise mic input boost in place.
+/// Bit-exact no-op when `gain_db <= 0`. Otherwise sanitizes non-finite samples to `0.0`,
+/// scales by `mic_input_gain_db_to_linear(gain_db)`, and clamps to `[-16.0, 16.0]`.
+#[inline]
+pub fn apply_mic_input_gain_in_place(stereo: &mut [f32], gain_db: i8) {
+    if gain_db <= MIC_INPUT_GAIN_MIN_DB {
+        return;
+    }
+    let gain = mic_input_gain_db_to_linear(gain_db);
+    for sample in stereo.iter_mut() {
+        let s = if sample.is_finite() { *sample } else { 0.0 };
+        *sample = (s * gain).clamp(-16.0, 16.0);
+    }
+}
+
+/// Zero-allocation per-frame linear gain smoother for live pre-RNNoise mic input boost.
+///
+/// Ramps `current_gain` linearly toward `mic_input_gain_db_to_linear(target_gain_db)` over
+/// [`Self::RAMP_FRAMES`] stereo frames (5 ms @ 48 kHz) so dragging the input boost slider
+/// produces zero zipper noise or step clicks. When `target_gain_db <= 0` and `current_gain`
+/// is already at unity (`1.0`), `apply_in_place` is a bit-exact no-op.
+#[derive(Debug, Clone, Copy)]
+pub struct MicInputGainSmoother {
+    current_gain: f32,
+    target_gain: f32,
+    step: f32,
+}
+
+impl MicInputGainSmoother {
+    /// Ramp duration in stereo frames (240 frames = 5 ms @ 48 kHz).
+    pub const RAMP_FRAMES: f32 = 240.0;
+    const UNITY_EPS: f32 = 1e-6;
+
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            current_gain: 1.0,
+            target_gain: 1.0,
+            step: 0.0,
+        }
+    }
+
+    #[inline]
+    pub const fn current_gain(&self) -> f32 {
+        self.current_gain
+    }
+
+    #[inline]
+    pub fn reset(&mut self) {
+        self.current_gain = 1.0;
+        self.target_gain = 1.0;
+        self.step = 0.0;
+    }
+
+    /// Snap smoother state immediately to `target_gain_db` (with zero ramp step).
+    /// Used at hard session boundaries (PIN change, stream epoch switch, idle standby)
+    /// so stale gain from a prior session never leaks into a new stream while keeping
+    /// the configured boost active immediately if unchanged.
+    #[inline]
+    pub fn snap_to_db(&mut self, target_gain_db: i8) {
+        let g = mic_input_gain_db_to_linear(target_gain_db);
+        self.current_gain = g;
+        self.target_gain = g;
+        self.step = 0.0;
+    }
+
+    /// Apply smoothed pre-RNNoise mic input boost in place on interleaved stereo frames.
+    /// Bit-exact no-op when `target_gain_db <= 0` and `current_gain` is already at unity.
+    /// Otherwise linearly ramps per stereo frame toward the target gain, sanitizes
+    /// non-finite samples to `0.0`, and clamps output to `[-16.0, 16.0]`.
+    #[inline]
+    pub fn apply_in_place(&mut self, stereo: &mut [f32], target_gain_db: i8) {
+        if target_gain_db <= MIC_INPUT_GAIN_MIN_DB
+            && (self.current_gain - 1.0).abs() <= Self::UNITY_EPS
+        {
+            self.current_gain = 1.0;
+            self.target_gain = 1.0;
+            self.step = 0.0;
+            return;
+        }
+        let target = mic_input_gain_db_to_linear(target_gain_db);
+        if (target - self.target_gain).abs() > Self::UNITY_EPS {
+            self.target_gain = target;
+            self.step = (target - self.current_gain) / Self::RAMP_FRAMES;
+        }
+        for frame in stereo.chunks_mut(2) {
+            if self.step != 0.0 {
+                let remaining = self.target_gain - self.current_gain;
+                if remaining.abs() <= self.step.abs() * 1.001
+                    || (remaining > 0.0) != (self.step > 0.0)
+                {
+                    self.current_gain = self.target_gain;
+                    self.step = 0.0;
+                } else {
+                    let next = self.current_gain + self.step;
+                    if next == self.current_gain {
+                        self.current_gain = self.target_gain;
+                        self.step = 0.0;
+                    } else {
+                        self.current_gain = next;
+                    }
+                }
+            } else {
+                self.current_gain = self.target_gain;
+            }
+            let gain = self.current_gain;
+            for sample in frame.iter_mut() {
+                let s = if sample.is_finite() { *sample } else { 0.0 };
+                *sample = (s * gain).clamp(-16.0, 16.0);
+            }
+        }
+    }
+}
+
+impl Default for MicInputGainSmoother {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Virtual Microphone pickup / noise-gate / AGC profile (0 ms added latency).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum MicPickupMode {
+    /// Adaptive noise-floor gate (`noise_floor + 8 dB`, clamped `-62..-38 dBFS`)
+    /// paired with gentle speech-only AGC (up to `+12 dB`, frozen during silence).
+    #[default]
+    Auto = 0,
+    /// Strict manual noise gate (uses `gate_threshold_db`, default `-45 dBFS`, no AGC)
+    /// to reject nearby voices in a crowded/noisy desk setup.
+    Close = 1,
+    /// Relaxed far-field gate (`-62 dBFS`) + gentle speech-only AGC (up to `+15 dB`)
+    /// so leaning back 1-2 meters stays clear without dropping out.
+    Far = 2,
+    /// Bypass gate and AGC (80 Hz rumble filter only) for external Discord/OBS chains.
+    Raw = 3,
+}
+
+impl MicPickupMode {
+    #[inline]
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Auto,
+            1 => Self::Close,
+            2 => Self::Far,
+            3 => Self::Raw,
+            _ => Self::Auto,
+        }
+    }
+
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (Adaptive)",
+            Self::Close => "Close / Desk",
+            Self::Far => "Far / Room",
+            Self::Raw => "Raw (Off)",
+        }
+    }
+}
+
+/// Eliminates desk thumps, AC hum, and PC fan bleed when using Phone-as-PC-Mic,
+/// with adaptive noise-floor gating and gentle speech-only AGC.
 pub struct MicRumbleAndNoiseGate {
     hp_x1_l: f32,
     hp_y1_l: f32,
     hp_x1_r: f32,
     hp_y1_r: f32,
     gate_env: f32,
+    noise_floor_env: f32,
+    agc_gain: f32,
+    last_total_gain: f32,
 }
 
 impl MicRumbleAndNoiseGate {
+    /// Initial ambient floor estimate (~ -58 dBFS).
+    const INITIAL_NOISE_FLOOR: f32 = 0.00125;
+    /// Minimum tracked noise floor (~ -70 dBFS).
+    const MIN_NOISE_FLOOR: f32 = 0.000316;
+    /// Maximum tracked noise floor (~ -46 dBFS, matching AUTO_THRESH_MAX / 2.512 so
+    /// the adaptive floor carries zero dead headroom above the -38 dBFS ceiling).
+    const MAX_NOISE_FLOOR: f32 = 0.00502;
+    /// Upper ambient ceiling when VAD is unavailable (~ -42.5 dBFS); louder signals
+    /// are treated as speech so continuous talking without RNNoise never drags the
+    /// adaptive floor upward.
+    const NO_VAD_AMBIENT_CEILING: f32 = 0.0075;
+    /// Adaptive gate minimum threshold (~ -62 dBFS).
+    const AUTO_THRESH_MIN: f32 = 0.0008;
+    /// Adaptive gate maximum threshold (~ -38 dBFS).
+    const AUTO_THRESH_MAX: f32 = 0.0126;
+    /// Far-field fixed gate threshold (~ -62 dBFS).
+    const FAR_THRESH: f32 = 0.0008;
+    /// Target speech peak level for gentle AGC (~ -14 dBFS).
+    const AGC_TARGET_PEAK: f32 = 0.20;
+    /// Max makeup gain in Auto mode (+12 dB).
+    const AGC_MAX_GAIN_AUTO: f32 = 4.0;
+    /// Max makeup gain in Far mode (+15 dB).
+    const AGC_MAX_GAIN_FAR: f32 = 5.62;
+    /// Minimum AGC gain (-6 dB) to gently tame loud shouts.
+    const AGC_MIN_GAIN: f32 = 0.5;
+
     pub const fn new() -> Self {
         Self {
             hp_x1_l: 0.0,
@@ -2669,20 +3027,39 @@ impl MicRumbleAndNoiseGate {
             hp_x1_r: 0.0,
             hp_y1_r: 0.0,
             gate_env: 0.0,
+            noise_floor_env: Self::INITIAL_NOISE_FLOOR,
+            agc_gain: 1.0,
+            last_total_gain: 1.0,
         }
     }
 
     #[inline]
+    pub fn current_noise_floor(&self) -> f32 {
+        self.noise_floor_env
+    }
+
+    #[inline]
+    pub fn current_agc_gain(&self) -> f32 {
+        self.agc_gain
+    }
+
+    /// Legacy default entry point: 80 Hz rumble HPF + strict `-45 dBFS` Close gate.
+    #[inline]
     pub fn process_in_place(&mut self, stereo: &mut [f32]) {
+        self.process_with_config(stereo, MicPickupMode::Close, MIC_GATE_THRESHOLD_DEFAULT_DB, None);
+    }
+
+    /// Stage 1 only: 80 Hz 1-pole high-pass filter + NaN/Inf sanitization.
+    /// Run before RNNoise so quiet far-field speech is never pre-chopped.
+    #[inline]
+    pub fn process_highpass_only(&mut self, stereo: &mut [f32]) {
         // 80 Hz 1-pole high-pass at 48kHz: R = exp(-2*pi*80/48000) = 0.98958
         const R: f32 = 0.98958;
-        const GATE_THRESH: f32 = 0.0056; // -45 dBFS noise gate threshold
 
         let mut hp_x1_l = self.hp_x1_l;
         let mut hp_y1_l = self.hp_y1_l;
         let mut hp_x1_r = self.hp_x1_r;
         let mut hp_y1_r = self.hp_y1_r;
-        let mut gate_env = self.gate_env;
 
         for frame in stereo.as_chunks_mut::<2>().0 {
             let in_l = sanitize_audio_sample(frame[0]);
@@ -2700,26 +3077,192 @@ impl MicRumbleAndNoiseGate {
             hp_x1_r = in_r;
             hp_y1_r = hp_r;
 
-            let peak = hp_l.abs().max(hp_r.abs());
-            // Fast attack opens the gate on speech transients; the much slower
-            // release (0.00025 ~= 80 ms at 48 kHz) keeps it open across natural
-            // pauses instead of gating each syllable and pumping the noise floor.
-            let coeff = if peak > gate_env { 0.25 } else { 0.00025 };
-            gate_env += coeff * (peak - gate_env);
-            if gate_env < 1.0e-15 {
-                gate_env = 0.0;
+            frame[0] = hp_l;
+            frame[1] = hp_r;
+        }
+        if stereo.len() % 2 == 1 {
+            if let Some(last) = stereo.last_mut() {
+                *last = sanitize_audio_sample(*last);
             }
-
-            let gate_gain = (gate_env / GATE_THRESH).clamp(0.05, 1.0);
-            frame[0] = hp_l * gate_gain;
-            frame[1] = hp_r * gate_gain;
         }
 
         self.hp_x1_l = hp_x1_l;
         self.hp_y1_l = hp_y1_l;
         self.hp_x1_r = hp_x1_r;
         self.hp_y1_r = hp_y1_r;
+    }
+
+    /// Stage 2 only: adaptive/manual noise gate + gentle speech-only AGC.
+    /// When RNNoise is active, run after RNNoise passing `Some(last_vad_prob)`.
+    #[inline]
+    pub fn process_gate_and_agc(
+        &mut self,
+        stereo: &mut [f32],
+        mode: MicPickupMode,
+        gate_threshold_db: i8,
+        vad_prob: Option<f32>,
+    ) {
+        if mode == MicPickupMode::Raw {
+            // Smoothly ramp gain back to 1.0 (~2 ms) to avoid single-sample clicks
+            // when switching into Raw, and reset floor/gate trackers so returning
+            // to Auto starts fresh instead of using stale state.
+            self.noise_floor_env = Self::INITIAL_NOISE_FLOOR;
+            self.gate_env = 0.0;
+            if (self.last_total_gain - 1.0).abs() < 1.0e-5 && (self.agc_gain - 1.0).abs() < 1.0e-5 {
+                self.last_total_gain = 1.0;
+                self.agc_gain = 1.0;
+                for s in stereo.iter_mut() {
+                    *s = sanitize_audio_sample(*s);
+                }
+                return;
+            }
+            let mut gain = self.last_total_gain;
+            for frame in stereo.as_chunks_mut::<2>().0 {
+                let s_l = sanitize_audio_sample(frame[0]);
+                let s_r = sanitize_audio_sample(frame[1]);
+                gain += 0.01 * (1.0 - gain);
+                frame[0] = (s_l * gain).clamp(-16.0, 16.0);
+                frame[1] = (s_r * gain).clamp(-16.0, 16.0);
+            }
+            if stereo.len() % 2 == 1 {
+                if let Some(last) = stereo.last_mut() {
+                    *last = sanitize_audio_sample(*last);
+                }
+            }
+            if (gain - 1.0).abs() < 1.0e-4 {
+                gain = 1.0;
+            }
+            self.last_total_gain = gain;
+            self.agc_gain = gain.max(1.0);
+            return;
+        }
+
+        let manual_thresh = mic_gate_db_to_linear(gate_threshold_db);
+        let vad_allows_floor_rise = vad_prob.is_none_or(|v| v < 0.35);
+        let vad_allows_agc = vad_prob.is_none_or(|v| v >= 0.45);
+        let max_agc_gain = match mode {
+            MicPickupMode::Auto => Self::AGC_MAX_GAIN_AUTO,
+            MicPickupMode::Far => Self::AGC_MAX_GAIN_FAR,
+            MicPickupMode::Close | MicPickupMode::Raw => 1.0,
+        };
+
+        let mut gate_env = self.gate_env;
+        let mut noise_floor = self.noise_floor_env;
+        let mut agc_gain = self.agc_gain;
+        let mut last_total_gain = self.last_total_gain;
+
+        for frame in stereo.as_chunks_mut::<2>().0 {
+            let s_l = sanitize_audio_sample(frame[0]);
+            let s_r = sanitize_audio_sample(frame[1]);
+            let peak = s_l.abs().max(s_r.abs());
+
+            // Fast attack opens the gate on speech transients; slow release
+            // (~80 ms at 48 kHz) keeps it open across natural pauses.
+            let coeff = if peak > gate_env { 0.25 } else { 0.00025 };
+            gate_env += coeff * (peak - gate_env);
+            if gate_env < 1.0e-15 {
+                gate_env = 0.0;
+            }
+
+            // Adaptive ambient noise-floor tracker (asymmetric envelope follower):
+            // tracks smoothed `gate_env` (never instantaneous zero-crossings),
+            // drops quickly (~50 ms) on quiet lulls, and rises slowly on sustained
+            // non-speech ambient noise while freezing on speech. When VAD is absent
+            // (RNNoise off), signals above NO_VAD_AMBIENT_CEILING (~ -42.5 dBFS) are
+            // treated as speech so continuous talking never drags the floor upward.
+            if mode == MicPickupMode::Auto {
+                if gate_env < noise_floor {
+                    noise_floor += 0.0004 * (gate_env - noise_floor);
+                } else if vad_allows_floor_rise
+                    && (vad_prob.is_some() || gate_env <= Self::NO_VAD_AMBIENT_CEILING)
+                {
+                    let rise_coeff = if vad_prob.is_some() { 0.00005 } else { 0.00002 };
+                    noise_floor += rise_coeff * (gate_env - noise_floor);
+                }
+                noise_floor = noise_floor.clamp(Self::MIN_NOISE_FLOOR, Self::MAX_NOISE_FLOOR);
+            }
+
+            let effective_thresh = match mode {
+                MicPickupMode::Auto => {
+                    // +8 dB (~2.512x) above measured ambient floor.
+                    (noise_floor * 2.512).clamp(Self::AUTO_THRESH_MIN, Self::AUTO_THRESH_MAX)
+                }
+                MicPickupMode::Close => manual_thresh,
+                MicPickupMode::Far => Self::FAR_THRESH,
+                MicPickupMode::Raw => 0.0,
+            };
+
+            let gate_gain = (gate_env / effective_thresh).clamp(0.05, 1.0);
+
+            // Gentle speech-only AGC with click-free slew on mode switches.
+            if matches!(mode, MicPickupMode::Auto | MicPickupMode::Far) {
+                if agc_gain > max_agc_gain {
+                    // Smoothly ramp down (e.g. Far -> Auto) instead of stepping.
+                    agc_gain += 0.01 * (max_agc_gain - agc_gain);
+                } else if vad_allows_agc && gate_env > effective_thresh * 1.4 {
+                    let desired = (Self::AGC_TARGET_PEAK / gate_env.max(1.0e-4))
+                        .clamp(Self::AGC_MIN_GAIN, max_agc_gain);
+                    let agc_coeff = if desired < agc_gain { 0.002 } else { 0.00015 };
+                    agc_gain += agc_coeff * (desired - agc_gain);
+                }
+            } else if (agc_gain - 1.0).abs() > 1.0e-5 {
+                // Smoothly return AGC to unity when switching into Close mode.
+                agc_gain += 0.01 * (1.0 - agc_gain);
+                if (agc_gain - 1.0).abs() < 1.0e-4 {
+                    agc_gain = 1.0;
+                }
+            } else {
+                agc_gain = 1.0;
+            }
+
+            let total_gain = gate_gain * agc_gain;
+            last_total_gain = total_gain;
+            // Overflow safety rail only; downstream TruePeakLimiter shapes peaks cleanly.
+            frame[0] = (s_l * total_gain).clamp(-16.0, 16.0);
+            frame[1] = (s_r * total_gain).clamp(-16.0, 16.0);
+        }
+        if stereo.len() % 2 == 1 {
+            if let Some(last) = stereo.last_mut() {
+                *last = sanitize_audio_sample(*last);
+            }
+        }
+
         self.gate_env = gate_env;
+        self.noise_floor_env = noise_floor;
+        self.agc_gain = agc_gain;
+        self.last_total_gain = last_total_gain;
+    }
+
+    /// Apply the last settled gate+AGC gain without updating floor or AGC state.
+    /// Used during the 5 ms Push-To-Talk fade-out ramp when RNNoise is active so
+    /// PTT release never causes a gain jump or drags the adaptive noise floor down.
+    #[inline]
+    pub fn apply_frozen_gain(&self, stereo: &mut [f32]) {
+        let g = self.last_total_gain;
+        for frame in stereo.as_chunks_mut::<2>().0 {
+            let s_l = sanitize_audio_sample(frame[0]);
+            let s_r = sanitize_audio_sample(frame[1]);
+            frame[0] = (s_l * g).clamp(-16.0, 16.0);
+            frame[1] = (s_r * g).clamp(-16.0, 16.0);
+        }
+        if stereo.len() % 2 == 1 {
+            if let Some(last) = stereo.last_mut() {
+                *last = sanitize_audio_sample(*last);
+            }
+        }
+    }
+
+    /// Full single-pass processing (80 Hz rumble HPF + mode gate + speech AGC).
+    #[inline]
+    pub fn process_with_config(
+        &mut self,
+        stereo: &mut [f32],
+        mode: MicPickupMode,
+        gate_threshold_db: i8,
+        vad_prob: Option<f32>,
+    ) {
+        self.process_highpass_only(stereo);
+        self.process_gate_and_agc(stereo, mode, gate_threshold_db, vad_prob);
     }
 }
 
@@ -6199,5 +6742,565 @@ mod tests {
                 "StudioEqualizer odd tail mismatch for input {bad}"
             );
         }
+    }
+
+    #[test]
+    fn mic_pickup_mode_auto_adapts_floor_and_opens_for_quiet_speech() {
+        let mut gate = MicRumbleAndNoiseGate::new();
+        // 1. Quiet room (~ -68 dBFS = 0.0004) for 1.5s so floor settles low.
+        let mut quiet = vec![0.0f32; 240];
+        for _ in 0..600 {
+            for (i, ch) in quiet.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                let v = 0.0004 * ((i as f32 * 0.13).sin());
+                ch[0] = v;
+                ch[1] = v;
+            }
+            gate.process_with_config(
+                &mut quiet,
+                MicPickupMode::Auto,
+                MIC_GATE_THRESHOLD_DEFAULT_DB,
+                Some(0.05),
+            );
+        }
+        assert!(
+            gate.current_noise_floor() < 0.0007,
+            "quiet room floor should adapt down, got {}",
+            gate.current_noise_floor()
+        );
+
+        // Quiet far-field speech (-52 dBFS = 0.0025 at 300 Hz) must open the gate and get gentle AGC.
+        let mut speech = vec![0.0f32; 240];
+        let mut peak_out = 0.0f32;
+        let mut phase = 0.0f32;
+        let phase_inc = std::f32::consts::TAU * 300.0 / 48_000.0;
+        for _ in 0..200 {
+            for ch in speech.as_chunks_mut::<2>().0 {
+                let v = 0.0025 * phase.sin();
+                phase += phase_inc;
+                ch[0] = v;
+                ch[1] = v;
+            }
+            gate.process_with_config(
+                &mut speech,
+                MicPickupMode::Auto,
+                MIC_GATE_THRESHOLD_DEFAULT_DB,
+                Some(0.90),
+            );
+            for &x in &speech {
+                peak_out = peak_out.max(x.abs());
+            }
+        }
+        assert!(
+            peak_out > 0.003,
+            "Auto mode should pass & gently boost -52 dBFS quiet speech, got peak={peak_out}"
+        );
+        assert!(
+            gate.current_agc_gain() > 1.2,
+            "Auto mode should apply gentle speech AGC, got {}",
+            gate.current_agc_gain()
+        );
+
+        // 2. Active speech with high VAD must not drag noise floor upward; low-VAD ambient noise must.
+        let floor_after_speech = gate.current_noise_floor();
+        assert!(
+            floor_after_speech < 0.001,
+            "high-VAD speech must not raise noise floor, got {floor_after_speech}"
+        );
+        let mut noisy = vec![0.0f32; 240];
+        for _ in 0..800 {
+            for (i, ch) in noisy.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                let v = 0.005 * ((i as f32 * 0.37).sin());
+                ch[0] = v;
+                ch[1] = v;
+            }
+            gate.process_with_config(
+                &mut noisy,
+                MicPickupMode::Auto,
+                MIC_GATE_THRESHOLD_DEFAULT_DB,
+                Some(0.05),
+            );
+        }
+        assert!(
+            gate.current_noise_floor() > 0.0025,
+            "low-VAD ambient noise should raise adaptive floor, got {}",
+            gate.current_noise_floor()
+        );
+    }
+
+    #[test]
+    fn mic_pickup_mode_close_respects_manual_threshold_without_agc() {
+        let phase_inc = std::f32::consts::TAU * 400.0 / 48_000.0;
+
+        // Threshold -55 dBFS should pass a -50 dBFS (0.00316) tone cleanly with unity AGC.
+        let mut gate_low = MicRumbleAndNoiseGate::new();
+        let mut buf = vec![0.0f32; 240];
+        let mut phase = 0.0f32;
+        let mut peak_low = 0.0f32;
+        for _ in 0..80 {
+            for ch in buf.as_chunks_mut::<2>().0 {
+                let v = 0.00316 * phase.sin();
+                phase += phase_inc;
+                ch[0] = v;
+                ch[1] = v;
+            }
+            gate_low.process_with_config(&mut buf, MicPickupMode::Close, -55, None);
+            peak_low = buf.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+        }
+        assert!(peak_low > 0.0025, "Close -55 dB should pass -50 dBFS tone, got {peak_low}");
+        assert!((gate_low.current_agc_gain() - 1.0).abs() < 1e-4);
+
+        // Threshold -35 dBFS should strongly gate the same -50 dBFS tone.
+        let mut gate_high = MicRumbleAndNoiseGate::new();
+        phase = 0.0;
+        let mut peak_high = 0.0f32;
+        for _ in 0..80 {
+            for ch in buf.as_chunks_mut::<2>().0 {
+                let v = 0.00316 * phase.sin();
+                phase += phase_inc;
+                ch[0] = v;
+                ch[1] = v;
+            }
+            gate_high.process_with_config(&mut buf, MicPickupMode::Close, -35, None);
+            peak_high = buf.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+        }
+        assert!(peak_high < 0.0008, "Close -35 dB should strongly gate -50 dBFS tone, got {peak_high}");
+    }
+
+    #[test]
+    fn mic_pickup_mode_far_boosts_quiet_speech_and_freezes_agc_in_silence() {
+        let mut gate = MicRumbleAndNoiseGate::new();
+        let phase_inc = std::f32::consts::TAU * 350.0 / 48_000.0;
+        let mut phase = 0.0f32;
+        let mut buf = vec![0.0f32; 240];
+        for _ in 0..240 {
+            for ch in buf.as_chunks_mut::<2>().0 {
+                let v = 0.0025 * phase.sin();
+                phase += phase_inc;
+                ch[0] = v;
+                ch[1] = v;
+            }
+            gate.process_with_config(&mut buf, MicPickupMode::Far, -45, Some(0.9));
+        }
+        let gain_during_speech = gate.current_agc_gain();
+        assert!(
+            gain_during_speech > 1.5 && gain_during_speech <= 5.63,
+            "Far mode should boost quiet speech up to +15 dB, got {gain_during_speech}"
+        );
+
+        // Now feed silence with low VAD: AGC must not ramp up into noise.
+        for _ in 0..200 {
+            buf.fill(0.0001);
+            gate.process_with_config(&mut buf, MicPickupMode::Far, -45, Some(0.05));
+        }
+        assert!(
+            gate.current_agc_gain() <= gain_during_speech + 1e-3,
+            "Far mode AGC must freeze/decay during silence, not boost noise ({} -> {})",
+            gain_during_speech,
+            gate.current_agc_gain()
+        );
+    }
+
+    #[test]
+    fn mic_pickup_mode_raw_bypasses_gate_and_agc_but_keeps_rumble_hpf() {
+        let mut gate = MicRumbleAndNoiseGate::new();
+        let phase_inc = std::f32::consts::TAU * 400.0 / 48_000.0;
+        let mut phase = 0.0f32;
+        let mut buf = vec![0.0f32; 240];
+        let mut peak_400 = 0.0f32;
+        for _ in 0..40 {
+            for ch in buf.as_chunks_mut::<2>().0 {
+                let v = 0.00125 * phase.sin();
+                phase += phase_inc;
+                ch[0] = v;
+                ch[1] = v;
+            }
+            gate.process_with_config(&mut buf, MicPickupMode::Raw, -30, Some(0.0));
+            peak_400 = buf.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+        }
+        assert!(peak_400 > 0.0009, "Raw mode must not gate -58 dBFS 400 Hz tone, got {peak_400}");
+        assert!((gate.current_agc_gain() - 1.0).abs() < 1e-5);
+
+        // DC / sub-20 Hz rumble should still be attenuated by 80 Hz HPF.
+        for _ in 0..80 {
+            buf.fill(0.5);
+            gate.process_with_config(&mut buf, MicPickupMode::Raw, -30, Some(0.0));
+        }
+        let dc_residual = buf.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+        assert!(dc_residual < 0.01, "Raw mode should keep 80 Hz HPF for DC/rumble, got {dc_residual}");
+    }
+
+    #[test]
+    fn mic_pickup_mode_sanitizes_nan_and_inf_without_poisoning() {
+        for mode in [MicPickupMode::Auto, MicPickupMode::Close, MicPickupMode::Far, MicPickupMode::Raw] {
+            let mut gate = MicRumbleAndNoiseGate::new();
+            let mut bad = vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.5, -0.5, f32::NAN];
+            gate.process_with_config(&mut bad, mode, -45, Some(0.8));
+            assert!(bad.iter().all(|x| x.is_finite()), "mode {mode:?} emitted non-finite output");
+            assert!(gate.current_noise_floor().is_finite());
+            assert!(gate.current_agc_gain().is_finite());
+        }
+    }
+
+    #[test]
+    fn mic_pickup_mode_auto_without_rnnoise_does_not_saturate_floor_on_speech() {
+        let mut gate = MicRumbleAndNoiseGate::new();
+        let phase_inc = std::f32::consts::TAU * 300.0 / 48_000.0;
+        let mut phase = 0.0f32;
+        let mut buf = vec![0.0f32; 240];
+        // Continuous normal speech (~ -16.5 dBFS = 0.15) for 1 second with vad_prob = None.
+        for _ in 0..400 {
+            for ch in buf.as_chunks_mut::<2>().0 {
+                let v = 0.15 * phase.sin();
+                phase += phase_inc;
+                ch[0] = v;
+                ch[1] = v;
+            }
+            gate.process_with_config(&mut buf, MicPickupMode::Auto, -45, None);
+        }
+        assert!(
+            gate.current_noise_floor() <= 0.0015,
+            "continuous speech without RNNoise must not drag adaptive floor up, got {}",
+            gate.current_noise_floor()
+        );
+    }
+
+    #[test]
+    fn mic_pickup_mode_far_preserves_headroom_above_1_5_for_downstream_limiter() {
+        let mut gate = MicRumbleAndNoiseGate::new();
+        let phase_inc = std::f32::consts::TAU * 350.0 / 48_000.0;
+        let mut phase = 0.0f32;
+        let mut buf = vec![0.0f32; 240];
+        // Build Far AGC gain on quiet speech.
+        for _ in 0..300 {
+            for ch in buf.as_chunks_mut::<2>().0 {
+                let v = 0.004 * phase.sin();
+                phase += phase_inc;
+                ch[0] = v;
+                ch[1] = v;
+            }
+            gate.process_with_config(&mut buf, MicPickupMode::Far, -45, Some(0.9));
+        }
+        assert!(gate.current_agc_gain() > 3.5);
+        // Sudden loud peak (0.5) must NOT be pre-clipped at 1.5 before TruePeakLimiter.
+        buf.fill(0.5);
+        gate.process_gate_and_agc(&mut buf, MicPickupMode::Far, -45, Some(0.9));
+        assert!(
+            buf[0] > 1.6,
+            "sudden peak under Far AGC should pass >1.6 to downstream limiter, got {}",
+            buf[0]
+        );
+    }
+
+    #[test]
+    fn mic_pickup_mode_switches_ramp_smoothly_without_step_click() {
+        let mut gate = MicRumbleAndNoiseGate::new();
+        let mut buf = vec![0.005f32; 240];
+        for _ in 0..300 {
+            buf.fill(0.005);
+            gate.process_gate_and_agc(&mut buf, MicPickupMode::Far, -45, Some(0.9));
+        }
+        let gain_before = gate.current_agc_gain();
+        assert!(gain_before > 3.0);
+        // Switch Far -> Close: first sample must ramp smoothly, not snap straight to 1.0.
+        let mut single = [0.005f32, 0.005f32];
+        gate.process_gate_and_agc(&mut single, MicPickupMode::Close, -60, None);
+        assert!(
+            gate.current_agc_gain() > 2.5 && gate.current_agc_gain() < gain_before,
+            "Far -> Close must slew smoothly, got {} (was {})",
+            gate.current_agc_gain(),
+            gain_before
+        );
+    }
+
+    #[test]
+    fn stereo_filters_sanitize_trailing_odd_non_finite_sample() {
+        let mut cf = BauerCrossfeedFilter::new();
+        let mut odd = vec![0.1f32; 21];
+        odd[20] = f32::NAN;
+        cf.process_with_enable(&mut odd, true);
+        assert!(odd[20].is_finite() && odd[20] == 0.0);
+        // Steady-state path (>= 8 frames)
+        cf.wet_mix = 1.0;
+        odd[20] = f32::INFINITY;
+        cf.process_with_enable(&mut odd, true);
+        assert!(odd[20].is_finite() && odd[20] == 0.0);
+
+        let mut nm = NightModeCompressor::new();
+        let mut odd_nm = vec![0.2f32; 21];
+        odd_nm[20] = f32::NEG_INFINITY;
+        nm.process_in_place(&mut odd_nm);
+        assert!(odd_nm[20].is_finite() && odd_nm[20] == 0.0);
+
+        let mut gate = MicRumbleAndNoiseGate::new();
+        let mut odd_hp = vec![0.1f32; 5];
+        odd_hp[4] = f32::NAN;
+        gate.process_highpass_only(&mut odd_hp);
+        assert!(odd_hp[4].is_finite() && odd_hp[4] == 0.0);
+
+        let mut odd_gate = vec![0.1f32; 5];
+        odd_gate[4] = f32::INFINITY;
+        gate.process_gate_and_agc(&mut odd_gate, MicPickupMode::Auto, -45, None);
+        assert!(odd_gate[4].is_finite() && odd_gate[4] == 0.0);
+
+        let mut odd_frozen = vec![0.1f32; 5];
+        odd_frozen[4] = f32::NAN;
+        gate.apply_frozen_gain(&mut odd_frozen);
+        assert!(odd_frozen[4].is_finite() && odd_frozen[4] == 0.0);
+
+        // Raw ramp path (after non-unity last_total_gain from Auto above)
+        let mut odd_raw = vec![0.1f32; 5];
+        odd_raw[4] = f32::NAN;
+        gate.process_gate_and_agc(&mut odd_raw, MicPickupMode::Raw, -45, None);
+        assert!(odd_raw[4].is_finite() && odd_raw[4] == 0.0);
+
+        // Short odd buffers (< 8 frames) deterministically exercise scalar paths on AVX2 hosts.
+        let mut odd_cf_scalar = vec![0.1f32; 5];
+        odd_cf_scalar[4] = f32::NAN;
+        cf.wet_mix = 1.0;
+        cf.process_with_enable(&mut odd_cf_scalar, true);
+        assert!(odd_cf_scalar[4].is_finite() && odd_cf_scalar[4] == 0.0);
+
+        let mut odd_nm_scalar = vec![0.2f32; 5];
+        odd_nm_scalar[4] = f32::INFINITY;
+        nm.process_in_place(&mut odd_nm_scalar);
+        assert!(odd_nm_scalar[4].is_finite() && odd_nm_scalar[4] == 0.0);
+
+        // NightModeCompressor disabled ramp-down path.
+        nm.gain_env = 0.5;
+        let mut odd_nm_ramp = vec![0.2f32; 5];
+        odd_nm_ramp[4] = f32::NAN;
+        nm.process_with_enable(&mut odd_nm_ramp, false);
+        assert!(odd_nm_ramp[4].is_finite() && odd_nm_ramp[4] == 0.0);
+
+        // StereoBiquad ramp/slew path.
+        let mut bq = StereoBiquad::passthrough();
+        bq.set_peaking_eq(1000.0, 1.0, 6.0);
+        let mut odd_eq_slew = vec![0.1f32; 5];
+        odd_eq_slew[4] = f32::NEG_INFINITY;
+        bq.process_stereo_in_place(&mut odd_eq_slew);
+        assert!(odd_eq_slew[4].is_finite() && odd_eq_slew[4] == 0.0);
+    }
+
+    #[test]
+    fn test_mic_input_gain_db_to_linear_and_apply() {
+        assert_eq!(MIC_INPUT_GAIN_MIN_DB, 0);
+        assert_eq!(MIC_INPUT_GAIN_MAX_DB, 24);
+        assert_eq!(MIC_INPUT_GAIN_DEFAULT_DB, 0);
+
+        // Exact 1.0 at <= 0 dB and clamped at 24 dB.
+        assert_eq!(mic_input_gain_db_to_linear(0).to_bits(), 1.0f32.to_bits());
+        assert_eq!(mic_input_gain_db_to_linear(-12).to_bits(), 1.0f32.to_bits());
+        let g6 = mic_input_gain_db_to_linear(6);
+        let g12 = mic_input_gain_db_to_linear(12);
+        let g24 = mic_input_gain_db_to_linear(24);
+        assert!((g6 - 10.0f32.powf(6.0 / 20.0)).abs() < 1e-6);
+        assert!((g12 - 10.0f32.powf(12.0 / 20.0)).abs() < 1e-5);
+        assert!((g24 - 10.0f32.powf(24.0 / 20.0)).abs() < 1e-5);
+        assert_eq!(
+            mic_input_gain_db_to_linear(100).to_bits(),
+            mic_input_gain_db_to_linear(24).to_bits()
+        );
+
+        // 0 dB / negative is bit-exact no-op (even preserving -0.0 and NaN bit patterns).
+        let orig = [-0.0f32, 0.125, -0.25, f32::from_bits(0x7fc0_1234)];
+        let mut buf0 = orig;
+        apply_mic_input_gain_in_place(&mut buf0, 0);
+        for (a, b) in buf0.iter().zip(orig.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        let mut buf_neg = orig;
+        apply_mic_input_gain_in_place(&mut buf_neg, -6);
+        for (a, b) in buf_neg.iter().zip(orig.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+
+        // +6 / +12 / +24 dB scaling.
+        let mut b6 = [0.05f32, -0.05f32];
+        apply_mic_input_gain_in_place(&mut b6, 6);
+        assert!((b6[0] - 0.05 * g6).abs() < 1e-6);
+        assert!((b6[1] + 0.05 * g6).abs() < 1e-6);
+
+        let mut b12 = [0.05f32, -0.05f32];
+        apply_mic_input_gain_in_place(&mut b12, 12);
+        assert!((b12[0] - 0.05 * g12).abs() < 1e-5);
+        assert!((b12[1] + 0.05 * g12).abs() < 1e-5);
+
+        let mut b24 = [0.05f32, -0.05f32];
+        apply_mic_input_gain_in_place(&mut b24, 24);
+        assert!((b24[0] - 0.05 * g24).abs() < 1e-4);
+        assert!((b24[1] + 0.05 * g24).abs() < 1e-4);
+
+        // Out-of-range gain clamps to 24 dB, non-finite sanitizes to 0.0, rail clamps to [-16.0, 16.0].
+        let mut bad = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 2.0, -2.0];
+        apply_mic_input_gain_in_place(&mut bad, 60);
+        assert_eq!(bad[0], 0.0);
+        assert_eq!(bad[1], 0.0);
+        assert_eq!(bad[2], 0.0);
+        assert_eq!(bad[3], 16.0);
+        assert_eq!(bad[4], -16.0);
+    }
+
+    #[test]
+    fn test_mic_input_gain_smoother_snap_to_db_avoids_stale_ramp() {
+        let mut sm = MicInputGainSmoother::new();
+        let mut warm = [0.02f32; 480];
+        sm.apply_in_place(&mut warm, 24);
+        assert!(sm.current_gain() > 15.0);
+
+        // Hard session reset after lowering boost to 0 dB while idle: immediate bit-exact bypass.
+        sm.snap_to_db(0);
+        assert_eq!(sm.current_gain(), 1.0);
+        let orig = [-0.25f32, 0.5, -0.125, 0.75];
+        let mut buf = orig;
+        sm.apply_in_place(&mut buf, 0);
+        for (a, b) in buf.iter().zip(orig.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+
+        // Hard session reset when boost stays at +24 dB: starts at +24 dB with zero attenuation ramp.
+        sm.snap_to_db(24);
+        let expected = mic_input_gain_db_to_linear(24);
+        assert_eq!(sm.current_gain(), expected);
+        let mut s2 = [0.05f32, -0.05];
+        sm.apply_in_place(&mut s2, 24);
+        assert!((s2[0] - 0.05 * expected).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_mic_input_gain_smoother_ramps_without_step_click() {
+        // 1. Unity bypass (0 dB and negative) is bit-exact no-op.
+        let mut smoother = MicInputGainSmoother::new();
+        assert_eq!(smoother.current_gain(), 1.0);
+        let orig = [-0.0f32, 0.2, -0.35, f32::from_bits(0x7fc0_1234)];
+        let mut buf = orig;
+        smoother.apply_in_place(&mut buf, 0);
+        for (a, b) in buf.iter().zip(orig.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        smoother.apply_in_place(&mut buf, -6);
+        for (a, b) in buf.iter().zip(orig.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+
+        // 2. Step 0 -> +18 dB on a continuous 440 Hz sine across consecutive 120-frame subframes.
+        const SR: f32 = 48_000.0;
+        const FRAMES_PER_SF: usize = 120;
+        let make_sine = |start_frame: usize| -> [f32; FRAMES_PER_SF * 2] {
+            let mut out = [0.0f32; FRAMES_PER_SF * 2];
+            for i in 0..FRAMES_PER_SF {
+                let phase = 2.0 * core::f32::consts::PI * 440.0 * ((start_frame + i) as f32) / SR;
+                let s = 0.05 * phase.sin();
+                out[i * 2] = s;
+                out[i * 2 + 1] = s;
+            }
+            out
+        };
+
+        // Baseline unsmoothed jump at subframe boundary.
+        let sf0_raw = make_sine(0);
+        let mut sf1_unsmoothed = make_sine(FRAMES_PER_SF);
+        apply_mic_input_gain_in_place(&mut sf1_unsmoothed, 18);
+        let unsmoothed_boundary_delta = (sf1_unsmoothed[0] - sf0_raw[(FRAMES_PER_SF - 1) * 2]).abs();
+
+        // Smoothed ramp across subframes 1..=3 (240 frames = 5 ms to reach +18 dB).
+        let mut sf0_smooth = make_sine(0);
+        smoother.apply_in_place(&mut sf0_smooth, 0);
+        let mut sf1_smooth = make_sine(FRAMES_PER_SF);
+        smoother.apply_in_place(&mut sf1_smooth, 18);
+        let smoothed_boundary_delta =
+            (sf1_smooth[0] - sf0_smooth[(FRAMES_PER_SF - 1) * 2]).abs();
+        assert!(
+            smoothed_boundary_delta < unsmoothed_boundary_delta * 0.25,
+            "smoothed 0->+18 dB boundary delta must avoid step click (smooth={smoothed_boundary_delta:.5}, raw={unsmoothed_boundary_delta:.5})"
+        );
+        // After 120 frames, we should be roughly halfway between 1.0 and +18 dB.
+        let target18 = mic_input_gain_db_to_linear(18);
+        assert!(smoother.current_gain() > 1.0 && smoother.current_gain() < target18);
+
+        // After 240 frames total, smoother reaches exact +18 dB target.
+        let mut sf2_smooth = make_sine(FRAMES_PER_SF * 2);
+        smoother.apply_in_place(&mut sf2_smooth, 18);
+        assert!((smoother.current_gain() - target18).abs() < 1e-4);
+
+        // 3. Ramping back down +18 dB -> 0 dB settles smoothly back to exact unity.
+        let mut sf3 = make_sine(FRAMES_PER_SF * 3);
+        let mut sf4 = make_sine(FRAMES_PER_SF * 4);
+        smoother.apply_in_place(&mut sf3, 0);
+        assert!(smoother.current_gain() > 1.0 && smoother.current_gain() < target18);
+        smoother.apply_in_place(&mut sf4, 0);
+        assert!((smoother.current_gain() - 1.0).abs() <= 1e-6);
+
+        // 4. Non-finite samples sanitize to 0.0 and clamp to [-16.0, 16.0].
+        let mut bad = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 20.0, -20.0];
+        smoother.apply_in_place(&mut bad, 24);
+        assert_eq!(bad[0], 0.0);
+        assert_eq!(bad[1], 0.0);
+        assert_eq!(bad[2], 0.0);
+        assert_eq!(bad[3], 16.0);
+        assert_eq!(bad[4], -16.0);
+    }
+
+    #[test]
+    fn mic_input_gain_smoother_mid_ramp_reversal_never_stalls() {
+        let mut smoother = MicInputGainSmoother::new();
+        // Ramp 0 dB -> +20 dB for 211 frames (~8.9 dB), then retarget to +19 dB.
+        let mut part1 = vec![0.1f32; 211 * 2];
+        smoother.apply_in_place(&mut part1, 20);
+        let mut part2 = vec![0.1f32; 480 * 2];
+        smoother.apply_in_place(&mut part2, 19);
+        let expected = mic_input_gain_db_to_linear(19);
+        assert!(
+            (smoother.current_gain() - expected).abs() <= 1e-5,
+            "reversal must converge to {expected}, got {}",
+            smoother.current_gain()
+        );
+    }
+}
+
+
+#[cfg(kani)]
+mod kani_mic_gain_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn kani_mic_input_gain_smoother_unity_noop_and_bounds() {
+        // Verify LUT monotonicity and bounds across all i8 inputs.
+        let db_a: i8 = kani::any();
+        let db_b: i8 = kani::any();
+        let ga = mic_input_gain_db_to_linear(db_a);
+        let gb = mic_input_gain_db_to_linear(db_b);
+        assert!(ga.is_finite() && ga >= 1.0 && ga <= 16.0);
+        if db_a <= db_b {
+            assert!(ga <= gb);
+        }
+
+        // Case A: target <= 0 dB at unity is bit-exact no-op (even for -0.0 and NaN).
+        let mut smoother = MicInputGainSmoother::new();
+        let s0 = f32::from_bits(kani::any());
+        let s1 = f32::from_bits(kani::any());
+        let mut buf = [s0, s1];
+        let db_noop: i8 = kani::any();
+        kani::assume(db_noop <= 0);
+        smoother.apply_in_place(&mut buf, db_noop);
+        assert!(buf[0].to_bits() == s0.to_bits());
+        assert!(buf[1].to_bits() == s1.to_bits());
+        assert!(smoother.current_gain() == 1.0);
+
+        // Case B: active ramp across ANY target_gain_db: i8 stays finite and clamped.
+        let cur: f32 = kani::any();
+        let tgt: f32 = kani::any();
+        let db_any: i8 = kani::any();
+        kani::assume(cur.is_finite() && cur > 1.0 + MicInputGainSmoother::UNITY_EPS && cur <= 16.0);
+        kani::assume(tgt.is_finite() && tgt >= 1.0 && tgt <= 16.0);
+        smoother.current_gain = cur;
+        smoother.target_gain = tgt;
+        smoother.step = (tgt - cur) / MicInputGainSmoother::RAMP_FRAMES;
+
+        let mut buf2 = [s0, s1];
+        smoother.apply_in_place(&mut buf2, db_any);
+        assert!(buf2[0].is_finite() && buf2[0] >= -16.0 && buf2[0] <= 16.0);
+        assert!(buf2[1].is_finite() && buf2[1] >= -16.0 && buf2[1] <= 16.0);
+        assert!(smoother.current_gain().is_finite());
+        assert!(smoother.current_gain() >= 1.0 && smoother.current_gain() <= 16.0);
     }
 }

@@ -1,5 +1,5 @@
 use crate::crypto::{
-    SessionHandshakeSalt, SessionKey, AEAD_TAG_LEN, HANDSHAKE_SALT_LEN, NONCE_SALT_LEN,
+    CipherSuite, SessionHandshakeSalt, SessionKey, AEAD_TAG_LEN, HANDSHAKE_SALT_LEN, NONCE_SALT_LEN,
 };
 use crate::lpc_lossless::QualityProfile;
 use crate::MAX_SAFE_UDP_PAYLOAD;
@@ -38,6 +38,17 @@ pub const HOST_STATE_MAGIC: &[u8; 8] = b"ASULHST3";
 pub const HOST_STATE_BODY_LEN: usize = 16;
 /// Total length of a wire v3 [`HostStatePacket`] (16 B body + 16 B HMAC-SHA256).
 pub const HOST_STATE_LEN: usize = HOST_STATE_BODY_LEN + AEAD_TAG_LEN;
+
+/// Bidirectional Virtual Mic DSP config sync packet magic (`ASULMIC1`).
+pub const MIC_CONFIG_MAGIC: &[u8; 8] = b"ASULMIC1";
+/// Unauthenticated body length of a `MicConfigPacket`.
+pub const MIC_CONFIG_BODY_LEN: usize = 16;
+/// Wire length of a `MicConfigPacket`: 16-byte body + 16-byte truncated HMAC-SHA256 tag.
+pub const MIC_CONFIG_LEN: usize = MIC_CONFIG_BODY_LEN + AEAD_TAG_LEN;
+/// Flag bit in `MicConfigPacket` indicating RNNoise AI denoising is enabled.
+pub const MIC_CONFIG_FLAG_RNNOISE: u8 = 0x01;
+/// Flag bit in `MicConfigPacket` indicating this packet is a PC host state echo (PC -> Phone).
+pub const MIC_CONFIG_FLAG_FROM_HOST: u8 = 0x02;
 /// `HostStatePacket` flags bit 0: 5 ms gaming hard-lock active.
 pub const HOST_STATE_FLAG_GAMING_LOCK: u8 = 0x01;
 /// Legacy protocol v2 feedback length (20 B body + 16 B HMAC-SHA256).
@@ -325,6 +336,9 @@ impl HostStatePacket {
         if buf.len() != HOST_STATE_LEN || &buf[0..8] != HOST_STATE_MAGIC {
             return None;
         }
+        if (buf[10] & !HOST_STATE_FLAG_GAMING_LOCK) != 0 || buf[11] != 0 {
+            return None;
+        }
         let mut auth_tag = [0u8; AEAD_TAG_LEN];
         auth_tag.copy_from_slice(&buf[HOST_STATE_BODY_LEN..HOST_STATE_LEN]);
         Some(Self {
@@ -353,6 +367,285 @@ impl HostStatePacket {
     }
 }
 
+/// Host -> Client Authenticated & Encrypted Now-Playing Metadata Packet (`ASULMET1`).
+/// Bidirectional Virtual Mic DSP config sync packet (`ASULMIC1`, 32 bytes).
+///
+/// Sent Phone -> PC when the user adjusts Pickup Mode, Noise Gate threshold, or
+/// RNNoise on Android, and echoed PC -> Phone (with `from_host = true`) so both
+/// UIs stay in sync over port 65532.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MicConfigPacket {
+    /// Active `MicPickupMode` wire discriminant (`0`=Auto, `1`=Close, `2`=Far, `3`=Raw).
+    pub pickup_mode: u8,
+    /// Manual noise-gate threshold in dBFS (clamped `-65..=-30`, used in Close mode).
+    pub gate_threshold_db: i8,
+    /// Whether RNNoise AI voice denoising is enabled on the PC virtual mic.
+    pub rnnoise_enabled: bool,
+    /// True when sent from PC host -> Phone as a state echo; false when Phone -> PC command.
+    pub from_host: bool,
+    /// Strictly monotonic per-sender config revision (starts at `1`).
+    pub config_seq: u32,
+    /// 128-bit truncated HMAC-SHA256 tag (zeros when unencrypted).
+    pub auth_tag: [u8; AEAD_TAG_LEN],
+}
+
+impl Default for MicConfigPacket {
+    fn default() -> Self {
+        Self {
+            pickup_mode: 0,
+            gate_threshold_db: crate::sync_and_eq::MIC_GATE_THRESHOLD_DEFAULT_DB,
+            rnnoise_enabled: false,
+            from_host: false,
+            config_seq: 0,
+            auth_tag: [0u8; AEAD_TAG_LEN],
+        }
+    }
+}
+
+impl MicConfigPacket {
+    pub fn encode(&self, out: &mut [u8; MIC_CONFIG_LEN]) {
+        let clamped_db = self.gate_threshold_db.clamp(
+            crate::sync_and_eq::MIC_GATE_THRESHOLD_MIN_DB,
+            crate::sync_and_eq::MIC_GATE_THRESHOLD_MAX_DB,
+        );
+        let mut flags = 0u8;
+        if self.rnnoise_enabled {
+            flags |= MIC_CONFIG_FLAG_RNNOISE;
+        }
+        if self.from_host {
+            flags |= MIC_CONFIG_FLAG_FROM_HOST;
+        }
+        out[0..8].copy_from_slice(MIC_CONFIG_MAGIC);
+        out[8] = self.pickup_mode.min(3);
+        out[9] = clamped_db as u8;
+        out[10] = flags;
+        out[11] = 0;
+        out[12..16].copy_from_slice(&self.config_seq.to_be_bytes());
+        out[16..32].copy_from_slice(&self.auth_tag);
+    }
+
+    /// Encode and sign with domain-separated HMAC-SHA256 when a session key is active.
+    pub fn encode_signed(&self, key: Option<&SessionKey>, out: &mut [u8; MIC_CONFIG_LEN]) {
+        self.encode(out);
+        let tag = key
+            .map(|k| {
+                let body: &[u8; MIC_CONFIG_BODY_LEN] = out[..MIC_CONFIG_BODY_LEN]
+                    .try_into()
+                    .expect("16-byte mic config body");
+                k.sign_mic_config(body, self.config_seq)
+            })
+            .unwrap_or([0u8; AEAD_TAG_LEN]);
+        out[MIC_CONFIG_BODY_LEN..MIC_CONFIG_LEN].copy_from_slice(&tag);
+    }
+
+    pub fn decode(buf: &[u8]) -> Option<Self> {
+        if buf.len() != MIC_CONFIG_LEN || &buf[0..8] != MIC_CONFIG_MAGIC {
+            return None;
+        }
+        if (buf[10] & !(MIC_CONFIG_FLAG_RNNOISE | MIC_CONFIG_FLAG_FROM_HOST)) != 0 || buf[11] != 0 {
+            return None;
+        }
+        let mut auth_tag = [0u8; AEAD_TAG_LEN];
+        auth_tag.copy_from_slice(&buf[MIC_CONFIG_BODY_LEN..MIC_CONFIG_LEN]);
+        let raw_db = buf[9] as i8;
+        let clamped_db = raw_db.clamp(
+            crate::sync_and_eq::MIC_GATE_THRESHOLD_MIN_DB,
+            crate::sync_and_eq::MIC_GATE_THRESHOLD_MAX_DB,
+        );
+        Some(Self {
+            pickup_mode: buf[8].min(3),
+            gate_threshold_db: clamped_db,
+            rnnoise_enabled: (buf[10] & MIC_CONFIG_FLAG_RNNOISE) != 0,
+            from_host: (buf[10] & MIC_CONFIG_FLAG_FROM_HOST) != 0,
+            config_seq: u32::from_be_bytes([buf[12], buf[13], buf[14], buf[15]]),
+            auth_tag,
+        })
+    }
+
+    /// Decode and verify the 128-bit HMAC-SHA256 tag (or require a zero tag
+    /// when unencrypted).
+    pub fn decode_verified(buf: &[u8], key: Option<&SessionKey>) -> Option<Self> {
+        let packet = Self::decode(buf)?;
+        if let Some(key) = key {
+            let body: &[u8; MIC_CONFIG_BODY_LEN] =
+                buf[..MIC_CONFIG_BODY_LEN].try_into().ok()?;
+            if !key.verify_mic_config(body, packet.config_seq, &packet.auth_tag) {
+                return None;
+            }
+        } else if packet.auth_tag != [0u8; AEAD_TAG_LEN] {
+            return None;
+        }
+        Some(packet)
+    }
+}
+
+pub const NOW_PLAYING_MAGIC: &[u8; 8] = b"ASULMET1";
+/// Fixed 16-byte header length for `ASULMET1` (used as AEAD AAD when encrypted).
+pub const NOW_PLAYING_HEADER_LEN: usize = 16;
+/// `ASULMET1` flags bit 0: host media player is currently playing (1) vs paused/stopped (0).
+pub const NOW_PLAYING_FLAG_PLAYING: u8 = 1 << 0;
+/// `ASULMET1` flags bit 1: body is AEAD-encrypted with the session key (`ASULMET1-KEY-v1`).
+pub const NOW_PLAYING_FLAG_ENCRYPTED: u8 = 1 << 1;
+/// Maximum UTF-8 byte length for each metadata field (`title` or `artist`).
+pub const NOW_PLAYING_MAX_FIELD_BYTES: usize = 96;
+/// Maximum plaintext body length (`[title_len][title][artist_len][artist]`).
+pub const NOW_PLAYING_MAX_BODY_LEN: usize = 2 + NOW_PLAYING_MAX_FIELD_BYTES * 2;
+
+/// Host -> Client Now-Playing Metadata Packet (`ASULMET1`).
+///
+/// Sent unicast only to connected clients on track/state changes (and on join /
+/// slow resync), keeping plaintext track metadata out of LAN broadcast beacons.
+/// When a Pairing PIN is active, the title and artist body is AEAD-encrypted
+/// with a domain-separated ChaCha20-Poly1305 subkey so only authenticated
+/// clients can read or verify it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NowPlayingPacket {
+    /// Monotonic per-host metadata revision counter (starts at 1).
+    pub seq: u32,
+    /// `true` when media is actively playing, `false` when paused or cleared.
+    pub is_playing: bool,
+    /// Sanitized UTF-8 track title (empty when cleared).
+    pub title: String,
+    /// Sanitized UTF-8 artist name (empty when cleared).
+    pub artist: String,
+}
+
+impl NowPlayingPacket {
+    /// Sanitize and truncate a metadata string cleanly on UTF-8 boundaries.
+    pub fn sanitize_field(raw: &str, max_bytes: usize) -> String {
+        let mut out = String::new();
+        let mut prev_ws = true;
+        for ch in raw.chars() {
+            let mapped = if ch.is_control() || ch == '|' { ' ' } else { ch };
+            if mapped.is_whitespace() {
+                if !prev_ws {
+                    if out.len() + 1 > max_bytes {
+                        break;
+                    }
+                    out.push(' ');
+                    prev_ws = true;
+                }
+            } else {
+                let clen = mapped.len_utf8();
+                if out.len() + clen > max_bytes {
+                    break;
+                }
+                out.push(mapped);
+                prev_ws = false;
+            }
+        }
+        while out.ends_with(' ') {
+            out.pop();
+        }
+        out
+    }
+
+    /// Encode (and AEAD-encrypt when `key` is `Some`) an `ASULMET1` packet.
+    pub fn encode_verified(&self, key: Option<&SessionKey>) -> Vec<u8> {
+        let title = Self::sanitize_field(&self.title, NOW_PLAYING_MAX_FIELD_BYTES);
+        let artist = Self::sanitize_field(&self.artist, NOW_PLAYING_MAX_FIELD_BYTES);
+        let mut body = Vec::with_capacity(2 + title.len() + artist.len());
+        body.push(title.len() as u8);
+        body.extend_from_slice(title.as_bytes());
+        body.push(artist.len() as u8);
+        body.extend_from_slice(artist.as_bytes());
+
+        let mut flags = if self.is_playing { NOW_PLAYING_FLAG_PLAYING } else { 0 };
+        if key.is_some() {
+            flags |= NOW_PLAYING_FLAG_ENCRYPTED;
+        }
+        let mut header = [0u8; NOW_PLAYING_HEADER_LEN];
+        header[0..8].copy_from_slice(NOW_PLAYING_MAGIC);
+        header[8..12].copy_from_slice(&self.seq.to_be_bytes());
+        header[12] = flags;
+        header[13] = 0;
+        header[14..16].copy_from_slice(&(body.len() as u16).to_be_bytes());
+
+        if let Some(k) = key {
+            let Some((nonce, tag)) = k.encrypt_now_playing(&header, &mut body) else {
+                return Vec::new();
+            };
+            let mut out = Vec::with_capacity(
+                NOW_PLAYING_HEADER_LEN + crate::crypto::NOW_PLAYING_NONCE_LEN + body.len() + AEAD_TAG_LEN,
+            );
+            out.extend_from_slice(&header);
+            out.extend_from_slice(&nonce);
+            out.extend_from_slice(&body);
+            out.extend_from_slice(&tag);
+            out
+        } else {
+            let mut out = Vec::with_capacity(NOW_PLAYING_HEADER_LEN + body.len());
+            out.extend_from_slice(&header);
+            out.extend_from_slice(&body);
+            out
+        }
+    }
+
+    /// Decode and verify (or AEAD-decrypt when `key` is `Some`) an `ASULMET1` packet.
+    /// Rejects plaintext downgrade when `key` is `Some`, and rejects encrypted
+    /// frames when `key` is `None`.
+    pub fn decode_verified(buf: &[u8], key: Option<&SessionKey>) -> Option<Self> {
+        if buf.len() < NOW_PLAYING_HEADER_LEN || &buf[0..8] != NOW_PLAYING_MAGIC {
+            return None;
+        }
+        let header: [u8; NOW_PLAYING_HEADER_LEN] = buf[..NOW_PLAYING_HEADER_LEN].try_into().ok()?;
+        let seq = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
+        let flags = header[12];
+        if header[13] != 0 || (flags & !(NOW_PLAYING_FLAG_PLAYING | NOW_PLAYING_FLAG_ENCRYPTED)) != 0 {
+            return None;
+        }
+        let body_len = u16::from_be_bytes([header[14], header[15]]) as usize;
+        if !(2..=NOW_PLAYING_MAX_BODY_LEN).contains(&body_len) {
+            return None;
+        }
+        let is_encrypted = (flags & NOW_PLAYING_FLAG_ENCRYPTED) != 0;
+        if is_encrypted != key.is_some() {
+            return None;
+        }
+
+        let body: Vec<u8> = if let Some(k) = key {
+            let nonce_len = crate::crypto::NOW_PLAYING_NONCE_LEN;
+            let expected_len = NOW_PLAYING_HEADER_LEN + nonce_len + body_len + AEAD_TAG_LEN;
+            if buf.len() != expected_len {
+                return None;
+            }
+            let nonce: [u8; 12] = buf[NOW_PLAYING_HEADER_LEN..NOW_PLAYING_HEADER_LEN + nonce_len]
+                .try_into()
+                .ok()?;
+            let ct_start = NOW_PLAYING_HEADER_LEN + nonce_len;
+            let ct_end = ct_start + body_len;
+            let mut plain = buf[ct_start..ct_end].to_vec();
+            let tag: [u8; AEAD_TAG_LEN] = buf[ct_end..ct_end + AEAD_TAG_LEN].try_into().ok()?;
+            if !k.decrypt_now_playing(&header, &nonce, &mut plain, &tag) {
+                return None;
+            }
+            plain
+        } else {
+            if buf.len() != NOW_PLAYING_HEADER_LEN + body_len {
+                return None;
+            }
+            buf[NOW_PLAYING_HEADER_LEN..NOW_PLAYING_HEADER_LEN + body_len].to_vec()
+        };
+
+        let title_len = body[0] as usize;
+        if title_len > NOW_PLAYING_MAX_FIELD_BYTES || 1 + title_len >= body.len() {
+            return None;
+        }
+        let title_raw = core::str::from_utf8(&body[1..1 + title_len]).ok()?;
+        let artist_len = body[1 + title_len] as usize;
+        if artist_len > NOW_PLAYING_MAX_FIELD_BYTES || 2 + title_len + artist_len != body.len() {
+            return None;
+        }
+        let artist_raw = core::str::from_utf8(&body[2 + title_len..]).ok()?;
+        Some(Self {
+            seq,
+            is_playing: (flags & NOW_PLAYING_FLAG_PLAYING) != 0,
+            title: Self::sanitize_field(title_raw, NOW_PLAYING_MAX_FIELD_BYTES),
+            artist: Self::sanitize_field(artist_raw, NOW_PLAYING_MAX_FIELD_BYTES),
+        })
+    }
+}
+
 /// Wire extension capability negotiation magic (`ASULCAP1`).
 pub const CONTROL_MAGIC_CAPABILITY: &[u8; 8] = b"ASULCAP1";
 /// Current `ASULCAP1` capability negotiation protocol version.
@@ -375,13 +668,52 @@ pub const CAP_ASULVID1: u32 = 1 << 1;
 pub const CAP_SPAKE2: u32 = 1 << 2;
 /// Capability bit 3: reserved for future Golomb-Rice LPC coding.
 pub const CAP_GOLOMB_RICE_LPC: u32 = 1 << 3;
-/// Capability bits advertised by this build.
-pub const LOCAL_SUPPORTED_CAPS: u32 = CAP_EXT_NEGOTIATION;
+/// Capability bit 4: peer supports hardware-accelerated `AES-128-GCM` audio AEAD.
+pub const CAP_CIPHER_AES128_GCM: u32 = 1 << 4;
+/// Capability bit 5: peer supports adaptive 2–4 subframe bundling (`bundle.rs`).
+pub const CAP_SUBFRAME_BUNDLE: u32 = 1 << 5;
+/// Capability bits unconditionally advertised by this build.
+pub const LOCAL_SUPPORTED_CAPS: u32 = CAP_EXT_NEGOTIATION | CAP_SUBFRAME_BUNDLE;
+
+/// Capability bits advertised by this build on the current runtime platform.
+#[inline]
+pub fn local_supported_caps() -> u32 {
+    if crate::crypto::platform_has_hw_aes() {
+        LOCAL_SUPPORTED_CAPS | CAP_CIPHER_AES128_GCM
+    } else {
+        LOCAL_SUPPORTED_CAPS
+    }
+}
 
 /// Compute the mutually supported capability bitmask between local and peer.
 #[inline]
 pub const fn negotiate_capabilities(local: u32, peer: u32) -> u32 {
     local & peer
+}
+
+/// Negotiate the session AEAD [`CipherSuite`] from host and peer `ASULCAP1` bitmasks.
+///
+/// Returns [`CipherSuite::Aes128Gcm`] **only** when both `host_caps` and `peer_caps`
+/// advertise [`CAP_CIPHER_AES128_GCM`]. For all other combinations (including `0` /
+/// legacy peers that never send `ASULCAP1`), always falls back to
+/// [`CipherSuite::ChaCha20Poly1305`].
+#[inline]
+pub const fn negotiate_cipher_suite(host_caps: u32, peer_caps: u32) -> CipherSuite {
+    if (negotiate_capabilities(host_caps, peer_caps) & CAP_CIPHER_AES128_GCM) != 0 {
+        CipherSuite::Aes128Gcm
+    } else {
+        CipherSuite::ChaCha20Poly1305
+    }
+}
+
+/// Negotiate adaptive 2–4 subframe bundling (`bundle.rs`) from host and peer
+/// `ASULCAP1` bitmasks.
+///
+/// Returns `true` **only** when both `host_caps` and `peer_caps` advertise
+/// [`CAP_SUBFRAME_BUNDLE`]. Legacy peers advertising `0` always fall back to `false`.
+#[inline]
+pub const fn negotiate_subframe_bundle(host_caps: u32, peer_caps: u32) -> bool {
+    (negotiate_capabilities(host_caps, peer_caps) & CAP_SUBFRAME_BUNDLE) != 0
 }
 
 /// 48-Byte Wire Extension Capability Negotiation Packet (`ASULCAP1`).
@@ -463,14 +795,14 @@ impl CapabilityPacket {
 
     /// Decode an `ASULCAP1` frame without cryptographic verification.
     ///
-    /// Rejects wrong length, unknown magic, `cap_version == 0`, unknown `role_flags`
+    /// Rejects wrong length, unknown magic, unsupported `cap_version`, unknown `role_flags`
     /// bits (`> 0x03`), and non-zero `reserved` bytes.
     pub fn decode(buf: &[u8]) -> Option<Self> {
         if buf.len() != CAPABILITY_LEN || &buf[0..8] != CONTROL_MAGIC_CAPABILITY {
             return None;
         }
         let cap_version = buf[8];
-        if cap_version == 0 {
+        if cap_version != CAPABILITY_PROTOCOL_VERSION {
             return None;
         }
         let role_flags = buf[9];
@@ -2060,6 +2392,79 @@ mod tests {
     }
 
     #[test]
+    fn test_now_playing_packet_encrypted_confidentiality_and_auth() {
+        let key = SessionKey::from_pin("847291");
+        let wrong_key = SessionKey::from_pin("000000");
+        let pkt = NowPlayingPacket {
+            seq: 7,
+            is_playing: true,
+            title: "Midnight City — 音楽".to_string(),
+            artist: "M83".to_string(),
+        };
+
+        let wire = pkt.encode_verified(Some(&key));
+        assert_eq!(&wire[..8], NOW_PLAYING_MAGIC);
+        assert!(
+            !wire.windows(13).any(|w| w == b"Midnight City"),
+            "plaintext track title must never appear on the wire when PIN-encrypted"
+        );
+        assert!(
+            !wire.windows(3).any(|w| w == b"M83"),
+            "plaintext artist must never appear on the wire when PIN-encrypted"
+        );
+
+        let decoded = NowPlayingPacket::decode_verified(&wire, Some(&key)).expect("decrypt");
+        assert_eq!(decoded, pkt);
+
+        assert!(NowPlayingPacket::decode_verified(&wire, Some(&wrong_key)).is_none());
+        assert!(NowPlayingPacket::decode_verified(&wire, None).is_none());
+
+        let mut tampered_aad = wire.clone();
+        tampered_aad[11] ^= 0x01;
+        assert!(NowPlayingPacket::decode_verified(&tampered_aad, Some(&key)).is_none());
+
+        let mut tampered_ct = wire.clone();
+        let mid = NOW_PLAYING_HEADER_LEN + 14;
+        tampered_ct[mid] ^= 0xFF;
+        assert!(NowPlayingPacket::decode_verified(&tampered_ct, Some(&key)).is_none());
+
+        assert!(NowPlayingPacket::decode_verified(&wire[..wire.len() - 1], Some(&key)).is_none());
+
+        let open_wire = pkt.encode_verified(None);
+        assert_eq!(
+            NowPlayingPacket::decode_verified(&open_wire, None).expect("open decode"),
+            pkt
+        );
+        assert!(
+            NowPlayingPacket::decode_verified(&open_wire, Some(&key)).is_none(),
+            "client with PIN must reject unencrypted ASULMET1 downgrade"
+        );
+
+        let clear = NowPlayingPacket {
+            seq: 8,
+            is_playing: false,
+            title: String::new(),
+            artist: String::new(),
+        };
+        let clear_wire = clear.encode_verified(Some(&key));
+        assert_eq!(
+            NowPlayingPacket::decode_verified(&clear_wire, Some(&key)).expect("clear decode"),
+            clear
+        );
+
+        let long_unicode = NowPlayingPacket {
+            seq: 9,
+            is_playing: true,
+            title: "音".repeat(50),
+            artist: "a|b\nc\0d".to_string(),
+        };
+        let long_wire = long_unicode.encode_verified(Some(&key));
+        let long_dec = NowPlayingPacket::decode_verified(&long_wire, Some(&key)).expect("unicode");
+        assert!(long_dec.title.len() <= NOW_PLAYING_MAX_FIELD_BYTES);
+        assert_eq!(long_dec.artist, "a b c d");
+    }
+
+    #[test]
     fn test_host_state_packet_roundtrip_and_hmac_verification() {
         let pkt = HostStatePacket {
             stream_preset: StreamPreset::Gaming.as_u8(),
@@ -2234,7 +2639,10 @@ mod tests {
         assert_eq!(CAP_ASULVID1, 1 << 1);
         assert_eq!(CAP_SPAKE2, 1 << 2);
         assert_eq!(CAP_GOLOMB_RICE_LPC, 1 << 3);
-        assert_eq!(LOCAL_SUPPORTED_CAPS, CAP_EXT_NEGOTIATION);
+        assert_eq!(
+            LOCAL_SUPPORTED_CAPS,
+            CAP_EXT_NEGOTIATION | CAP_SUBFRAME_BUNDLE
+        );
 
         // Capability negotiation truth table
         assert_eq!(negotiate_capabilities(0, 0), 0);
@@ -2250,6 +2658,43 @@ mod tests {
             ),
             CAP_SPAKE2
         );
+        assert_eq!(CAP_CIPHER_AES128_GCM, 1 << 4);
+        assert_eq!(
+            negotiate_cipher_suite(0, 0),
+            CipherSuite::ChaCha20Poly1305
+        );
+        assert_eq!(
+            negotiate_cipher_suite(CAP_CIPHER_AES128_GCM, 0),
+            CipherSuite::ChaCha20Poly1305
+        );
+        assert_eq!(
+            negotiate_cipher_suite(0, CAP_CIPHER_AES128_GCM),
+            CipherSuite::ChaCha20Poly1305
+        );
+        assert_eq!(
+            negotiate_cipher_suite(CAP_EXT_NEGOTIATION, CAP_EXT_NEGOTIATION),
+            CipherSuite::ChaCha20Poly1305
+        );
+        assert_eq!(
+            negotiate_cipher_suite(
+                CAP_EXT_NEGOTIATION | CAP_CIPHER_AES128_GCM,
+                CAP_EXT_NEGOTIATION | CAP_CIPHER_AES128_GCM
+            ),
+            CipherSuite::Aes128Gcm
+        );
+        assert_eq!(CAP_SUBFRAME_BUNDLE, 1 << 5);
+        assert_ne!(local_supported_caps() & CAP_SUBFRAME_BUNDLE, 0);
+        assert!(!negotiate_subframe_bundle(0, 0));
+        assert!(!negotiate_subframe_bundle(CAP_SUBFRAME_BUNDLE, 0));
+        assert!(!negotiate_subframe_bundle(0, CAP_SUBFRAME_BUNDLE));
+        assert!(!negotiate_subframe_bundle(
+            CAP_EXT_NEGOTIATION,
+            CAP_EXT_NEGOTIATION
+        ));
+        assert!(negotiate_subframe_bundle(
+            CAP_EXT_NEGOTIATION | CAP_SUBFRAME_BUNDLE,
+            CAP_EXT_NEGOTIATION | CAP_SUBFRAME_BUNDLE
+        ));
 
         let key = SessionKey::from_pin("8421");
         let wrong_key = SessionKey::from_pin("0000");
@@ -2427,6 +2872,51 @@ mod tests {
             Err(WireError::PacketExceedsMtu)
         );
     }
+    #[test]
+    fn test_mic_config_packet_signed_and_unsigned_roundtrip() {
+        let key = SessionKey::from_pin("847291");
+        let wrong_key = SessionKey::from_pin("111111");
+        let pkt = MicConfigPacket {
+            pickup_mode: 2,
+            gate_threshold_db: -52,
+            rnnoise_enabled: true,
+            from_host: false,
+            config_seq: 7,
+            auth_tag: [0u8; AEAD_TAG_LEN],
+        };
+        let mut wire_bytes = [0u8; MIC_CONFIG_LEN];
+        pkt.encode_signed(Some(&key), &mut wire_bytes);
+        let decoded = MicConfigPacket::decode_verified(&wire_bytes, Some(&key))
+            .expect("valid signed mic config");
+        assert_eq!(decoded.pickup_mode, 2);
+        assert_eq!(decoded.gate_threshold_db, -52);
+        assert!(decoded.rnnoise_enabled);
+        assert!(!decoded.from_host);
+        assert_eq!(decoded.config_seq, 7);
+
+        // Wrong key, missing key, or tampered byte must reject
+        assert!(MicConfigPacket::decode_verified(&wire_bytes, Some(&wrong_key)).is_none());
+        assert!(MicConfigPacket::decode_verified(&wire_bytes, None).is_none());
+        let mut tampered = wire_bytes;
+        tampered[8] = 3;
+        assert!(MicConfigPacket::decode_verified(&tampered, Some(&key)).is_none());
+
+        // Unsigned round-trip + threshold clamping
+        let pkt_plain = MicConfigPacket {
+            pickup_mode: 1,
+            gate_threshold_db: -10, // clamped to -30
+            rnnoise_enabled: false,
+            from_host: true,
+            config_seq: 1,
+            auth_tag: [0u8; AEAD_TAG_LEN],
+        };
+        pkt_plain.encode_signed(None, &mut wire_bytes);
+        let plain_dec = MicConfigPacket::decode_verified(&wire_bytes, None)
+            .expect("valid unsigned mic config");
+        assert_eq!(plain_dec.gate_threshold_db, crate::sync_and_eq::MIC_GATE_THRESHOLD_MAX_DB);
+        assert!(plain_dec.from_host);
+        assert!(MicConfigPacket::decode_verified(&wire_bytes, Some(&key)).is_none());
+    }
 }
 
 #[cfg(kani)]
@@ -2567,4 +3057,157 @@ mod kani_proofs {
             assert_eq!(pkt.fec_n2_payload.len(), pkt.header.fec_n2_len as usize);
         }
     }
+
+    #[kani::proof]
+    fn kani_client_feedback_roundtrip_bijection() {
+        let pkt = ClientFeedbackPacket {
+            fec_rate_permille: kani::any(),
+            bluetooth_delay_ms: kani::any(),
+            client_volume: kani::any(),
+            requested_mode: kani::any(),
+            hardware_delay_ms: kani::any(),
+            feedback_seq: kani::any(),
+            true_loss_permille: kani::any(),
+            late_drop_permille: kani::any(),
+            jitter_p95_us: kani::any(),
+            owd_gradient_ms_x10: kani::any(),
+            echo_tx_timestamp_us: kani::any(),
+            auth_tag: kani::any(),
+        };
+        let mut buf = [0u8; CONTROL_FEEDBACK_LEN];
+        pkt.encode(&mut buf);
+        let decoded = ClientFeedbackPacket::decode(&buf).expect("valid feedback must decode");
+        assert_eq!(decoded, pkt);
+    }
+
+    #[kani::proof]
+    fn kani_client_feedback_decode_arbitrary_bytes_no_panic() {
+        let buf: [u8; 56] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let res = ClientFeedbackPacket::decode(&buf[..len]);
+        if len != CONTROL_FEEDBACK_LEN {
+            assert!(res.is_none());
+        }
+    }
+
+    #[kani::proof]
+    fn kani_host_state_roundtrip_bijection() {
+        let pkt = HostStatePacket {
+            stream_preset: kani::any(),
+            quality_profile: kani::any(),
+            gaming_lock: kani::any(),
+            state_seq: kani::any(),
+            auth_tag: kani::any(),
+        };
+        let mut buf = [0u8; HOST_STATE_LEN];
+        pkt.encode(&mut buf);
+        assert_eq!(buf[11], 0);
+        let decoded = HostStatePacket::decode(&buf).expect("valid host state must decode");
+        assert_eq!(decoded, pkt);
+    }
+
+    #[kani::proof]
+    fn kani_host_state_decode_arbitrary_bytes_no_panic() {
+        let buf: [u8; 40] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let res = HostStatePacket::decode(&buf[..len]);
+        if len != HOST_STATE_LEN {
+            assert!(res.is_none());
+        }
+    }
+
+    #[kani::proof]
+    #[kani::stub(WireHeader::compute_crc16, WireHeader::compute_crc16_lut)]
+    fn kani_wire_header_capability_ext_and_heartbeat_roundtrip() {
+        let mode_raw: u8 = kani::any();
+        let Some(mode) = CodecMode::from_u8(mode_raw) else {
+            return;
+        };
+        let subframe_count: u8 = kani::any();
+        let cap_ext: bool = kani::any();
+        let hdr = WireHeader {
+            mode,
+            subframe_count,
+            encrypted: false,
+            sequence: kani::any(),
+            tx_timestamp_us: kani::any(),
+            primary_len: 0,
+            fec_n1_len: 0,
+            fec_n2_len: 0,
+            host_volume: kani::any(),
+            stream_id: kani::any(),
+            header_crc16: 0,
+        };
+        let mut raw = [0u8; HEADER_LEN];
+        hdr.encode_with_capability_ext(cap_ext, &mut raw);
+        let res = WireHeader::decode_with_capability_ext(&raw);
+        let valid_sf = (subframe_count & 0x07) <= 4
+            && (mode == CodecMode::SilenceHeartbeat || (subframe_count & 0x07) != 0);
+        if valid_sf {
+            let (decoded, decoded_cap) = res.expect("valid header must decode");
+            assert_eq!(decoded_cap, cap_ext);
+            assert_eq!(decoded.mode, mode);
+            assert_eq!(decoded.subframe_count, subframe_count & 0x07);
+        } else {
+            assert_eq!(res.err(), Some(WireError::InvalidSubframeCount));
+        }
+    }
+
+    #[kani::proof]
+    fn kani_negotiate_cipher_suite_iff_both_set_aes_bit() {
+        let host_caps: u32 = kani::any();
+        let peer_caps: u32 = kani::any();
+        let suite = negotiate_cipher_suite(host_caps, peer_caps);
+        let both_have_aes = (host_caps & CAP_CIPHER_AES128_GCM) != 0
+            && (peer_caps & CAP_CIPHER_AES128_GCM) != 0;
+        if both_have_aes {
+            assert_eq!(suite, CipherSuite::Aes128Gcm);
+        } else {
+            assert_eq!(suite, CipherSuite::ChaCha20Poly1305);
+        }
+        // Legacy peers advertising 0 always fall back to ChaCha20-Poly1305.
+        assert_eq!(
+            negotiate_cipher_suite(host_caps, 0),
+            CipherSuite::ChaCha20Poly1305
+        );
+        assert_eq!(
+            negotiate_cipher_suite(0, peer_caps),
+            CipherSuite::ChaCha20Poly1305
+        );
+    }
+
+    #[kani::proof]
+    fn kani_fleet_cipher_intersection_downgrades_if_any_peer_lacks_bit() {
+        let host_caps: u32 = kani::any();
+        let peer1: u32 = kani::any();
+        let peer2: u32 = kani::any();
+        let peer3: u32 = kani::any();
+        let all_peers = peer1 & peer2 & peer3;
+        let suite = negotiate_cipher_suite(host_caps, all_peers);
+        let all_support = (host_caps & CAP_CIPHER_AES128_GCM) != 0
+            && (peer1 & CAP_CIPHER_AES128_GCM) != 0
+            && (peer2 & CAP_CIPHER_AES128_GCM) != 0
+            && (peer3 & CAP_CIPHER_AES128_GCM) != 0;
+        if all_support {
+            assert_eq!(suite, CipherSuite::Aes128Gcm);
+        } else {
+            assert_eq!(suite, CipherSuite::ChaCha20Poly1305);
+        }
+    }
+
+    #[kani::proof]
+    fn kani_negotiate_subframe_bundle_iff_both_set_bit() {
+        let host_caps: u32 = kani::any();
+        let peer_caps: u32 = kani::any();
+        let enabled = negotiate_subframe_bundle(host_caps, peer_caps);
+        let both_have_bit = (host_caps & CAP_SUBFRAME_BUNDLE) != 0
+            && (peer_caps & CAP_SUBFRAME_BUNDLE) != 0;
+        assert_eq!(enabled, both_have_bit);
+        // Legacy peers advertising 0 always fall back to unbundled.
+        assert!(!negotiate_subframe_bundle(host_caps, 0));
+        assert!(!negotiate_subframe_bundle(0, peer_caps));
+    }
+
 }

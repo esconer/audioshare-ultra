@@ -190,10 +190,16 @@ impl AudioShareApp {
         }
         self.update_check_in_flight = true;
         self.update_status = UpdateUiStatus::Checking;
+        if let Some(prev) = self.update_check_handle.take() {
+            if prev.is_finished() {
+                let _ = prev.join();
+            }
+        }
         let tx = self.bg_task_tx.clone();
         let ctx_clone = ctx.clone();
+        let cancel = Arc::clone(&self.shutdown_requested);
         let current_version = env!("CARGO_PKG_VERSION");
-        std::thread::spawn(move || {
+        self.update_check_handle = Some(std::thread::spawn(move || {
             struct PanicGuard {
                 tx: std::sync::mpsc::Sender<BgTaskResult>,
                 ctx: egui::Context,
@@ -215,7 +221,7 @@ impl AudioShareApp {
                 ctx: ctx_clone,
                 sent: false,
             };
-            let result = fetch_latest_manifest(current_version);
+            let result = fetch_latest_manifest(current_version, Some(&cancel));
             let checked_at_epoch_secs = now_epoch_secs();
             let _ = guard.tx.send(BgTaskResult::UpdateCheckDone {
                 result,
@@ -223,7 +229,7 @@ impl AudioShareApp {
             });
             guard.sent = true;
             guard.ctx.request_repaint();
-        });
+        }));
     }
 
     pub(crate) fn dispatch_update_install(
@@ -242,6 +248,8 @@ impl AudioShareApp {
             || self.phone_mic_task_in_flight
             || self.hotspot_task_in_flight
             || self.app_route_task_in_flight
+            || self.firewall_task_in_flight
+            || self.snapshot_export_in_flight
         {
             self.show_toast("Stop active stream before installing an update.");
             return;
@@ -384,9 +392,14 @@ impl AudioShareApp {
         self.app_route_task_in_flight = true;
         let session_gen = self.app_route_session_gen;
         self.app_route_status = format!("Routing {}…", app.name);
+        if let Some(prev) = self.app_route_task_handle.take() {
+            if prev.is_finished() {
+                let _ = prev.join();
+            }
+        }
         let tx = self.bg_task_tx.clone();
         let ctx_clone = ctx.clone();
-        std::thread::spawn(move || {
+        self.app_route_task_handle = Some(std::thread::spawn(move || {
             let app_id = app.id;
             let app_pid = app.pid;
             let result = route_single_app_to_audioshare(&app);
@@ -397,7 +410,18 @@ impl AudioShareApp {
                 result,
             });
             ctx_clone.request_repaint();
-        });
+        }));
+    }
+
+    /// Reclaim any pending or in-flight deferred Linux `AudioShare_Ultra`
+    /// null-sink module ID before the background `AppRestore` worker unloads it.
+    pub(crate) fn reclaim_pending_deferred_null_sink_module(&mut self) -> Option<String> {
+        self.pending_restore_deferred_module.take().or_else(|| {
+            self.in_flight_restore_deferred_module
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take())
+        })
     }
 
     pub(crate) fn dispatch_restore_all_apps(&mut self, ctx: Option<&egui::Context>) {
@@ -432,10 +456,15 @@ impl AudioShareApp {
         }
         self.app_route_task_in_flight = true;
         self.app_route_status = "Restoring full system audio…".into();
+        if let Some(prev) = self.app_route_task_handle.take() {
+            if prev.is_finished() {
+                let _ = prev.join();
+            }
+        }
         let shared_deferred = Arc::clone(&self.in_flight_restore_deferred_module);
         let tx = self.bg_task_tx.clone();
         let ctx_clone = ctx.cloned();
-        std::thread::spawn(move || {
+        self.app_route_task_handle = Some(std::thread::spawn(move || {
             let msg = restore_all_apps_to_default_sink();
             let mod_id = shared_deferred.lock().ok().and_then(|mut g| g.take());
             VirtualSpeakerAndRadioGuard::unload_detached_virtual_speaker_module(mod_id);
@@ -443,7 +472,7 @@ impl AudioShareApp {
             if let Some(c) = ctx_clone {
                 c.request_repaint();
             }
-        });
+        }));
     }
 }
 
@@ -451,14 +480,22 @@ impl AudioShareApp {
 /// when a background start or aborted restart completes on the UI thread.
 pub(crate) trait PhoneMicRuntimeTarget {
     fn set_rnnoise_enabled(&self, enabled: bool);
+    fn set_speaker_bleed_ducking(&self, enabled: bool);
     fn set_ptt_mode(&self, enabled: bool);
     fn set_ptt_active(&self, active: bool);
+    fn set_pickup_mode(&self, mode: audioshare_host_engine::virtual_mic::MicPickupMode);
+    fn set_gate_threshold_db(&self, db: i8);
+    fn set_input_gain_db(&self, db: i8);
     fn set_session_key(&self, key: Option<SessionKey>);
 }
 
 impl PhoneMicRuntimeTarget for PhoneMicReceiver {
     fn set_rnnoise_enabled(&self, enabled: bool) {
         PhoneMicReceiver::set_rnnoise_enabled(self, enabled);
+    }
+
+    fn set_speaker_bleed_ducking(&self, enabled: bool) {
+        PhoneMicReceiver::set_speaker_bleed_ducking(self, enabled);
     }
 
     fn set_ptt_mode(&self, enabled: bool) {
@@ -469,41 +506,72 @@ impl PhoneMicRuntimeTarget for PhoneMicReceiver {
         PhoneMicReceiver::set_ptt_active(self, active);
     }
 
+    fn set_pickup_mode(&self, mode: audioshare_host_engine::virtual_mic::MicPickupMode) {
+        PhoneMicReceiver::set_pickup_mode(self, mode);
+    }
+
+    fn set_gate_threshold_db(&self, db: i8) {
+        PhoneMicReceiver::set_gate_threshold_db(self, db);
+    }
+
+    fn set_input_gain_db(&self, db: i8) {
+        PhoneMicReceiver::set_input_gain_db(self, db);
+    }
+
     fn set_session_key(&self, key: Option<SessionKey>) {
         PhoneMicReceiver::set_session_key(self, key);
     }
 }
 
 impl AudioShareApp {
+    /// Returns the effective trimmed phone-mic PIN (`None` when encryption is
+    /// disabled or the PIN is blank/whitespace).
+    pub(crate) fn effective_phone_mic_pin(&self) -> Option<String> {
+        if self.enable_pin_encryption {
+            let trimmed = self.pairing_pin.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        None
+    }
+
     /// Computes the current effective phone-mic `SessionKey` matching
     /// `apply_pin_now()` (trimming whitespace and treating blank PINs as
     /// unencrypted).
     pub(crate) fn current_phone_mic_session_key(&self) -> Option<SessionKey> {
-        let pin = if self.enable_pin_encryption {
-            let trimmed = self.pairing_pin.trim();
-            if !trimmed.is_empty() {
-                Some(trimmed)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        pin.map(|p| {
-            let mut derived = SessionKey::from_pin(p);
+        self.effective_phone_mic_pin().map(|p| {
+            let mut derived = SessionKey::from_pin(&p);
             // Fresh nonce salt so a live re-apply never reuses a keystream.
             derived.rotate_session_salt();
             derived
         })
     }
 
-    /// Re-applies the latest UI DSP and PIN/session-key state to a
-    /// `PhoneMicReceiver` returned from a background worker.
-    pub(crate) fn sync_phone_mic_runtime_state(&self, rx: &impl PhoneMicRuntimeTarget) {
+    /// Re-applies the latest UI DSP controls (and optionally the PIN/session
+    /// key when it changed while a background start/restart was in flight).
+    pub(crate) fn sync_phone_mic_runtime_state_if_needed(
+        &self,
+        rx: &impl PhoneMicRuntimeTarget,
+        skip_session_key: bool,
+    ) {
         rx.set_rnnoise_enabled(self.phone_rx_rnnoise);
+        rx.set_speaker_bleed_ducking(self.phone_rx_speaker_bleed_ducking);
         rx.set_ptt_mode(self.phone_rx_ptt_mode);
         rx.set_ptt_active(self.phone_rx_ptt_active);
-        rx.set_session_key(self.current_phone_mic_session_key());
+        rx.set_pickup_mode(self.phone_rx_pickup_mode);
+        rx.set_gate_threshold_db(self.phone_rx_gate_threshold_db);
+        rx.set_input_gain_db(self.phone_rx_input_gain_db);
+        if !skip_session_key {
+            rx.set_session_key(self.current_phone_mic_session_key());
+        }
+    }
+
+    /// Re-applies the latest UI DSP and PIN/session-key state unconditionally
+    /// to a `PhoneMicReceiver` returned from a background worker.
+    #[cfg(test)]
+    pub(crate) fn sync_phone_mic_runtime_state(&self, rx: &impl PhoneMicRuntimeTarget) {
+        self.sync_phone_mic_runtime_state_if_needed(rx, false);
     }
 
     pub(crate) fn dispatch_phone_mic_start(
@@ -531,17 +599,23 @@ impl AudioShareApp {
         } else {
             "Starting Phone Receiver (UDP/USB 65532)…".into()
         };
-        let phone_pin = if self.enable_pin_encryption && !self.pairing_pin.trim().is_empty() {
-            Some(self.pairing_pin.trim().to_string())
-        } else {
-            None
-        };
+        let phone_pin = self.effective_phone_mic_pin();
+        self.phone_mic_started_pin = Some(phone_pin.clone());
         let rnnoise = self.phone_rx_rnnoise;
+        let speaker_bleed_ducking = self.phone_rx_speaker_bleed_ducking;
         let ptt_mode = self.phone_rx_ptt_mode;
+        let pickup_mode = self.phone_rx_pickup_mode;
+        let gate_threshold_db = self.phone_rx_gate_threshold_db;
+        let input_gain_db = self.phone_rx_input_gain_db;
         let tx = self.bg_task_tx.clone();
         let ctx_clone = ctx.clone();
         let shutdown = Arc::clone(&self.shutdown_requested);
-        std::thread::spawn(move || {
+        if let Some(prev) = self.phone_mic_task_handle.take() {
+            if prev.is_finished() {
+                let _ = prev.join();
+            }
+        }
+        self.phone_mic_task_handle = Some(std::thread::spawn(move || {
             #[cfg(target_os = "windows")]
             if requested_mode == PhoneRxRoutingMode::VirtualMicForCalls {
                 if let Some(existing) = prev_receiver {
@@ -591,7 +665,11 @@ impl AudioShareApp {
                 // before sending `rx` to the UI thread so audio cannot leak
                 // un-gated or unfiltered during the inter-frame handoff window.
                 rx.set_rnnoise_enabled(rnnoise);
+                rx.set_speaker_bleed_ducking(speaker_bleed_ducking);
                 rx.set_ptt_mode(ptt_mode);
+                rx.set_pickup_mode(pickup_mode);
+                rx.set_gate_threshold_db(gate_threshold_db);
+                rx.set_input_gain_db(input_gain_db);
             }
             if shutdown.load(Ordering::Acquire) {
                 if let Ok(mut rx) = result {
@@ -609,7 +687,7 @@ impl AudioShareApp {
                 rx.stop();
             }
             ctx_clone.request_repaint();
-        });
+        }));
     }
 
     pub(crate) fn dispatch_phone_mic_stop(&mut self, ctx: &egui::Context) {
@@ -620,16 +698,22 @@ impl AudioShareApp {
             return;
         };
         self.phone_mic_task_in_flight = true;
+        self.phone_mic_started_pin = None;
         self.measured_sonar_ms = None;
         self.measured_sonar_at = None;
         self.phone_rx_status = "Stopping Phone Receiver…".into();
         let tx = self.bg_task_tx.clone();
         let ctx_clone = ctx.clone();
-        std::thread::spawn(move || {
+        if let Some(prev) = self.phone_mic_task_handle.take() {
+            if prev.is_finished() {
+                let _ = prev.join();
+            }
+        }
+        self.phone_mic_task_handle = Some(std::thread::spawn(move || {
             rx.stop();
             let _ = tx.send(BgTaskResult::PhoneMicStop);
             ctx_clone.request_repaint();
-        });
+        }));
     }
 
     /// Apply a single completed background task result to app state. Returns
@@ -641,6 +725,9 @@ impl AudioShareApp {
                 self.firewall_task_in_flight = false;
                 #[cfg(target_os = "windows")]
                 {
+                    if firewall_ok {
+                        self.firewall_banner_dismissed = false;
+                    }
                     self.windows_firewall_ok = firewall_ok;
                 }
                 #[cfg(not(target_os = "windows"))]
@@ -652,6 +739,9 @@ impl AudioShareApp {
                 self.firewall_probe_in_flight = false;
                 #[cfg(target_os = "windows")]
                 {
+                    if firewall_ok {
+                        self.firewall_banner_dismissed = false;
+                    }
                     self.windows_firewall_ok = firewall_ok;
                 }
                 #[cfg(not(target_os = "windows"))]
@@ -761,6 +851,7 @@ impl AudioShareApp {
                 result,
             } => {
                 self.phone_mic_task_in_flight = false;
+                let dispatched_pin = self.phone_mic_started_pin.take();
                 if self.shutdown_requested.load(Ordering::Acquire) || self.update_blocks_new_starts()
                 {
                     if let Ok(mut rx) = result {
@@ -770,12 +861,16 @@ impl AudioShareApp {
                 }
                 match result {
                     Ok(rx) => {
-                        self.sync_phone_mic_runtime_state(&rx);
+                        let pin_unchanged = dispatched_pin
+                            .as_ref()
+                            .is_some_and(|p| p == &self.effective_phone_mic_pin());
+                        self.sync_phone_mic_runtime_state_if_needed(&rx, pin_unchanged);
                         self.phone_rx_mode = requested_mode;
                         self.phone_rx_status = format_phone_mic_listening_status(
                             requested_mode,
                             &rx.output_device_name,
                         );
+                        self.phone_rx_last_remote_cfg_gen = 0;
                         if let Some(mut old) = self.phone_mic_receiver.replace(rx) {
                             old.stop();
                         }
@@ -791,7 +886,9 @@ impl AudioShareApp {
             }
             BgTaskResult::PhoneMicStop => {
                 self.phone_mic_task_in_flight = false;
+                self.phone_mic_started_pin = None;
                 self.phone_rx_ptt_active = false;
+                self.phone_rx_last_remote_cfg_gen = 0;
                 self.phone_ppm.reset();
                 self.phone_rx_status = "Phone receiver stopped.".into();
                 false
@@ -802,15 +899,20 @@ impl AudioShareApp {
                 msg,
             } => {
                 self.phone_mic_task_in_flight = false;
+                let dispatched_pin = self.phone_mic_started_pin.take();
                 if self.shutdown_requested.load(Ordering::Acquire) || self.update_blocks_new_starts()
                 {
                     receiver.stop();
                     return false;
                 }
-                self.sync_phone_mic_runtime_state(&receiver);
+                let pin_unchanged = dispatched_pin
+                    .as_ref()
+                    .is_some_and(|p| p == &self.effective_phone_mic_pin());
+                self.sync_phone_mic_runtime_state_if_needed(&receiver, pin_unchanged);
                 self.phone_rx_mode = fallback_mode;
                 self.phone_rx_status = format!("Error: {}", msg);
                 self.show_toast(msg);
+                self.phone_rx_last_remote_cfg_gen = 0;
                 if let Some(mut old) = self.phone_mic_receiver.replace(receiver) {
                     old.stop();
                 }
@@ -957,11 +1059,19 @@ impl AudioShareApp {
         self.vbcable_scan_in_flight = false;
         self.update_check_in_flight = false;
         self.update_install_in_flight = false;
+        if let Some(handle) = self.update_check_handle.take() {
+            let _ = handle.join();
+        }
         if let Some(handle) = self.update_install_handle.take() {
             let _ = handle.join();
         }
         self.tray.shutdown();
 
+        self.reset_cinema_lipsync_output();
+        if let Some(mut bridge) = self.vlc_bridge.take() {
+            bridge.shutdown_blocking();
+        }
+        self.lipsync_server = None;
         if self.lipsync_tracker.needs_shutdown_reset() {
             // Synchronous reset: a detached thread would be killed by process
             // exit and leave the system speaker with a stale +Nms offset, even
@@ -976,6 +1086,9 @@ impl AudioShareApp {
         if let Some(mut host) = self.host_engine.take() {
             host.stop();
         }
+        if let Some(handle) = self.app_route_task_handle.take() {
+            let _ = handle.join();
+        }
         if restore_apps {
             let _ = restore_all_apps_to_default_sink();
             self.selected_app_idx = None;
@@ -986,6 +1099,9 @@ impl AudioShareApp {
         self.disconnect_client();
         if let Some(mut mic) = self.phone_mic_receiver.take() {
             mic.stop();
+        }
+        if let Some(handle) = self.phone_mic_task_handle.take() {
+            let _ = handle.join();
         }
         // Clean up any PhoneMicReceiver that finished starting right before shutdown.
         while let Ok(res) = self.bg_task_rx.try_recv() {

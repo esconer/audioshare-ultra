@@ -594,6 +594,35 @@ fn test_usb_subnet_cache_matches_cached_prefix_without_blocking() {
 }
 
 #[test]
+fn test_classify_usb_transport_matches_is_usb_subnet_ip() {
+    let loopback_v4: IpAddr = "127.0.0.1".parse().unwrap();
+    let loopback_v6: IpAddr = "::1".parse().unwrap();
+    let legacy_rndis: IpAddr = "192.168.42.7".parse().unwrap();
+    let softap: IpAddr = "192.168.137.7".parse().unwrap();
+    let testnet: IpAddr = "203.0.113.7".parse().unwrap();
+    let ipv6_global: IpAddr = "2001:db8::1".parse().unwrap();
+
+    assert_eq!(classify_usb_transport(loopback_v4), UsbTransportKind::AdbTunnel);
+    assert_eq!(classify_usb_transport(loopback_v6), UsbTransportKind::AdbTunnel);
+    assert_eq!(classify_usb_transport(legacy_rndis), UsbTransportKind::TetherUdp);
+    assert_eq!(classify_usb_transport(softap), UsbTransportKind::None);
+    assert_eq!(classify_usb_transport(testnet), UsbTransportKind::None);
+    assert_eq!(classify_usb_transport(ipv6_global), UsbTransportKind::None);
+
+    for ip in [loopback_v4, loopback_v6, legacy_rndis, softap, testnet, ipv6_global] {
+        assert_eq!(
+            is_usb_subnet_ip(ip),
+            classify_usb_transport(ip) != UsbTransportKind::None
+        );
+    }
+
+    assert_eq!(classify_usb_transport_from_flags(false, false), UsbTransportKind::None);
+    assert_eq!(classify_usb_transport_from_flags(true, false), UsbTransportKind::AdbTunnel);
+    assert_eq!(classify_usb_transport_from_flags(true, true), UsbTransportKind::AdbTunnel);
+    assert_eq!(classify_usb_transport_from_flags(false, true), UsbTransportKind::TetherUdp);
+}
+
+#[test]
 fn test_datagram_plan_splits_bundles_to_preserve_fec() {
     // Worst-case two 24-bit subframes = 2 * (2-byte length + 722 bytes).
     let worst_two = 2 * (2 + MAX_LOSSLESS_PCM24_BYTES);
@@ -2973,7 +3002,7 @@ fn test_smart_auto_probe_gate_fast_collapse_suppresses_pair_fec_and_bt_guard() {
     assert!(!gate.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, base));
     assert!(!gate.should_suppress_pair_fec());
 
-    // BT earbuds switching within < 2 s has worst_loss_permille <= 45 and
+    // BT earbuds switching within < 25 s has worst_loss_permille <= 45 and
     // MUST NOT trigger fast-collapse pair_fec suppression or lockout.
     assert!(!gate.observe_tx_mode(
         CodecMode::OpusRld,
@@ -2983,7 +3012,7 @@ fn test_smart_auto_probe_gate_fast_collapse_suppresses_pair_fec_and_bt_guard() {
     assert!(!gate.should_suppress_pair_fec());
     assert_eq!(gate.fast_collapses, 0);
 
-    // Re-enter Lossless and collapse within < 2 s due to real loss (> 45‰):
+    // Re-enter Lossless and collapse within < 25 s due to real loss (> 45‰):
     // suppresses opportunistic `pair_fec` without yet engaging 300 s lockout.
     let t1 = base + Duration::from_secs(20);
     assert!(!gate.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, t1));
@@ -2996,25 +3025,64 @@ fn test_smart_auto_probe_gate_fast_collapse_suppresses_pair_fec_and_bt_guard() {
     assert_eq!(gate.fast_collapses, 1);
     assert!(gate.lockout_until.is_none());
 
-    // Holding Lossless cleanly >= 15 s resets `fast_collapses` and restores `pair_fec`.
+    // Holding Lossless cleanly >= 60 s resets `fast_collapses` and restores `pair_fec`.
     let t2 = base + Duration::from_secs(60);
     assert!(!gate.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, t2));
     assert!(gate.should_suppress_pair_fec());
     assert!(!gate.observe_tx_mode(
         CodecMode::StudioLosslessLpc,
         0,
-        t2 + Duration::from_secs(15),
+        t2 + Duration::from_secs(60),
     ));
     assert_eq!(gate.fast_collapses, 0);
     assert!(!gate.should_suppress_pair_fec());
 }
 
 #[test]
-fn test_smart_auto_probe_gate_catches_4s_collapse_and_preserves_count_under_15s() {
+fn test_smart_auto_probe_gate_dtx_silence_pauses_dwell_since() {
+    let base = Instant::now();
+    let mut governor = LossGovernor::new(base);
+    let mut gate = SmartAutoProbeGate::new();
+
+    // Put governor in compressed Opus state (`> 45‰`, `<= 120‰`) with hold expired
+    // so dwell_since is armed.
+    governor.update(80, base);
+    let t_dwell_start = base + Duration::from_secs(13);
+    governor.update(0, t_dwell_start);
+    assert!(governor.value > SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE);
+    assert!(!gate.observe_tx_mode(CodecMode::OpusRld, governor.value, t_dwell_start));
+    let (floor, _) = gate.release_floor(0, &governor, t_dwell_start);
+    assert_eq!(floor, SMART_AUTO_PROBE_HOLD_FLOOR_PERMILLE);
+    assert_eq!(gate.dwell_since, Some(t_dwell_start));
+
+    // >= 30 s of DTX silence must shift dwell_since forward so it does NOT unlock
+    // Lossless on the first active tick after resume.
+    let t_dtx_1 = t_dwell_start + Duration::from_secs(15);
+    let t_dtx_2 = t_dtx_1 + Duration::from_secs(20);
+    gate.observe_dtx_silence(t_dtx_1);
+    gate.observe_dtx_silence(t_dtx_2);
+    assert_eq!(gate.dwell_since, Some(t_dtx_2));
+
+    // Rollback timestamp must be ignored.
+    gate.observe_dtx_silence(t_dwell_start);
+    assert_eq!(gate.dwell_since, Some(t_dtx_2));
+
+    let t_resume = t_dtx_2 + Duration::from_secs(1);
+    let (floor_after_resume, _) = gate.release_floor(0, &governor, t_resume);
+    assert_eq!(floor_after_resume, SMART_AUTO_PROBE_HOLD_FLOOR_PERMILLE);
+
+    // After full 15 s of *active* clean dwell post-resume, Lossless unlocks.
+    let t_unlocked = t_dtx_2 + Duration::from_secs(15);
+    let (floor_unlocked, _) = gate.release_floor(0, &governor, t_unlocked);
+    assert_eq!(floor_unlocked, 0);
+}
+
+#[test]
+fn test_smart_auto_probe_gate_catches_fast_collapse_and_preserves_count_under_60s() {
     let base = Instant::now();
     let mut gate = SmartAutoProbeGate::new();
 
-    // Collapse #1 at 4.0 s (< 5 s fast window) increments fast_collapses to 1.
+    // Collapse #1 at 4.0 s (< 25 s fast window) increments fast_collapses to 1.
     assert!(!gate.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, base));
     assert!(!gate.observe_tx_mode(
         CodecMode::OpusRld,
@@ -3023,18 +3091,18 @@ fn test_smart_auto_probe_gate_catches_4s_collapse_and_preserves_count_under_15s(
     ));
     assert_eq!(gate.fast_collapses, 1);
 
-    // A 10 s stint (< 15 s reset threshold) that still collapses must NOT wipe fast_collapses.
+    // A 30 s stint (>= 25 s fast window, < 60 s reset threshold) that still collapses must NOT wipe fast_collapses.
     let t2 = base + Duration::from_secs(30);
     assert!(!gate.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, t2));
     assert!(!gate.observe_tx_mode(
         CodecMode::OpusRld,
         80,
-        t2 + Duration::from_secs(10),
+        t2 + Duration::from_secs(30),
     ));
     assert_eq!(gate.fast_collapses, 1);
 
-    // Next fast collapse (< 5 s) engages the 300 s Lossless lockout.
-    let t3 = base + Duration::from_secs(60);
+    // Next fast collapse (< 25 s) engages the 300 s Lossless lockout.
+    let t3 = base + Duration::from_secs(80);
     assert!(!gate.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, t3));
     assert!(gate.observe_tx_mode(
         CodecMode::OpusRld,
@@ -3050,7 +3118,7 @@ fn test_smart_auto_probe_gate_two_fast_collapses_engage_300s_lockout() {
     let mut governor = LossGovernor::new(base);
     let mut gate = SmartAutoProbeGate::new();
 
-    // Collapse #1 (< 2 s).
+    // Collapse #1 (< 25 s).
     assert!(!gate.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, base));
     let t_c1 = base + Duration::from_secs(1);
     update_smart_auto_governor(
@@ -3065,9 +3133,9 @@ fn test_smart_auto_probe_gate_two_fast_collapses_engage_300s_lockout() {
     assert_eq!(gate.fast_collapses, 1);
     assert!(gate.lockout_until.is_none());
 
-    // Wait 12 s hold + 15 s dwell -> re-enter Lossless.
-    let t_reenter = t_c1 + Duration::from_secs(28);
-    for step in 1..=28 {
+    // Wait 12 s hold + 30 s progressive backoff dwell -> re-enter Lossless.
+    let t_reenter = t_c1 + Duration::from_secs(43);
+    for step in 1..=43 {
         update_smart_auto_governor(
             0,
             QualityProfile::SmartAuto,
@@ -3080,7 +3148,7 @@ fn test_smart_auto_probe_gate_two_fast_collapses_engage_300s_lockout() {
     assert!(governor.value <= SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE);
     assert!(!gate.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, t_reenter));
 
-    // Collapse #2 (< 2 s): engages 300 s Lossless lockout!
+    // Collapse #2 (< 25 s): engages 300 s Lossless lockout!
     let t_c2 = t_reenter + Duration::from_millis(1500);
     update_smart_auto_governor(
         75,
@@ -3860,7 +3928,9 @@ fn test_stream_preset_feedback_updates_profile_and_gaming_lock() {
     );
     assert!(!engine.telemetry.client_gaming_lock.load(Ordering::Relaxed));
 
-    // Legacy 41 / 40 gaming lock toggles remain backward compatible without changing profile.
+    // Legacy 41 / 40 gaming lock toggles remain backward compatible without changing profile
+    // once the post-preset suppression window has elapsed.
+    std::thread::sleep(LEGACY_GAMING_LOCK_SUPPRESS_WINDOW + Duration::from_millis(80));
     send_mode(41, &mut seq);
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline
@@ -3869,11 +3939,13 @@ fn test_stream_preset_feedback_updates_profile_and_gaming_lock() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(engine.telemetry.client_gaming_lock.load(Ordering::Relaxed));
+    assert!(engine.telemetry.host_gaming_lock.load(Ordering::Relaxed));
     assert_eq!(
         engine.telemetry.quality_profile.load(Ordering::Relaxed),
         QualityProfile::SmartAuto as u8
     );
 
+    std::thread::sleep(LEGACY_GAMING_LOCK_SUPPRESS_WINDOW + Duration::from_millis(80));
     send_mode(40, &mut seq);
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline
@@ -4058,6 +4130,10 @@ fn test_host01_stale_periodic_40_41_does_not_revert_asulhst3_state() {
     assert!(
         !engine.telemetry.host_gaming_lock.load(Ordering::Relaxed),
         "stale in-flight 41 must not re-enable host_gaming_lock during suppression window"
+    );
+    assert!(
+        !engine.telemetry.client_gaming_lock.load(Ordering::Relaxed),
+        "stale in-flight 41 must not re-enable client_gaming_lock during suppression window"
     );
     engine.stop();
 }
@@ -5036,6 +5112,11 @@ fn test_p3_sync_targets_and_telemetry_fused_parity_all_client_combinations() {
 
         // Reference multi-pass computation.
         let ref_tel = HostTelemetry::default();
+        if map.values().any(|c| !c.muted) {
+            ref_tel
+                .max_client_downstream_delay_ms
+                .store(99, Ordering::Relaxed);
+        }
         HostEngine::refresh_client_delay_telemetry(map, &ref_tel);
         HostEngine::refresh_gaming_lock_telemetry(map, &ref_tel);
         let mut ref_targets: Vec<SocketAddr> =
@@ -5072,25 +5153,69 @@ fn test_p3_sync_targets_and_telemetry_fused_parity_all_client_combinations() {
             ref_tel.max_client_downstream_delay_ms.load(Ordering::Relaxed),
             "{label}: max_client_downstream_delay_ms mismatch"
         );
+        let fresh_unmuted: Vec<&ConnectedClient> = map
+            .values()
+            .filter(|c| !c.muted && now.saturating_duration_since(c.last_seen) < Duration::from_secs(3))
+            .collect();
+        let ref_fresh_true_loss = fresh_unmuted
+            .iter()
+            .map(|c| c.true_loss_permille)
+            .max()
+            .unwrap_or(0);
+        let ref_fresh_late_drop = fresh_unmuted
+            .iter()
+            .map(|c| c.late_drop_permille)
+            .max()
+            .unwrap_or(0);
+        let ref_fresh_jitter_p95 = fresh_unmuted
+            .iter()
+            .map(|c| c.jitter_p95_us)
+            .max()
+            .unwrap_or(0);
+        let ref_fresh_owd_grad = fresh_unmuted
+            .iter()
+            .map(|c| c.owd_gradient_ms_x10)
+            .max()
+            .unwrap_or(0);
         assert_eq!(
             fused_tel.max_client_true_loss_permille.load(Ordering::Relaxed),
-            ref_tel.max_client_true_loss_permille.load(Ordering::Relaxed),
+            ref_fresh_true_loss,
             "{label}: max_client_true_loss_permille mismatch"
         );
         assert_eq!(
+            ref_tel.max_client_true_loss_permille.load(Ordering::Relaxed),
+            ref_fresh_true_loss,
+            "{label}: refresh_client_delay_telemetry stale true_loss mismatch"
+        );
+        assert_eq!(
             fused_tel.max_client_late_drop_permille.load(Ordering::Relaxed),
-            ref_tel.max_client_late_drop_permille.load(Ordering::Relaxed),
+            ref_fresh_late_drop,
             "{label}: max_client_late_drop_permille mismatch"
         );
         assert_eq!(
+            ref_tel.max_client_late_drop_permille.load(Ordering::Relaxed),
+            ref_fresh_late_drop,
+            "{label}: refresh_client_delay_telemetry stale late_drop mismatch"
+        );
+        assert_eq!(
             fused_tel.max_client_jitter_p95_us.load(Ordering::Relaxed),
-            ref_tel.max_client_jitter_p95_us.load(Ordering::Relaxed),
+            ref_fresh_jitter_p95,
             "{label}: max_client_jitter_p95_us mismatch"
         );
         assert_eq!(
+            ref_tel.max_client_jitter_p95_us.load(Ordering::Relaxed),
+            ref_fresh_jitter_p95,
+            "{label}: refresh_client_delay_telemetry stale jitter mismatch"
+        );
+        assert_eq!(
             fused_tel.max_client_owd_gradient_ms_x10.load(Ordering::Relaxed),
-            ref_tel.max_client_owd_gradient_ms_x10.load(Ordering::Relaxed),
+            ref_fresh_owd_grad,
             "{label}: max_client_owd_gradient_ms_x10 mismatch"
+        );
+        assert_eq!(
+            ref_tel.max_client_owd_gradient_ms_x10.load(Ordering::Relaxed),
+            ref_fresh_owd_grad,
+            "{label}: refresh_client_delay_telemetry stale owd_gradient mismatch"
         );
         assert_eq!(
             fused_tel.client_gaming_lock.load(Ordering::Relaxed),
@@ -5125,6 +5250,26 @@ fn test_p3_sync_targets_and_telemetry_fused_parity_all_client_combinations() {
         );
         assert_eq!(none_worst, 0, "{label}: None now_for_loss must return 0");
         assert_eq!(none_all_usb, ref_all_usb, "{label}: None all_usb mismatch");
+        assert_eq!(
+            none_tel.max_client_true_loss_permille.load(Ordering::Relaxed),
+            ref_fresh_true_loss,
+            "{label}: None now_for_loss stale true_loss mismatch"
+        );
+        assert_eq!(
+            none_tel.max_client_late_drop_permille.load(Ordering::Relaxed),
+            ref_fresh_late_drop,
+            "{label}: None now_for_loss stale late_drop mismatch"
+        );
+        assert_eq!(
+            none_tel.max_client_jitter_p95_us.load(Ordering::Relaxed),
+            ref_fresh_jitter_p95,
+            "{label}: None now_for_loss stale jitter mismatch"
+        );
+        assert_eq!(
+            none_tel.max_client_owd_gradient_ms_x10.load(Ordering::Relaxed),
+            ref_fresh_owd_grad,
+            "{label}: None now_for_loss stale owd_gradient mismatch"
+        );
     };
 
     // 1. Empty map
@@ -5842,7 +5987,7 @@ fn test_p10_authenticated_bye_authorized_for_encrypted_non_loopback_peer() {
 #[test]
 fn t01_host_apply_capability_probe_admitted_only_and_auth() {
     use audioshare_protocol::wire::{
-        CapabilityPacket, CAPABILITY_LEN, CAP_ASULVID1, CAP_EXT_NEGOTIATION, LOCAL_SUPPORTED_CAPS,
+        CapabilityPacket, CAPABILITY_LEN, CAP_ASULVID1, CAP_EXT_NEGOTIATION,
     };
 
     let key = SessionKey::from_pin("6123");
@@ -5888,8 +6033,11 @@ fn t01_host_apply_capability_probe_admitted_only_and_auth() {
     let negotiated = apply_capability_probe(&probe_buf, admitted, Some(&key), &mut map)
         .expect("valid probe should succeed")
         .expect("admitted client should match");
-    assert_eq!(negotiated, LOCAL_SUPPORTED_CAPS);
-    assert_eq!(map.get(&admitted).unwrap().negotiated_caps, LOCAL_SUPPORTED_CAPS);
+    assert_eq!(negotiated, CAP_EXT_NEGOTIATION);
+    assert_eq!(
+        map.get(&admitted).unwrap().negotiated_caps,
+        CAP_EXT_NEGOTIATION
+    );
 
     // Unsigned probe rejected when PIN is set.
     let mut unsigned_buf = [0u8; CAPABILITY_LEN];
@@ -6085,7 +6233,11 @@ fn test_web_listener_tcp_loopback_http_ws_and_pcm16_frame() {
     let mut header_buf = Vec::new();
     let mut byte = [0u8; 1];
     while !header_buf.windows(4).any(|w| w == b"\r\n\r\n") {
-        let n = ws.read(&mut byte).expect("read ws handshake");
+        let n = match ws.read(&mut byte) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => panic!("read ws handshake: {e}"),
+        };
         assert!(n > 0, "unexpected EOF in ws handshake");
         header_buf.push(byte[0]);
     }
@@ -6133,56 +6285,1067 @@ fn test_web_listener_tcp_loopback_http_ws_and_pcm16_frame() {
 }
 
 #[test]
-fn test_beacon_payload_aura_rgb_respects_255_byte_cap() {
+fn test_beacon_payload_never_leaks_plaintext_now_playing() {
     use crate::discovery_and_os::{beacon_payload_with_metadata, MAX_BEACON_PAYLOAD_BYTES};
     use crate::media_metadata::NowPlayingMetadata;
 
-    let short_meta = NowPlayingMetadata::sanitized("Midnight", "M83", true)
-        .with_aura_rgb(Some([0x14, 0xC8, 0xDC]));
-    let short_beacon = beacon_payload_with_metadata(
+    let meta = NowPlayingMetadata::sanitized("Secret Track", "Private Artist", true);
+    let beacon = beacon_payload_with_metadata(
         "Studio-PC",
         65530,
         true,
         Some("AA:BB:CC:11:22:33"),
-        Some(&short_meta),
+        Some(&meta),
     );
-    assert!(short_beacon.len() <= MAX_BEACON_PAYLOAD_BYTES);
-    assert!(short_beacon.contains("|np_rgb=14C8DC"), "beacon={short_beacon}");
-    let body = short_beacon
-        .split_once('|')
-        .map(|(_, rest)| rest)
-        .unwrap_or(&short_beacon);
-    let _ = body;
-    // Strip leading protocol prefix (e.g. "AUDIOSHARE_ULTRA_HOST|") before parsing.
-    let parsed = NowPlayingMetadata::from_beacon_fields(
-        short_beacon
-            .split_once(':')
-            .map(|(_, r)| r)
-            .unwrap_or(&short_beacon),
-    )
-    .expect("parse aura_rgb from beacon");
-    assert_eq!(parsed.aura_rgb, Some([0x14, 0xC8, 0xDC]));
+    assert!(beacon.len() <= MAX_BEACON_PAYLOAD_BYTES);
+    assert!(!beacon.contains("Secret Track"));
+    assert!(!beacon.contains("Private Artist"));
+    assert!(!beacon.contains("np_state="));
+    assert!(!beacon.contains("np_rgb="));
+    assert_eq!(beacon, "ASULTRA_BEACON|Studio-PC|65530|1|mac=AA:BB:CC:11:22:33");
+}
 
-    // Very long metadata must NEVER exceed 255 bytes even with aura_rgb present.
-    let long_meta = NowPlayingMetadata::sanitized(
-        &"A".repeat(80),
-        &"B".repeat(80),
-        true,
-    )
-    .with_aura_rgb(Some([0xFF, 0x80, 0x00]));
-    let long_beacon = beacon_payload_with_metadata(
-        "VeryLongWorkstationHostname",
-        65530,
-        true,
-        Some("AA:BB:CC:DD:EE:FF"),
-        Some(&long_meta),
+#[test]
+fn w4_01_aes128_gcm_capability_negotiation_and_mixed_fleet_fallback() {
+    use audioshare_protocol::crypto::{platform_has_hw_aes, CipherSuite};
+    use audioshare_protocol::wire::{
+        local_supported_caps, CapabilityPacket, CAPABILITY_LEN, CAP_CIPHER_AES128_GCM,
+        CAP_EXT_NEGOTIATION,
+    };
+
+    let peer_aes_a: SocketAddr = "127.0.0.1:42001".parse().unwrap();
+    let peer_aes_b: SocketAddr = "127.0.0.1:42002".parse().unwrap();
+    let peer_legacy: SocketAddr = "127.0.0.1:42003".parse().unwrap();
+    let peer_untracked: SocketAddr = "127.0.0.1:42099".parse().unwrap();
+
+    let make_peer = |addr: SocketAddr, negotiated_caps: u32| ConnectedClient {
+        addr,
+        last_seen: Instant::now(),
+        is_usb: false,
+        muted: false,
+        fec_rate_permille: 0,
+        true_loss_permille: 0,
+        late_drop_permille: 0,
+        jitter_p95_us: 0,
+        owd_gradient_ms_x10: 0,
+        bluetooth_delay_ms: 0,
+        hardware_delay_ms: 0,
+        client_volume: 100,
+        gaming_lock: false,
+        feedback_window: FeedbackReplayWindow::default(),
+        consecutive_send_errors: 0,
+        negotiated_caps,
+    };
+
+    let aes_caps = CAP_EXT_NEGOTIATION | CAP_CIPHER_AES128_GCM;
+    let mut map = HashMap::new();
+    map.insert(peer_aes_a, make_peer(peer_aes_a, 0));
+    map.insert(peer_aes_b, make_peer(peer_aes_b, aes_caps));
+    map.insert(peer_legacy, make_peer(peer_legacy, CAP_EXT_NEGOTIATION));
+
+    // Probe from peer_aes_a advertising AES-128-GCM matches host runtime capability.
+    let key = SessionKey::from_pin("8421");
+    let probe = CapabilityPacket::new(false, false, aes_caps);
+    let mut probe_buf = [0u8; CAPABILITY_LEN];
+    probe.encode_signed(Some(&key), &mut probe_buf);
+    let negotiated = apply_capability_probe(&probe_buf, peer_aes_a, Some(&key), &mut map)
+        .expect("valid probe")
+        .expect("admitted peer");
+    let expected_caps = if platform_has_hw_aes() {
+        aes_caps
+    } else {
+        CAP_EXT_NEGOTIATION
+    };
+    assert_eq!(negotiated, expected_caps);
+    assert_eq!(negotiated, local_supported_caps() & aes_caps);
+
+    // Effective batch cipher suite checks with explicit host_caps.
+    // Empty target list -> ChaCha20-Poly1305.
+    assert_eq!(
+        effective_batch_cipher_suite(aes_caps, &map, &[]),
+        CipherSuite::ChaCha20Poly1305
     );
-    assert!(
-        long_beacon.len() <= MAX_BEACON_PAYLOAD_BYTES,
-        "len={} exceeded {}",
-        long_beacon.len(),
-        MAX_BEACON_PAYLOAD_BYTES
+    // Host lacking CAP_CIPHER_AES128_GCM -> ChaCha20-Poly1305 even when peer supports it.
+    assert_eq!(
+        effective_batch_cipher_suite(CAP_EXT_NEGOTIATION, &map, &[peer_aes_b]),
+        CipherSuite::ChaCha20Poly1305
+    );
+    // Single AES peer with AES-capable host -> AES-128-GCM.
+    assert_eq!(
+        effective_batch_cipher_suite(aes_caps, &map, &[peer_aes_b]),
+        CipherSuite::Aes128Gcm
+    );
+    // Mixed fleet (AES + legacy) -> safe downgrade to ChaCha20-Poly1305.
+    assert_eq!(
+        effective_batch_cipher_suite(aes_caps, &map, &[peer_aes_b, peer_legacy]),
+        CipherSuite::ChaCha20Poly1305
+    );
+    // Untracked peer in target list -> safe downgrade to ChaCha20-Poly1305.
+    assert_eq!(
+        effective_batch_cipher_suite(aes_caps, &map, &[peer_aes_b, peer_untracked]),
+        CipherSuite::ChaCha20Poly1305
     );
 }
 
+#[test]
+fn w5_01_host_tx_key_pair_and_batch_cipher_suites() {
+    use audioshare_protocol::crypto::{CipherSuite, SessionKey};
+    use audioshare_protocol::wire::{
+        pack_datagram_with_capabilities, ParsedPacket, CAP_CIPHER_AES128_GCM, CAP_EXT_NEGOTIATION,
+    };
 
+    let aes_caps = CAP_EXT_NEGOTIATION | CAP_CIPHER_AES128_GCM;
+    let peer_wired_aes: SocketAddr = "10.0.0.10:65530".parse().unwrap();
+    let peer_wifi_legacy: SocketAddr = "10.0.0.11:65530".parse().unwrap();
+
+    let make_peer = |addr: SocketAddr, negotiated_caps: u32| ConnectedClient {
+        addr,
+        last_seen: Instant::now(),
+        is_usb: false,
+        muted: false,
+        fec_rate_permille: 0,
+        true_loss_permille: 0,
+        late_drop_permille: 0,
+        jitter_p95_us: 0,
+        owd_gradient_ms_x10: 0,
+        bluetooth_delay_ms: 0,
+        hardware_delay_ms: 0,
+        client_volume: 100,
+        gaming_lock: false,
+        feedback_window: FeedbackReplayWindow::default(),
+        consecutive_send_errors: 0,
+        negotiated_caps,
+    };
+
+    let mut map: HashMap<SocketAddr, ConnectedClient> = HashMap::new();
+    map.insert(peer_wired_aes, make_peer(peer_wired_aes, aes_caps));
+    map.insert(peer_wifi_legacy, make_peer(peer_wifi_legacy, 0));
+
+    // Homogeneous AES fleet (only wired AES peer).
+    let (all_cs, cw_cs, aw_cs) =
+        batch_cipher_suites(aes_caps, &map, &[peer_wired_aes], &[peer_wired_aes], &[]);
+    assert_eq!(all_cs, CipherSuite::Aes128Gcm);
+    assert_eq!(cw_cs, CipherSuite::Aes128Gcm);
+    assert_eq!(aw_cs, CipherSuite::ChaCha20Poly1305);
+
+    // Mixed fleet under dual-tier fanout:
+    // - Combined batch safely downgrades to ChaCha20Poly1305.
+    // - CleanWired tier stays on Aes128Gcm.
+    // - AdaptiveWireless tier uses ChaCha20Poly1305.
+    let (all_cs, cw_cs, aw_cs) = batch_cipher_suites(
+        aes_caps,
+        &map,
+        &[peer_wired_aes, peer_wifi_legacy],
+        &[peer_wired_aes],
+        &[peer_wifi_legacy],
+    );
+    assert_eq!(all_cs, CipherSuite::ChaCha20Poly1305);
+    assert_eq!(cw_cs, CipherSuite::Aes128Gcm);
+    assert_eq!(aw_cs, CipherSuite::ChaCha20Poly1305);
+
+    // Verify SessionKeyPair selects distinct pre-keyed cipher suites without re-deriving.
+    let pair = SessionKeyPair::from_base(SessionKey::from_pin("5566"));
+    let rx_chacha = SessionKey::from_pin_with_suite("5566", CipherSuite::ChaCha20Poly1305);
+    let rx_aes = SessionKey::from_pin_with_suite("5566", CipherSuite::Aes128Gcm);
+    assert_eq!(pair.for_suite(CipherSuite::ChaCha20Poly1305).cipher_suite(), CipherSuite::ChaCha20Poly1305);
+    assert_eq!(pair.for_suite(CipherSuite::Aes128Gcm).cipher_suite(), CipherSuite::Aes128Gcm);
+
+    let hdr = WireHeader {
+        mode: CodecMode::StudioLosslessLpc,
+        subframe_count: 1,
+        encrypted: true,
+        sequence: 7,
+        tx_timestamp_us: 4200,
+        primary_len: 0,
+        fec_n1_len: 0,
+        fec_n2_len: 0,
+        host_volume: 100,
+        stream_id: 0,
+        header_crc16: 0,
+    };
+
+    let mut buf = [0u8; MAX_SAFE_UDP_PAYLOAD];
+    let n_aes = pack_datagram_with_capabilities(
+        hdr,
+        true,
+        b"host-aes",
+        &[],
+        &[],
+        Some(pair.for_suite(cw_cs)),
+        &mut buf,
+    )
+    .expect("pack aes");
+    let mut aes_copy = buf;
+    let parsed_aes = ParsedPacket::parse_and_decrypt(&mut aes_copy[..n_aes], Some(&rx_aes))
+        .expect("AES peer decrypts Aes128Gcm");
+    assert_eq!(parsed_aes.primary_payload, b"host-aes");
+    assert!(ParsedPacket::parse_and_decrypt(&mut buf[..n_aes], Some(&rx_chacha)).is_err());
+
+    let n_cc = pack_datagram_with_capabilities(
+        hdr,
+        false,
+        b"host-cc",
+        &[],
+        &[],
+        Some(pair.for_suite(all_cs)),
+        &mut buf,
+    )
+    .expect("pack chacha");
+    let parsed_cc = ParsedPacket::parse_and_decrypt(&mut buf[..n_cc], Some(&rx_chacha))
+        .expect("legacy peer decrypts ChaCha20Poly1305");
+    assert_eq!(parsed_cc.primary_payload, b"host-cc");
+}
+
+#[test]
+fn w5_06_hoisted_batch_tx_reuses_sender_across_multi_peer_sends() {
+    use crate::control_plane::{pack_and_send_with_batch, udp_batch_tx::UdpBatchTx, MAX_CONNECTED_CLIENTS};
+
+    let tx_sock = UdpSocket::bind("127.0.0.1:0").expect("bind tx");
+    tx_sock.set_nonblocking(true).expect("set_nonblocking");
+    let mut rxs = Vec::new();
+    let mut targets = Vec::new();
+    for _ in 0..3 {
+        let rx = UdpSocket::bind("127.0.0.1:0").expect("bind rx");
+        rx.set_read_timeout(Some(Duration::from_millis(500)))
+            .expect("set_read_timeout");
+        targets.push(rx.local_addr().expect("local_addr"));
+        rxs.push(rx);
+    }
+
+    let telemetry = HostTelemetry::new();
+    let mut datagram = [0u8; MAX_SAFE_UDP_PAYLOAD];
+    let mut outcomes = Vec::with_capacity(MAX_CONNECTED_CLIENTS);
+    let mut batch_tx = UdpBatchTx::<MAX_CONNECTED_CLIENTS>::new();
+    let payload = [0x5Au8; 64];
+
+    for seq in 0u16..4 {
+        let header = WireHeader {
+            mode: CodecMode::OpusRld,
+            subframe_count: 1,
+            encrypted: false,
+            sequence: seq,
+            tx_timestamp_us: u32::from(seq) * 2500,
+            primary_len: 0,
+            fec_n1_len: 0,
+            fec_n2_len: 0,
+            host_volume: 100,
+            stream_id: 0,
+            header_crc16: 0,
+        };
+        let ok = if seq % 2 == 0 {
+            pack_and_send(
+                &tx_sock,
+                &mut datagram,
+                header,
+                false,
+                &payload,
+                &[],
+                &[],
+                None,
+                &targets,
+                &telemetry,
+                false,
+                &mut outcomes,
+            )
+        } else {
+            pack_and_send_with_batch(
+                &tx_sock,
+                &mut datagram,
+                header,
+                false,
+                &payload,
+                &[],
+                &[],
+                None,
+                &targets,
+                &telemetry,
+                false,
+                &mut outcomes,
+                &mut batch_tx,
+            )
+        };
+        assert!(ok, "send failed on seq={seq}");
+        for rx in &rxs {
+            let mut buf = [0u8; MAX_SAFE_UDP_PAYLOAD];
+            let (n, _) = rx.recv_from(&mut buf).expect("recv");
+            let parsed = audioshare_protocol::wire::ParsedPacket::parse_and_decrypt(
+                &mut buf[..n],
+                None,
+            )
+            .expect("parse packet");
+            assert_eq!(parsed.header.sequence, seq);
+            assert_eq!(parsed.primary_payload, &payload);
+        }
+    }
+
+    assert_eq!(telemetry.packets_sent.load(Ordering::Relaxed), 12);
+    assert_eq!(telemetry.tx_send_errors.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn test_effective_batch_bundle_depth_and_mixed_fleet_fallback() {
+    use audioshare_protocol::wire::{CAP_EXT_NEGOTIATION, CAP_SUBFRAME_BUNDLE};
+    let host_caps = CAP_EXT_NEGOTIATION | CAP_SUBFRAME_BUNDLE;
+
+    let peer_a: SocketAddr = "192.168.1.50:40001".parse().unwrap();
+    let peer_b: SocketAddr = "192.168.1.51:40002".parse().unwrap();
+    let peer_legacy: SocketAddr = "192.168.1.52:40003".parse().unwrap();
+    let peer_untracked: SocketAddr = "192.168.1.53:40004".parse().unwrap();
+
+    let mut map = HashMap::new();
+    let make_client = |addr: SocketAddr, caps: u32| ConnectedClient {
+        addr,
+        last_seen: Instant::now(),
+        is_usb: false,
+        muted: false,
+        fec_rate_permille: 0,
+        true_loss_permille: 0,
+        late_drop_permille: 0,
+        jitter_p95_us: 0,
+        owd_gradient_ms_x10: 0,
+        bluetooth_delay_ms: 0,
+        hardware_delay_ms: 0,
+        client_volume: 100,
+        gaming_lock: false,
+        feedback_window: FeedbackReplayWindow::default(),
+        consecutive_send_errors: 0,
+        negotiated_caps: caps,
+    };
+    map.insert(peer_a, make_client(peer_a, host_caps));
+    map.insert(peer_b, make_client(peer_b, host_caps));
+    map.insert(peer_legacy, make_client(peer_legacy, CAP_EXT_NEGOTIATION));
+
+    // Default depth = 1 always stays unbundled.
+    assert_eq!(effective_batch_bundle_depth(1, host_caps, &map, &[peer_a]), 1);
+    assert_eq!(effective_batch_bundle_depth(0, host_caps, &map, &[peer_a]), 1);
+
+    // Empty targets or host lacking CAP_SUBFRAME_BUNDLE -> fallback to 1.
+    assert_eq!(effective_batch_bundle_depth(4, host_caps, &map, &[]), 1);
+    assert_eq!(
+        effective_batch_bundle_depth(4, CAP_EXT_NEGOTIATION, &map, &[peer_a]),
+        1
+    );
+
+    // Homogeneous capable fleet enables depth 2 and depth 4 (clamps 3 -> 2, 8 -> 4).
+    assert_eq!(
+        effective_batch_bundle_depth(2, host_caps, &map, &[peer_a, peer_b]),
+        2
+    );
+    assert_eq!(
+        effective_batch_bundle_depth(3, host_caps, &map, &[peer_a, peer_b]),
+        2
+    );
+    assert_eq!(
+        effective_batch_bundle_depth(4, host_caps, &map, &[peer_a, peer_b]),
+        4
+    );
+    assert_eq!(
+        effective_batch_bundle_depth(8, host_caps, &map, &[peer_a, peer_b]),
+        4
+    );
+
+    // Mixed fleet: one legacy or untracked peer forces fallback to unbundled depth 1.
+    assert_eq!(
+        effective_batch_bundle_depth(4, host_caps, &map, &[peer_a, peer_legacy]),
+        1
+    );
+    assert_eq!(
+        effective_batch_bundle_depth(2, host_caps, &map, &[peer_a, peer_untracked]),
+        1
+    );
+}
+
+#[test]
+fn test_pack_primary_with_bundle_policy_default_dual_quad() {
+    use audioshare_protocol::bundle::{unpack_bundle, BUNDLE_MAGIC, MAX_BUNDLE_PAYLOAD};
+
+    let frames: [&[u8]; 4] = [b"sf-0-data", b"sf-1-data-x", b"sf-2", b"sf-3-end"];
+    let mut raw_primary = Vec::new();
+    let mut ranges = [(0usize, 0usize); 4];
+    for (i, &f) in frames.iter().enumerate() {
+        let start = raw_primary.len();
+        raw_primary.extend_from_slice(&(f.len() as u16).to_be_bytes());
+        raw_primary.extend_from_slice(f);
+        ranges[i] = (start, raw_primary.len());
+    }
+
+    let mut out = [0u8; MAX_BUNDLE_PAYLOAD];
+
+    // Depth 1 leaves wire output untouched (returns (0, false)).
+    assert_eq!(
+        pack_primary_with_bundle_policy(&raw_primary, &ranges[..2], 1, &mut out),
+        (0, false)
+    );
+
+    // Depth 2 packs 2 subframes cleanly with BUNDLE_MAGIC.
+    let (n2, packed2) = pack_primary_with_bundle_policy(&raw_primary, &ranges[..2], 2, &mut out);
+    assert!(packed2);
+    assert_eq!(out[0], BUNDLE_MAGIC);
+    let u2 = unpack_bundle(&out[..n2]).expect("unpack 2-sf bundle");
+    assert_eq!(u2.as_slice(), &frames[..2]);
+
+    // Depth 4 packs 4 subframes cleanly with BUNDLE_MAGIC.
+    let (n4, packed4) = pack_primary_with_bundle_policy(&raw_primary, &ranges[..4], 4, &mut out);
+    assert!(packed4);
+    assert_eq!(out[0], BUNDLE_MAGIC);
+    let u4 = unpack_bundle(&out[..n4]).expect("unpack 4-sf bundle");
+    assert_eq!(u4.as_slice(), &frames[..4]);
+}
+
+#[test]
+fn p1_f6_1_select_primary_bundle_payload_falls_back_when_bundle_header_exceeds_mtu() {
+    use audioshare_protocol::bundle::{BUNDLE_MAGIC, MAX_BUNDLE_PAYLOAD};
+    use audioshare_protocol::wire::{HEADER_LEN, MAC_TAG_LEN};
+    use audioshare_protocol::MAX_SAFE_UDP_PAYLOAD;
+
+    // Build a 2-subframe unbundled payload whose total wire size with encryption +
+    // 124-byte FEC lands exactly on MAX_SAFE_UDP_PAYLOAD (so +2 byte bundle header overflows).
+    let fec_bytes = 124usize;
+    let exact_unbundled = MAX_SAFE_UDP_PAYLOAD - HEADER_LEN - MAC_TAG_LEN - fec_bytes;
+    let sf0_len = (exact_unbundled - 4) / 2;
+    let sf1_len = (exact_unbundled - 4) - sf0_len;
+    let mut raw_primary = Vec::with_capacity(exact_unbundled);
+    raw_primary.extend_from_slice(&(sf0_len as u16).to_be_bytes());
+    raw_primary.extend(std::iter::repeat_n(0x41u8, sf0_len));
+    let r0 = (0usize, raw_primary.len());
+    raw_primary.extend_from_slice(&(sf1_len as u16).to_be_bytes());
+    raw_primary.extend(std::iter::repeat_n(0x42u8, sf1_len));
+    let r1 = (r0.1, raw_primary.len());
+    assert_eq!(raw_primary.len(), exact_unbundled);
+
+    let mut out = [0u8; MAX_BUNDLE_PAYLOAD];
+    let selected = select_primary_bundle_payload(
+        &raw_primary,
+        &[r0, r1],
+        2,
+        true,
+        fec_bytes,
+        &mut out,
+    );
+    assert_eq!(selected, raw_primary.as_slice());
+    assert!(datagram_fits(selected.len(), true, fec_bytes));
+
+    // With 2 fewer FEC bytes, the +2-byte bundle header fits and bundling is used.
+    let selected_fits = select_primary_bundle_payload(
+        &raw_primary,
+        &[r0, r1],
+        2,
+        true,
+        fec_bytes - 2,
+        &mut out,
+    );
+    assert_eq!(selected_fits[0], BUNDLE_MAGIC);
+    assert_eq!(selected_fits.len(), raw_primary.len() + 2);
+    assert!(datagram_fits(selected_fits.len(), true, fec_bytes - 2));
+}
+
+#[test]
+fn test_n3_recommended_context_bundle_depth() {
+    // Auto mode (explicit_depth <= 1).
+    assert_eq!(recommended_context_bundle_depth(1, false, false), 1);
+    assert_eq!(recommended_context_bundle_depth(0, false, false), 1);
+    assert_eq!(recommended_context_bundle_depth(1, false, true), 2);
+    assert_eq!(recommended_context_bundle_depth(1, true, false), 4);
+    assert_eq!(recommended_context_bundle_depth(1, true, true), 4);
+
+    // Explicit overrides (> 1) always win and clamp to valid BundleMode depths.
+    assert_eq!(recommended_context_bundle_depth(2, false, false), 2);
+    assert_eq!(recommended_context_bundle_depth(2, true, true), 2);
+    assert_eq!(recommended_context_bundle_depth(3, false, false), 2);
+    assert_eq!(recommended_context_bundle_depth(4, false, false), 4);
+    assert_eq!(recommended_context_bundle_depth(8, false, false), 4);
+}
+
+#[test]
+fn test_n3_recommended_context_opus_complexity() {
+    // Auto mode (None): steps down to LowPower at 3+ active peers.
+    assert_eq!(
+        recommended_context_opus_complexity(None, 0),
+        OpusComplexity::Balanced
+    );
+    assert_eq!(
+        recommended_context_opus_complexity(None, 1),
+        OpusComplexity::Balanced
+    );
+    assert_eq!(
+        recommended_context_opus_complexity(None, 2),
+        OpusComplexity::Balanced
+    );
+    assert_eq!(
+        recommended_context_opus_complexity(None, 3),
+        OpusComplexity::LowPower
+    );
+    assert_eq!(
+        recommended_context_opus_complexity(None, 8),
+        OpusComplexity::LowPower
+    );
+
+    // Explicit overrides always win regardless of peer count.
+    assert_eq!(
+        recommended_context_opus_complexity(Some(OpusComplexity::HighQuality), 5),
+        OpusComplexity::HighQuality
+    );
+    assert_eq!(
+        recommended_context_opus_complexity(Some(OpusComplexity::Balanced), 4),
+        OpusComplexity::Balanced
+    );
+    assert_eq!(
+        recommended_context_opus_complexity(Some(OpusComplexity::LowPower), 1),
+        OpusComplexity::LowPower
+    );
+
+    // Sentinel 0 decodes to None for auto while from_u8(0) still reports Balanced.
+    assert_eq!(OpusComplexity::try_from_u8(AUTO_OPUS_COMPLEXITY_RAW), None);
+    assert_eq!(
+        OpusComplexity::from_u8(AUTO_OPUS_COMPLEXITY_RAW),
+        OpusComplexity::Balanced
+    );
+}
+
+#[test]
+fn test_n3_all_targets_bt_a2dp_and_legacy_peer_safety() {
+    use audioshare_protocol::wire::{CAP_EXT_NEGOTIATION, CAP_SUBFRAME_BUNDLE};
+
+    let host_caps = CAP_EXT_NEGOTIATION | CAP_SUBFRAME_BUNDLE;
+    let peer_bt_modern: SocketAddr = "192.168.1.40:65530".parse().unwrap();
+    let peer_bt_legacy: SocketAddr = "192.168.1.41:65530".parse().unwrap();
+    let peer_wired: SocketAddr = "192.168.1.42:65530".parse().unwrap();
+    let peer_untracked: SocketAddr = "192.168.1.43:65530".parse().unwrap();
+
+    let make_client = |addr: SocketAddr, caps: u32, bluetooth_delay_ms: u16| ConnectedClient {
+        addr,
+        last_seen: Instant::now(),
+        is_usb: false,
+        muted: false,
+        fec_rate_permille: 0,
+        true_loss_permille: 0,
+        late_drop_permille: 0,
+        jitter_p95_us: 0,
+        owd_gradient_ms_x10: 0,
+        bluetooth_delay_ms,
+        hardware_delay_ms: 0,
+        client_volume: 100,
+        gaming_lock: false,
+        feedback_window: FeedbackReplayWindow::default(),
+        consecutive_send_errors: 0,
+        negotiated_caps: caps,
+    };
+
+    let mut map = HashMap::new();
+    map.insert(peer_bt_modern, make_client(peer_bt_modern, host_caps, 150));
+    map.insert(peer_bt_legacy, make_client(peer_bt_legacy, 0, 180));
+    map.insert(peer_wired, make_client(peer_wired, host_caps, 0));
+
+    // Empty / mixed / untracked => false.
+    assert!(!all_targets_bt_a2dp(&map, &[]));
+    assert!(!all_targets_bt_a2dp(&map, &[peer_bt_modern, peer_wired]));
+    assert!(!all_targets_bt_a2dp(
+        &map,
+        &[peer_bt_modern, peer_untracked]
+    ));
+
+    // All BT peers => true.
+    assert!(all_targets_bt_a2dp(&map, &[peer_bt_modern]));
+    assert!(all_targets_bt_a2dp(&map, &[peer_bt_modern, peer_bt_legacy]));
+
+    // Capable BT peer auto-promotes to depth 2 (or 4 in cinema sync).
+    let bt_depth = recommended_context_bundle_depth(1, false, true);
+    assert_eq!(
+        effective_batch_bundle_depth(bt_depth, host_caps, &map, &[peer_bt_modern]),
+        2
+    );
+    let cinema_depth = recommended_context_bundle_depth(1, true, false);
+    assert_eq!(
+        effective_batch_bundle_depth(cinema_depth, host_caps, &map, &[peer_bt_modern]),
+        4
+    );
+
+    // Legacy BT peer safely falls back to depth 1 even under auto BT/cinema promotion.
+    assert_eq!(
+        effective_batch_bundle_depth(bt_depth, host_caps, &map, &[peer_bt_modern, peer_bt_legacy]),
+        1
+    );
+    assert_eq!(
+        effective_batch_bundle_depth(
+            cinema_depth,
+            host_caps,
+            &map,
+            &[peer_bt_modern, peer_bt_legacy]
+        ),
+        1
+    );
+}
+
+#[test]
+fn test_w8_1_bundle_loss_gate_hysteresis_and_clamping() {
+    assert_eq!(BUNDLE_LOSS_DISABLE_PERMILLE, 45);
+    assert_eq!(BUNDLE_LOSS_REENABLE_PERMILLE, 15);
+
+    let mut gate = BundleLossGate::new();
+    assert!(!gate.is_tripped());
+
+    // Clean and below disable threshold stay untripped.
+    assert!(!gate.update(0));
+    assert!(!gate.update(15));
+    assert!(!gate.update(16));
+    assert!(!gate.update(20));
+    assert!(!gate.update(44));
+
+    // Entry at >= 45‰.
+    assert!(gate.update(45));
+    assert!(gate.is_tripped());
+    assert!(gate.update(100));
+
+    // Hysteresis hold inside 16..=44‰.
+    assert!(gate.update(44));
+    assert!(gate.update(20));
+    assert!(gate.update(16));
+    assert!(gate.is_tripped());
+
+    // Exit only at <= 15‰.
+    assert!(!gate.update(15));
+    assert!(!gate.is_tripped());
+
+    // Hold untripped inside 16..=44‰.
+    assert!(!gate.update(16));
+    assert!(!gate.update(44));
+    assert!(!gate.is_tripped());
+
+    // Re-trip at 50‰ and verify explicit, cinema, and BT target depths all clamp to 1.
+    assert!(gate.update(50));
+    let explicit_target = recommended_context_bundle_depth(4, false, false);
+    let cinema_target = recommended_context_bundle_depth(1, true, false);
+    let bt_target = recommended_context_bundle_depth(1, false, true);
+    assert_eq!(explicit_target, 4);
+    assert_eq!(cinema_target, 4);
+    assert_eq!(bt_target, 2);
+    assert_eq!(apply_bundle_loss_gate(explicit_target, gate.is_tripped()), 1);
+    assert_eq!(apply_bundle_loss_gate(cinema_target, gate.is_tripped()), 1);
+    assert_eq!(apply_bundle_loss_gate(bt_target, gate.is_tripped()), 1);
+
+    // After recovery (<= 15‰), normal target depths pass through unchanged.
+    assert!(!gate.update(15));
+    assert_eq!(apply_bundle_loss_gate(explicit_target, gate.is_tripped()), 4);
+    assert_eq!(apply_bundle_loss_gate(cinema_target, gate.is_tripped()), 4);
+    assert_eq!(apply_bundle_loss_gate(bt_target, gate.is_tripped()), 2);
+
+    // Manual reset clears tripped state.
+    assert!(gate.update(45));
+    gate.reset();
+    assert!(!gate.is_tripped());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn w2_h5_1_pulse_simple_in_flight_guard_bounds_concurrent_sessions() {
+    static TEST_FLAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let g1 = crate::capture::PulseSimpleInFlightGuard::try_acquire_flag(&TEST_FLAG);
+    assert!(g1.is_some(), "first acquisition must succeed");
+    assert!(
+        crate::capture::PulseSimpleInFlightGuard::try_acquire_flag(&TEST_FLAG).is_none(),
+        "second concurrent acquisition must be rejected while first is in flight"
+    );
+    drop(g1);
+    let g2 = crate::capture::PulseSimpleInFlightGuard::try_acquire_flag(&TEST_FLAG);
+    assert!(g2.is_some(), "re-acquisition must succeed after drop releases guard");
+}
+
+#[test]
+fn w2_h5_4_validate_windows_isolation_pid_rejects_zero() {
+    assert!(crate::app_routing::validate_windows_isolation_pid(0).is_err());
+    assert_eq!(crate::app_routing::validate_windows_isolation_pid(4242), Ok(4242));
+}
+
+#[test]
+fn w2_h6_1_adb_usb_watcher_drop_joins_active_session_threads_before_returning() {
+    use std::net::{Ipv4Addr, TcpStream, UdpSocket};
+    use std::time::{Duration, Instant};
+
+    let (udp_sink, port) = {
+        let mut chosen = None;
+        for _ in 0..16 {
+            let candidate_udp =
+                UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind loopback UDP sink");
+            let candidate_port = candidate_udp.local_addr().unwrap().port();
+            if std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, candidate_port)).is_ok() {
+                chosen = Some((candidate_udp, candidate_port));
+                break;
+            }
+        }
+        chosen.expect("find ephemeral port free on both UDP and TCP")
+    };
+    udp_sink
+        .set_read_timeout(Some(Duration::from_millis(350)))
+        .unwrap();
+
+    let watcher = crate::discovery_and_os::AdbUsbWatcher::start(port);
+    let client = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+        .expect("connect to AdbUsbWatcher loopback TCP bridge");
+    // Give the bridge accept loop a brief moment to spawn the session worker pair.
+    std::thread::sleep(Duration::from_millis(80));
+
+    let drop_start = Instant::now();
+    drop(watcher);
+    assert!(
+        drop_start.elapsed() < Duration::from_secs(2),
+        "AdbUsbWatcher::drop must join session threads promptly"
+    );
+
+    // Drain any BYE that was sent BEFORE drop() returned, then verify no late
+    // CONTROL_MAGIC_BYE arrives after drop() completed.
+    let mut buf = [0u8; 64];
+    let _ = udp_sink.set_nonblocking(true);
+    while udp_sink.recv(&mut buf).is_ok() {}
+    let _ = udp_sink.set_nonblocking(false);
+    udp_sink
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    assert!(
+        udp_sink.recv(&mut buf).is_err(),
+        "no stale CONTROL_MAGIC_BYE may arrive after AdbUsbWatcher::drop returns"
+    );
+    drop(client);
+}
+
+#[test]
+fn gs1_group_delay_hysteresis_state_machine() {
+    use crate::control_plane::step_group_delay_hysteresis;
+
+    // 1. Initial 0 -> N snaps immediately with zero streak lag.
+    assert_eq!(step_group_delay_hysteresis(0, 20, 0), (20, 0));
+    assert_eq!(step_group_delay_hysteresis(0, 2, 2), (2, 0));
+
+    // 2. ±2 ms deadband keeps published value and resets any prior streak to 0.
+    assert_eq!(step_group_delay_hysteresis(20, 22, 2), (20, 0));
+    assert_eq!(step_group_delay_hysteresis(20, 18, -2), (20, 0));
+    assert_eq!(step_group_delay_hysteresis(20, 20, 1), (20, 0));
+    assert_eq!(step_group_delay_hysteresis(20, 21, -1), (20, 0));
+    assert_eq!(step_group_delay_hysteresis(20, 19, 1), (20, 0));
+
+    // 3. 1-2 tick ±4 ms transient spikes are rejected.
+    assert_eq!(step_group_delay_hysteresis(20, 24, 0), (20, 1));
+    assert_eq!(step_group_delay_hysteresis(20, 24, 1), (20, 2));
+    assert_eq!(step_group_delay_hysteresis(20, 16, 0), (20, -1));
+    assert_eq!(step_group_delay_hysteresis(20, 16, -1), (20, -2));
+
+    // 4. Direction reversal resets streak to ±1 in the new direction.
+    assert_eq!(step_group_delay_hysteresis(20, 16, 2), (20, -1));
+    assert_eq!(step_group_delay_hysteresis(20, 24, -2), (20, 1));
+
+    // 5. Sustained 3-tick ±3..=5 ms shift converges and resets streak to 0.
+    assert_eq!(step_group_delay_hysteresis(20, 23, 2), (23, 0));
+    assert_eq!(step_group_delay_hysteresis(20, 24, 2), (24, 0));
+    assert_eq!(step_group_delay_hysteresis(20, 25, 2), (25, 0));
+    assert_eq!(step_group_delay_hysteresis(20, 17, -2), (17, 0));
+    assert_eq!(step_group_delay_hysteresis(20, 16, -2), (16, 0));
+    assert_eq!(step_group_delay_hysteresis(20, 15, -2), (15, 0));
+
+    // 6. >= 6 ms jump snaps immediately in either direction and resets streak.
+    assert_eq!(step_group_delay_hysteresis(20, 26, -2), (26, 0));
+    assert_eq!(step_group_delay_hysteresis(20, 14, 2), (14, 0));
+    assert_eq!(step_group_delay_hysteresis(20, 150, 1), (150, 0));
+
+    // 7. Disconnect/mute reset (raw_max == 0) snaps immediately to (0, 0).
+    assert_eq!(step_group_delay_hysteresis(20, 0, 2), (0, 0));
+    assert_eq!(step_group_delay_hysteresis(150, 0, -2), (0, 0));
+    assert_eq!(step_group_delay_hysteresis(0, 0, 0), (0, 0));
+}
+
+#[test]
+fn gs1_host_telemetry_downstream_hysteresis_and_unfiltered_bt_parity() {
+    use std::collections::HashMap;
+    use std::net::SocketAddr;
+    use std::time::Instant;
+    use audioshare_protocol::wire::FeedbackReplayWindow;
+
+    let make_map = |bt_ms: u16, hw_ms: u16| -> HashMap<SocketAddr, ConnectedClient> {
+        let addr: SocketAddr = "192.168.1.55:4444".parse().unwrap();
+        let mut map = HashMap::new();
+        map.insert(
+            addr,
+            ConnectedClient {
+                addr,
+                last_seen: Instant::now(),
+                fec_rate_permille: 0,
+                is_usb: false,
+                muted: false,
+                true_loss_permille: 0,
+                late_drop_permille: 0,
+                jitter_p95_us: 0,
+                owd_gradient_ms_x10: 0,
+                bluetooth_delay_ms: bt_ms,
+                hardware_delay_ms: hw_ms,
+                client_volume: 100,
+                gaming_lock: false,
+                feedback_window: FeedbackReplayWindow::default(),
+                consecutive_send_errors: 0,
+                negotiated_caps: 0,
+            },
+        );
+        map
+    };
+
+    let ref_tel = HostTelemetry::default();
+    let fused_tel = HostTelemetry::default();
+    let mut targets = Vec::new();
+    let mut all_usb = false;
+    let mut clean = Vec::new();
+    let mut wireless = Vec::new();
+
+    let mut step = |bt_ms: u16, hw_ms: u16| -> (u16, i8, u16) {
+        let map = make_map(bt_ms, hw_ms);
+        HostEngine::refresh_client_delay_telemetry(&map, &ref_tel);
+        let _ = HostEngine::sync_targets_and_telemetry(
+            &map,
+            &fused_tel,
+            &mut targets,
+            &mut all_usb,
+            &mut clean,
+            &mut wireless,
+            None,
+        );
+        let ref_down = ref_tel.max_client_downstream_delay_ms.load(Ordering::Relaxed);
+        let fused_down = fused_tel.max_client_downstream_delay_ms.load(Ordering::Relaxed);
+        let ref_streak = ref_tel.max_client_downstream_hyst_streak.load(Ordering::Relaxed);
+        let fused_streak = fused_tel.max_client_downstream_hyst_streak.load(Ordering::Relaxed);
+        let ref_bt = ref_tel.max_client_bt_delay_ms.load(Ordering::Relaxed);
+        let fused_bt = fused_tel.max_client_bt_delay_ms.load(Ordering::Relaxed);
+        assert_eq!(fused_down, ref_down, "downstream delay parity mismatch");
+        assert_eq!(fused_streak, ref_streak, "hysteresis streak parity mismatch");
+        assert_eq!(fused_bt, ref_bt, "bt delay parity mismatch");
+        (fused_down, fused_streak, fused_bt)
+    };
+
+    // Initial 0 -> 20 snaps immediately; BT delay tracks raw value unfiltered.
+    assert_eq!(step(20, 12), (20, 0, 20));
+    // ±2 ms deadband suppresses downstream change, while BT delay stays unfiltered.
+    assert_eq!(step(22, 12), (20, 0, 22));
+    assert_eq!(step(18, 12), (20, 0, 18));
+    // 2 ticks at +4 ms rejected, direction reversal resets streak to -1.
+    assert_eq!(step(24, 12), (20, 1, 24));
+    assert_eq!(step(24, 12), (20, 2, 24));
+    assert_eq!(step(16, 12), (20, -1, 16));
+    // 2 more ticks at -4 ms converge to 16 ms and reset streak.
+    assert_eq!(step(16, 12), (20, -2, 16));
+    assert_eq!(step(16, 12), (16, 0, 16));
+    // Large >= 6 ms jump snaps immediately.
+    assert_eq!(step(140, 12), (140, 0, 140));
+    // Disconnect (empty map) resets immediately to 0.
+    let empty = HashMap::new();
+    HostEngine::refresh_client_delay_telemetry(&empty, &ref_tel);
+    let _ = HostEngine::sync_targets_and_telemetry(
+        &empty,
+        &fused_tel,
+        &mut targets,
+        &mut all_usb,
+        &mut clean,
+        &mut wireless,
+        None,
+    );
+    assert_eq!(ref_tel.max_client_downstream_delay_ms.load(Ordering::Relaxed), 0);
+    assert_eq!(fused_tel.max_client_downstream_delay_ms.load(Ordering::Relaxed), 0);
+    assert_eq!(fused_tel.max_client_downstream_hyst_streak.load(Ordering::Relaxed), 0);
+    assert_eq!(fused_tel.max_client_bt_delay_ms.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn test_missing_capture_endpoint_error_and_telemetry_defaults() {
+    let t = HostTelemetry::new();
+    assert!(!t.capture_endpoint_missing.load(Ordering::Relaxed));
+    assert!(!t.os_output_muted.load(Ordering::Relaxed));
+
+    assert!(is_missing_capture_endpoint_error(
+        "No Windows audio output endpoint found"
+    ));
+    assert!(is_missing_capture_endpoint_error(
+        "No Linux audio capture endpoint found"
+    ));
+    assert!(!is_missing_capture_endpoint_error(
+        "Output config error: device busy"
+    ));
+}
+
+#[test]
+fn hello_from_stale_client_resets_feedback_telemetry() {
+    let now = Instant::now();
+    let addr: SocketAddr = "192.168.1.77:65535".parse().unwrap();
+
+    // Fresh (< 3 s) client keeps its reported feedback metrics across HELLO.
+    let mut fresh = ConnectedClient {
+        addr,
+        last_seen: now - Duration::from_millis(500),
+        is_usb: false,
+        muted: false,
+        fec_rate_permille: 40,
+        true_loss_permille: 25,
+        late_drop_permille: 15,
+        jitter_p95_us: 4_500,
+        owd_gradient_ms_x10: 12,
+        bluetooth_delay_ms: 0,
+        hardware_delay_ms: 20,
+        client_volume: 100,
+        gaming_lock: false,
+        feedback_window: FeedbackReplayWindow::default(),
+        consecutive_send_errors: 2,
+        negotiated_caps: 0,
+    };
+    HostEngine::refresh_client_on_hello(&mut fresh, now);
+    assert_eq!(fresh.last_seen, now);
+    assert_eq!(fresh.consecutive_send_errors, 0);
+    assert_eq!(fresh.fec_rate_permille, 40);
+    assert_eq!(fresh.true_loss_permille, 25);
+    assert_eq!(fresh.late_drop_permille, 15);
+    assert_eq!(fresh.jitter_p95_us, 4_500);
+    assert_eq!(fresh.owd_gradient_ms_x10, 12);
+
+    // Stale (>= 3 s) client clears expired feedback metrics before refreshing last_seen.
+    let mut stale = ConnectedClient {
+        last_seen: now - Duration::from_secs(3),
+        consecutive_send_errors: 3,
+        ..fresh
+    };
+    HostEngine::refresh_client_on_hello(&mut stale, now);
+    assert_eq!(stale.last_seen, now);
+    assert_eq!(stale.consecutive_send_errors, 0);
+    assert_eq!(stale.fec_rate_permille, 0);
+    assert_eq!(stale.true_loss_permille, 0);
+    assert_eq!(stale.late_drop_permille, 0);
+    assert_eq!(stale.jitter_p95_us, 0);
+    assert_eq!(stale.owd_gradient_ms_x10, 0);
+}
+
+
+#[test]
+fn test_client_rtt_and_capture_buffer_ema_helpers() {
+    use crate::{update_capture_buffer_ema_us, update_client_rtt_ema_us, MAX_PLAUSIBLE_CLIENT_RTT_US};
+
+    // Zero or implausibly stale (> 250 ms) RTT samples are ignored.
+    assert_eq!(update_client_rtt_ema_us(12_000, 0, 5_000), 12_000);
+    assert_eq!(
+        update_client_rtt_ema_us(12_000, MAX_PLAUSIBLE_CLIENT_RTT_US + 1, 5_000),
+        12_000
+    );
+
+    // First valid sample seeds EMA after subtracting half a packet interval of dwell time.
+    let seeded = update_client_rtt_ema_us(0, 18_500, 5_000);
+    assert_eq!(seeded, 16_000);
+
+    // Subsequent samples smooth with 1/4 EMA.
+    let next = update_client_rtt_ema_us(seeded, 26_500, 5_000); // adjusted = 24_000 -> (48k + 24k)/4 = 18_000
+    assert_eq!(next, 18_000);
+
+    // Capture buffer EMA smooths a 0..20 ms OS callback sawtooth instead of swinging full-scale.
+    let mut ema = 0u32;
+    for i in 0..32 {
+        let sample = if i % 2 == 0 { 20_000 } else { 0 };
+        ema = update_capture_buffer_ema_us(ema, sample);
+    }
+    assert!(
+        (8_000..=12_000).contains(&ema),
+        "expected smoothed sawtooth around 10 ms, got {ema} us"
+    );
+}
+
+#[test]
+fn test_mixed_bt_and_non_bt_clients_preserve_per_client_non_bt_downstream_max() {
+    use audioshare_protocol::wire::FeedbackReplayWindow;
+
+    let make_client = |addr: &str, bt_ms: u16, hw_ms: u16| -> ConnectedClient {
+        ConnectedClient {
+            addr: addr.parse().unwrap(),
+            last_seen: Instant::now(),
+            fec_rate_permille: 0,
+            is_usb: false,
+            muted: false,
+            true_loss_permille: 0,
+            late_drop_permille: 0,
+            jitter_p95_us: 0,
+            owd_gradient_ms_x10: 0,
+            bluetooth_delay_ms: bt_ms,
+            hardware_delay_ms: hw_ms,
+            client_volume: 100,
+            gaming_lock: false,
+            feedback_window: FeedbackReplayWindow::default(),
+            consecutive_send_errors: 0,
+            negotiated_caps: 0,
+        }
+    };
+
+    let mut map: HashMap<SocketAddr, ConnectedClient> = HashMap::new();
+    let non_bt = make_client("192.168.1.10:50001", 0, 150);
+    let bt = make_client("192.168.1.11:50002", 140, 140);
+    map.insert(non_bt.addr, non_bt);
+    map.insert(bt.addr, bt);
+
+    let ref_tel = HostTelemetry::default();
+    HostEngine::refresh_client_delay_telemetry(&map, &ref_tel);
+    assert_eq!(ref_tel.max_client_bt_delay_ms.load(Ordering::Relaxed), 140);
+    assert_eq!(
+        ref_tel.max_client_non_bt_downstream_delay_ms.load(Ordering::Relaxed),
+        150
+    );
+
+    let fused_tel = HostTelemetry::default();
+    let mut targets = Vec::new();
+    let mut all_usb = false;
+    let mut clean = Vec::new();
+    let mut wireless = Vec::new();
+    let _ = HostEngine::sync_targets_and_telemetry(
+        &map,
+        &fused_tel,
+        &mut targets,
+        &mut all_usb,
+        &mut clean,
+        &mut wireless,
+        None,
+    );
+    assert_eq!(
+        fused_tel.max_client_non_bt_downstream_delay_ms.load(Ordering::Relaxed),
+        150
+    );
+}
+
+#[test]
+fn test_recompute_max_client_rtt_us_enforces_freshness_and_mute() {
+    let now = Instant::now();
+    let fresh_addr: SocketAddr = "192.168.1.20:50001".parse().unwrap();
+    let stale_addr: SocketAddr = "192.168.1.21:50002".parse().unwrap();
+    let muted_addr: SocketAddr = "192.168.1.22:50003".parse().unwrap();
+
+    let make = |addr: SocketAddr, age: Duration, muted: bool| ConnectedClient {
+        addr,
+        last_seen: now.checked_sub(age).unwrap_or(now),
+        is_usb: false,
+        muted,
+        fec_rate_permille: 0,
+        true_loss_permille: 0,
+        late_drop_permille: 0,
+        jitter_p95_us: 0,
+        owd_gradient_ms_x10: 0,
+        bluetooth_delay_ms: 0,
+        hardware_delay_ms: 20,
+        client_volume: 100,
+        gaming_lock: false,
+        feedback_window: FeedbackReplayWindow::default(),
+        consecutive_send_errors: 0,
+        negotiated_caps: 0,
+    };
+
+    let mut map = HashMap::new();
+    map.insert(fresh_addr, make(fresh_addr, Duration::from_millis(500), false));
+    map.insert(stale_addr, make(stale_addr, Duration::from_secs(4), false));
+    map.insert(muted_addr, make(muted_addr, Duration::from_millis(100), true));
+
+    let mut rtts = HashMap::new();
+    rtts.insert(fresh_addr, 12_000u32);
+    rtts.insert(stale_addr, 180_000u32);
+    rtts.insert(muted_addr, 200_000u32);
+
+    let tel = HostTelemetry::default();
+    HostEngine::recompute_max_client_rtt_us(&map, &rtts, &tel, now);
+    assert_eq!(tel.max_client_rtt_us.load(Ordering::Relaxed), 12_000);
+
+    map.remove(&fresh_addr);
+    HostEngine::recompute_max_client_rtt_us(&map, &rtts, &tel, now);
+    assert_eq!(tel.max_client_rtt_us.load(Ordering::Relaxed), 0);
+}

@@ -445,9 +445,17 @@ fn sanitize_copy_f32(
 
 #[inline(always)]
 fn parabolic_sub_sample_free(s_m: f32, best_score: f32, s_p: f32) -> f32 {
+    if !(s_m.is_finite() && best_score.is_finite() && s_p.is_finite()) {
+        return 0.0;
+    }
     let denom = 2.0 * (s_m - 2.0 * best_score + s_p);
-    if denom.abs() > 1e-9 && s_m < best_score && s_p < best_score {
-        ((s_m - s_p) / denom).clamp(-0.5, 0.5)
+    if denom.is_finite() && denom.abs() > 1e-9 && s_m < best_score && s_p < best_score {
+        let raw = (s_m - s_p) / denom;
+        if raw.is_finite() {
+            raw.clamp(-0.5, 0.5)
+        } else {
+            0.0
+        }
     } else {
         0.0
     }
@@ -1068,7 +1076,7 @@ unsafe fn wsola_mid_side_sign_avx512(
     let ts1 = _mm512_sub_ps(tl1, tr1);
     let e_mid = _mm512_reduce_add_ps(_mm512_fmadd_ps(tm1, tm1, _mm512_mul_ps(tm0, tm0)));
     let e_side = _mm512_reduce_add_ps(_mm512_fmadd_ps(ts1, ts1, _mm512_mul_ps(ts0, ts0)));
-    if e_side > e_mid { -1.0f32 } else { 1.0f32 }
+    if e_side > e_mid * 4.0 { -1.0f32 } else { 1.0f32 }
 }
 
 /// Short-lag coarse scan (Zones 0 & 1: lags `16..=120`, 400..3000 Hz) using 2x box-averaged Mid/Side.
@@ -1849,7 +1857,7 @@ unsafe fn find_best_pitch_period_cached_avx512(
             _mm512_fmadd_ps(t2, t2, _mm512_mul_ps(t0, t0)),
             _mm512_fmadd_ps(t3, t3, _mm512_mul_ps(t1, t1)),
         ));
-        let early_exit_thresh = tmpl_energy * 0.985;
+        let early_exit_thresh = tmpl_energy * 0.998004;
 
         let eval_lag = |lag: usize| -> f32 {
             let cp = h_ptr.add((template_start - lag) * 2);
@@ -1969,12 +1977,12 @@ unsafe fn find_best_pitch_period_cached_avx512(
         if z0.score >= short_max * 0.85 || z0.score <= 0.0 {
             refine_cand!(z0);
         }
-        if best_score < early_exit_thresh && (z1.score >= short_max * 0.85 || z1.score <= 0.0) {
+        if best_center_score < early_exit_thresh && (z1.score >= short_max * 0.85 || z1.score <= 0.0) {
             refine_cand!(z1);
         }
 
         // Stage 1B + 2B: sync any remaining dirty subframes (bits 2..6) only if short scan didn't early-exit.
-        if best_score < early_exit_thresh {
+        if best_center_score < early_exit_thresh {
             let mut rem = *dirty_mask & 0x3F;
             while rem != 0 {
                 let b = rem.trailing_zeros() as usize;
@@ -1992,7 +2000,7 @@ unsafe fn find_best_pitch_period_cached_avx512(
             let long_max = z2.score.max(z3.score).max(z4.score);
             let mut refined_coarse = f32::MIN;
             for z in [z2, z3, z4] {
-                if best_score >= early_exit_thresh {
+                if best_center_score >= early_exit_thresh {
                     break;
                 }
                 if (z.score >= long_max * 0.90 && z.score > refined_coarse * 1.02) || z.score <= 0.0 {
@@ -2296,12 +2304,13 @@ unsafe fn find_best_pitch_period_avx512(
 
         // Exact full-template energy ||T||^2 for Cauchy-Schwarz branch-and-bound early exit:
         // by Cauchy-Schwarz, no lag can exceed ||T||^2, so once a shorter lag satisfies
-        // `best_score * 1.002 >= tmpl_energy`, no longer lag can ever beat the 0.2% anti-harmonic margin.
+        // `best_center_score * 1.002 >= tmpl_energy`, no longer lag can ever beat the 0.2% anti-harmonic margin
+        // (since `best_score >= best_center_score` for every accepted parabolic peak).
         let tmpl_energy = _mm512_reduce_add_ps(_mm512_add_ps(
             _mm512_fmadd_ps(t2, t2, _mm512_mul_ps(t0, t0)),
             _mm512_fmadd_ps(t3, t3, _mm512_mul_ps(t1, t1)),
         ));
-        let early_exit_thresh = tmpl_energy * 0.985;
+        let early_exit_thresh = tmpl_energy * 0.998004;
 
         let eval_lag = |lag: usize| -> f32 {
             let cp = h_ptr.add((template_start - lag) * 2);
@@ -2387,15 +2396,15 @@ unsafe fn find_best_pitch_period_avx512(
         if z0.score >= short_max * 0.70 || z0.score <= 0.0 {
             refine_cand!(z0);
         }
-        if best_score < early_exit_thresh && (z1.score >= short_max * 0.70 || z1.score <= 0.0) {
+        if best_center_score < early_exit_thresh && (z1.score >= short_max * 0.70 || z1.score <= 0.0) {
             refine_cand!(z1);
         }
 
         // Stage 1B + 2B: Only scan long lags (124..=600) if short lags did not prove Cauchy-Schwarz optimality!
-        if best_score < early_exit_thresh {
+        if best_center_score < early_exit_thresh {
             let [z2, z3, z4] = wsola_coarse_scan_long_avx512(h_ptr, r_sign, m2_tail);
             for z in [z2, z3, z4] {
-                if best_score >= early_exit_thresh {
+                if best_center_score >= early_exit_thresh {
                     break;
                 }
                 refine_cand!(z);
@@ -2464,8 +2473,7 @@ unsafe fn refine_pitch_period_local_avx512(
             );
             if s_0 >= s_m && s_0 >= s_p {
                 let frac = parabolic_sub_sample_free(s_m, s_0, s_p);
-                let peak = s_0 - 0.25 * (s_m - s_p) * frac;
-                if peak >= tmpl_energy * 0.985 {
+                if s_0 >= tmpl_energy * 0.996004 {
                     return (clamped_center, frac);
                 }
             }
@@ -4306,7 +4314,7 @@ unsafe fn find_best_pitch_period_cached_avx2_fma(
         te0 = _mm256_fmadd_ps(t[6], t[6], te0);
         te1 = _mm256_fmadd_ps(t[7], t[7], te1);
         let tmpl_energy = hsum256_ps(_mm256_add_ps(te0, te1));
-        let early_exit_thresh = tmpl_energy * 0.985;
+        let early_exit_thresh = tmpl_energy * 0.998004;
 
         let eval_lag = |lag: usize| -> f32 {
             let cp = h_ptr.add((template_start - lag) * 2);
@@ -4429,11 +4437,11 @@ unsafe fn find_best_pitch_period_cached_avx2_fma(
         if z0.score >= short_max * 0.85 || z0.score <= 0.0 {
             refine_cand!(z0);
         }
-        if best_score < early_exit_thresh && (z1.score >= short_max * 0.85 || z1.score <= 0.0) {
+        if best_center_score < early_exit_thresh && (z1.score >= short_max * 0.85 || z1.score <= 0.0) {
             refine_cand!(z1);
         }
 
-        if best_score < early_exit_thresh {
+        if best_center_score < early_exit_thresh {
             let mut rem = *dirty_mask & 0x3F;
             while rem != 0 {
                 let b = rem.trailing_zeros() as usize;
@@ -4451,7 +4459,7 @@ unsafe fn find_best_pitch_period_cached_avx2_fma(
             let long_max = z2.score.max(z3.score).max(z4.score);
             let mut refined_coarse = f32::MIN;
             for z in [z2, z3, z4] {
-                if best_score >= early_exit_thresh {
+                if best_center_score >= early_exit_thresh {
                     break;
                 }
                 if (z.score >= long_max * 0.90 && z.score > refined_coarse * 1.02) || z.score <= 0.0 {
@@ -5708,7 +5716,7 @@ unsafe fn find_best_pitch_period_cached_neon(
             te1 = vfmaq_f32(te1, t[blk * 2 + 1], t[blk * 2 + 1]);
         }
         let tmpl_energy = vaddvq_f32(vaddq_f32(te0, te1));
-        let early_exit_thresh = tmpl_energy * 0.985;
+        let early_exit_thresh = tmpl_energy * 0.998004;
 
         let eval_lag = |lag: usize| -> f32 {
             let cp = h_ptr.add((template_start - lag) * 2);
@@ -5831,11 +5839,11 @@ unsafe fn find_best_pitch_period_cached_neon(
         if z0.score >= short_max * 0.85 || z0.score <= 0.0 {
             refine_cand!(z0);
         }
-        if best_score < early_exit_thresh && (z1.score >= short_max * 0.85 || z1.score <= 0.0) {
+        if best_center_score < early_exit_thresh && (z1.score >= short_max * 0.85 || z1.score <= 0.0) {
             refine_cand!(z1);
         }
 
-        if best_score < early_exit_thresh {
+        if best_center_score < early_exit_thresh {
             let mut rem = *dirty_mask & 0x3F;
             while rem != 0 {
                 let b = rem.trailing_zeros() as usize;
@@ -5853,7 +5861,7 @@ unsafe fn find_best_pitch_period_cached_neon(
             let long_max = z2.score.max(z3.score).max(z4.score);
             let mut refined_coarse = f32::MIN;
             for z in [z2, z3, z4] {
-                if best_score >= early_exit_thresh {
+                if best_center_score >= early_exit_thresh {
                     break;
                 }
                 if (z.score >= long_max * 0.90 && z.score > refined_coarse * 1.02) || z.score <= 0.0 {
@@ -6375,7 +6383,7 @@ fn find_best_pitch_period_cached_scalar(
     for &v in tmpl {
         tmpl_energy += v * v;
     }
-    let early_exit_thresh = tmpl_energy * 0.985;
+    let early_exit_thresh = tmpl_energy * 0.998004;
 
     let mut best_lag = SUBFRAME_FRAMES;
     let mut best_score = f32::MIN;
@@ -6476,11 +6484,11 @@ fn find_best_pitch_period_cached_scalar(
     if z0.score >= short_max * 0.85 || z0.score <= 0.0 {
         refine_cand!(z0);
     }
-    if best_score < early_exit_thresh && (z1.score >= short_max * 0.85 || z1.score <= 0.0) {
+    if best_center_score < early_exit_thresh && (z1.score >= short_max * 0.85 || z1.score <= 0.0) {
         refine_cand!(z1);
     }
 
-    if best_score < early_exit_thresh {
+    if best_center_score < early_exit_thresh {
         let mut rem = *dirty_mask & 0x3F;
         while rem != 0 {
             let b = rem.trailing_zeros() as usize;
@@ -6498,7 +6506,7 @@ fn find_best_pitch_period_cached_scalar(
         let long_max = z2.score.max(z3.score).max(z4.score);
         let mut refined_coarse = f32::MIN;
         for z in [z2, z3, z4] {
-            if best_score >= early_exit_thresh {
+            if best_center_score >= early_exit_thresh {
                 break;
             }
             if (z.score >= long_max * 0.90 && z.score > refined_coarse * 1.02) || z.score <= 0.0 {
@@ -6928,6 +6936,15 @@ pub struct ZeroJitterSequencer {
     plc_recovery_tail: [f32; CROSSFADE_FRAMES * 2],
     consecutive_plc_count: u32,
     consecutive_external_plc_count: u32,
+    /// Remaining non-PLC external subframes after a PLC recovery in which to
+    /// guard against delayed intra-frame CELT/MDCT seam jumps.
+    post_plc_guard_frames: u8,
+    /// Next LUT index (1..CROSSFADE_FRAMES) when a post-PLC raised-cosine
+    /// crossfade started near the tail of the previous external subframe and
+    /// must finish at the start of the next live subframe (0 = inactive).
+    post_plc_tail_fade_pos: u8,
+    post_plc_tail_anchor_l: f32,
+    post_plc_tail_anchor_r: f32,
     /// Cached WSOLA pitch lag from the previous PLC tick so consecutive PLC
     /// subframes only need a fast ±4 lag refinement instead of a full search.
     last_pitch_lag: Option<usize>,
@@ -6969,6 +6986,10 @@ impl ZeroJitterSequencer {
             plc_recovery_tail: [0.0; CROSSFADE_FRAMES * 2],
             consecutive_plc_count: 0,
             consecutive_external_plc_count: 0,
+            post_plc_guard_frames: 0,
+            post_plc_tail_fade_pos: 0,
+            post_plc_tail_anchor_l: 0.0,
+            post_plc_tail_anchor_r: 0.0,
             last_pitch_lag: None,
             last_pitch_frac: 0.0,
             last_pop_was_fec: false,
@@ -7005,6 +7026,10 @@ impl ZeroJitterSequencer {
         self.plc_recovery_tail.fill(0.0);
         self.consecutive_plc_count = 0;
         self.consecutive_external_plc_count = 0;
+        self.post_plc_guard_frames = 0;
+        self.post_plc_tail_fade_pos = 0;
+        self.post_plc_tail_anchor_l = 0.0;
+        self.post_plc_tail_anchor_r = 0.0;
         self.last_pitch_lag = None;
         self.last_pitch_frac = 0.0;
         self.last_pop_was_fec = false;
@@ -7144,7 +7169,9 @@ impl ZeroJitterSequencer {
     #[inline]
     pub fn finalize_external_frame(&mut self, out: &mut [f32; SUBFRAME_STEREO_SAMPLES], is_plc: bool) {
         sanitize_in_place_f32(out);
-        if self.consecutive_plc_count > 0 {
+        let exited_wsola_plc = self.consecutive_plc_count > 0;
+        let exited_ext_plc = !is_plc && self.consecutive_external_plc_count > 0;
+        if exited_wsola_plc {
             // Smoothly splice both WSOLA -> real Opus and WSOLA -> CELT PLC
             // using the active WSOLA continuation tail before clearing PLC state.
             for (i, &w_in) in CROSSFADE_32_COS_UP_LUT.iter().enumerate() {
@@ -7155,11 +7182,17 @@ impl ZeroJitterSequencer {
             self.consecutive_plc_count = 0;
             self.last_pitch_lag = None;
             self.pending_declick = false;
+            if !is_plc {
+                self.post_plc_guard_frames = 3;
+            }
         }
         if is_plc {
             // Mirror WSOLA's 40..60 ms fade-to-silence window on sustained
             // external CELT PLC runs using a C1 raised-cosine envelope so
             // extended outages decay smoothly without linear-ramp corners.
+            self.post_plc_tail_fade_pos = 0;
+            self.post_plc_tail_anchor_l = 0.0;
+            self.post_plc_tail_anchor_r = 0.0;
             self.consecutive_external_plc_count =
                 self.consecutive_external_plc_count.saturating_add(1);
             let cnt = self.consecutive_external_plc_count;
@@ -7175,7 +7208,8 @@ impl ZeroJitterSequencer {
                     out[i * 2 + 1] *= g;
                 }
             }
-        } else if self.consecutive_external_plc_count > 0 {
+        } else if exited_ext_plc {
+            self.post_plc_tail_fade_pos = 0;
             if self.consecutive_external_plc_count > 16 {
                 self.pending_declick = true;
             } else if !self.pending_fade_in && !self.pending_declick {
@@ -7201,6 +7235,99 @@ impl ZeroJitterSequencer {
                 }
             }
             self.consecutive_external_plc_count = 0;
+            self.post_plc_guard_frames = 3;
+        } else if !exited_wsola_plc
+            && (self.post_plc_guard_frames > 0 || self.post_plc_tail_fade_pos > 0)
+        {
+            let mut scan_start = 0usize;
+            if self.post_plc_tail_fade_pos > 0 {
+                let pos = self.post_plc_tail_fade_pos as usize;
+                self.post_plc_tail_fade_pos = 0;
+                if !self.pending_fade_in
+                    && !self.pending_declick
+                    && pos < CROSSFADE_32_COS_DOWN_LUT.len()
+                {
+                    let anchor_l = self.post_plc_tail_anchor_l;
+                    let anchor_r = self.post_plc_tail_anchor_r;
+                    for (i, &w) in CROSSFADE_32_COS_DOWN_LUT[pos..].iter().enumerate() {
+                        let idx = i * 2;
+                        out[idx] = anchor_l * w + out[idx] * (1.0 - w);
+                        out[idx + 1] = anchor_r * w + out[idx + 1] * (1.0 - w);
+                    }
+                    scan_start = CROSSFADE_32_COS_DOWN_LUT.len() - pos;
+                }
+            }
+            if self.post_plc_guard_frames > 0 {
+                self.post_plc_guard_frames -= 1;
+                if !self.pending_fade_in && !self.pending_declick {
+                    // Guard the first few live subframes after exiting PLC against a
+                    // delayed intra-frame CELT/MDCT seam step jump (e.g. subframe 1
+                    // of a 2-sf/4-sf native Opus frame decoded right after WSOLA PLC).
+                    let hist_prev2 = [
+                        self.history_slice()[(HISTORY_FRAMES - 3) * 2],
+                        self.history_slice()[(HISTORY_FRAMES - 3) * 2 + 1],
+                    ];
+                    let hist_prev = [
+                        self.history_slice()[(HISTORY_FRAMES - 2) * 2],
+                        self.history_slice()[(HISTORY_FRAMES - 2) * 2 + 1],
+                    ];
+                    let hist_last = self.last_played;
+                    for k in scan_start..SUBFRAME_FRAMES {
+                        let prev2 = if k == 0 {
+                            hist_prev2
+                        } else if k == 1 {
+                            hist_prev
+                        } else if k == 2 {
+                            hist_last
+                        } else {
+                            [out[(k - 3) * 2], out[(k - 3) * 2 + 1]]
+                        };
+                        let prev = if k == 0 {
+                            hist_prev
+                        } else if k == 1 {
+                            hist_last
+                        } else {
+                            [out[(k - 2) * 2], out[(k - 2) * 2 + 1]]
+                        };
+                        let last = if k == 0 {
+                            hist_last
+                        } else {
+                            [out[(k - 1) * 2], out[(k - 1) * 2 + 1]]
+                        };
+                        let pred0_l = 2.0 * last[0] - prev[0];
+                        let pred0_r = 2.0 * last[1] - prev[1];
+                        let jump_l = (pred0_l - out[k * 2]).abs();
+                        let jump_r = (pred0_r - out[k * 2 + 1]).abs();
+                        let prior_jump_l = (2.0 * prev[0] - prev2[0] - last[0]).abs();
+                        let prior_jump_r = (2.0 * prev[1] - prev2[1] - last[1]).abs();
+                        let ref_step_l = (last[0] - prev[0]).abs().max((prev[0] - prev2[0]).abs());
+                        let ref_step_r = (last[1] - prev[1]).abs().max((prev[1] - prev2[1]).abs());
+                        let seam_l = jump_l > 0.12
+                            && jump_l > 1.75 * ref_step_l
+                            && jump_l > 1.05 * prior_jump_l;
+                        let seam_r = jump_r > 0.12
+                            && jump_r > 1.75 * ref_step_r
+                            && jump_r > 1.05 * prior_jump_r;
+                        if seam_l || seam_r {
+                            // Zero-overshoot C1 raised-cosine crossfade from `last` into
+                            // the new branch so Gibbs ringing on `out[k+1] - out[k]` can
+                            // never be amplified by Hermite `len_f` slope extrapolation.
+                            let n = CROSSFADE_32_COS_DOWN_LUT.len().min(SUBFRAME_FRAMES - k);
+                            for (i, &w) in CROSSFADE_32_COS_DOWN_LUT.iter().take(n).enumerate() {
+                                let idx = (k + i) * 2;
+                                out[idx] = last[0] * w + out[idx] * (1.0 - w);
+                                out[idx + 1] = last[1] * w + out[idx + 1] * (1.0 - w);
+                            }
+                            if n < CROSSFADE_32_COS_DOWN_LUT.len() {
+                                self.post_plc_tail_fade_pos = n as u8;
+                                self.post_plc_tail_anchor_l = last[0];
+                                self.post_plc_tail_anchor_r = last[1];
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
         }
         if !is_plc || self.pending_declick || self.pending_fade_in {
             self.apply_boundary_ramps(out);
@@ -7427,12 +7554,7 @@ impl ZeroJitterSequencer {
 
     #[inline]
     fn parabolic_sub_sample(s_m: f32, best_score: f32, s_p: f32) -> f32 {
-        let denom = 2.0 * (s_m - 2.0 * best_score + s_p);
-        if denom.abs() > 1e-9 && s_m < best_score && s_p < best_score {
-            ((s_m - s_p) / denom).clamp(-0.5, 0.5)
-        } else {
-            0.0
-        }
+        parabolic_sub_sample_free(s_m, best_score, s_p)
     }
 
 
@@ -7774,6 +7896,8 @@ impl ZeroJitterSequencer {
                         self.pending_declick = true;
                     }
                     self.consecutive_external_plc_count = 0;
+                    self.post_plc_guard_frames = 0;
+                    self.post_plc_tail_fade_pos = 0;
                     self.apply_boundary_ramps(out);
                     self.last_played = [
                         out[SUBFRAME_STEREO_SAMPLES - 2],
@@ -7789,6 +7913,8 @@ impl ZeroJitterSequencer {
 
         // WSOLA Pitch-Period Waveform Extrapolation
         self.consecutive_external_plc_count = 0;
+        self.post_plc_guard_frames = 0;
+        self.post_plc_tail_fade_pos = 0;
         self.consecutive_plc_count = self.consecutive_plc_count.saturating_add(1);
         if self.consecutive_plc_count > 24 {
             out.fill(0.0);
@@ -10050,6 +10176,56 @@ mod tests {
     }
 
     #[test]
+    fn t03_post_plc_recovery_splices_delayed_intra_frame_seam() {
+        let mut seq = ZeroJitterSequencer::new();
+        let mut prime = [-0.4f32; SUBFRAME_STEREO_SAMPLES];
+        seq.finalize_external_frame(&mut prime, false);
+        for _ in 0..3 {
+            let mut plc = [-0.4f32; SUBFRAME_STEREO_SAMPLES];
+            seq.finalize_external_frame(&mut plc, true);
+        }
+        // Recovery subframe 0 is continuous; subframe 1 carries a delayed intra-frame
+        // CELT/MDCT seam jump at k=11 (matching wifi_track_switch_short_gap).
+        let mut rec0 = [-0.4f32; SUBFRAME_STEREO_SAMPLES];
+        seq.finalize_external_frame(&mut rec0, false);
+
+        let mut rec1 = [-0.4f32; SUBFRAME_STEREO_SAMPLES];
+        for i in 11..SUBFRAME_FRAMES {
+            rec1[i * 2] = 0.02;
+            rec1[i * 2 + 1] = -0.01;
+        }
+        seq.finalize_external_frame(&mut rec1, false);
+        let mut max_d2 = 0.0f32;
+        for i in 2..SUBFRAME_FRAMES {
+            let dl = (rec1[i * 2] - 2.0 * rec1[(i - 1) * 2] + rec1[(i - 2) * 2]).abs();
+            let dr = (rec1[i * 2 + 1] - 2.0 * rec1[(i - 1) * 2 + 1] + rec1[(i - 2) * 2 + 1]).abs();
+            max_d2 = max_d2.max(dl.max(dr));
+        }
+        assert!(
+            max_d2 < 0.02,
+            "T-03: delayed post-PLC intra-frame seam was not spliced smoothly: max_d2={max_d2}"
+        );
+        assert!((rec1[SUBFRAME_STEREO_SAMPLES - 2] - 0.02).abs() < 1e-5);
+
+        // Once the guard window expires, normal clean frames with sharp transients
+        // must pass through untouched.
+        for _ in 0..3 {
+            let mut clean = [0.02f32; SUBFRAME_STEREO_SAMPLES];
+            seq.finalize_external_frame(&mut clean, false);
+        }
+        let mut transient = [0.02f32; SUBFRAME_STEREO_SAMPLES];
+        for i in 11..SUBFRAME_FRAMES {
+            transient[i * 2] = 0.6;
+            transient[i * 2 + 1] = 0.6;
+        }
+        seq.finalize_external_frame(&mut transient, false);
+        assert!(
+            (transient[11 * 2] - 0.6).abs() < 1e-6,
+            "T-03: clean transient outside post-PLC guard window was modified"
+        );
+    }
+
+    #[test]
     fn c10_q3_fec_c1_hermite_splice_suppresses_i1_slope_kink() {
         let mut seq = ZeroJitterSequencer::new();
         let mut out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
@@ -10223,5 +10399,422 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn p1_f2_1_wsola_mid_side_sign_avx512_matches_scalar_4x_threshold() {
+        // Construct a 32-frame stereo template where e_side / e_mid ~= 3.0
+        // (1.0 < ratio < 4.0): L = cos(t), R = cos(t + 2*pi/3).
+        // Under the 4x threshold, all backends must select Mid (+1.0).
+        let mut history = [0.0f32; HISTORY_FRAMES * 2];
+        for k in 688..HISTORY_FRAMES {
+            let phase = (k - 688) as f32 * 0.37;
+            history[k * 2] = phase.cos();
+            history[k * 2 + 1] = (phase + 2.0 * core::f32::consts::FRAC_PI_3).cos();
+        }
+        let scalar = wsola_mid_side_sign_scalar(&history);
+        assert_eq!(scalar, 1.0, "3x side/mid ratio must stay Mid (+1.0)");
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                #[target_feature(enable = "avx2", enable = "fma")]
+                unsafe fn run_avx2(h: &[f32; HISTORY_FRAMES * 2]) -> f32 {
+                    use core::arch::x86_64::_mm256_loadu_ps;
+                    unsafe {
+                        let base = h.as_ptr().add(688 * 2);
+                        let mut tv = [_mm256_loadu_ps(base); 8];
+                        for (i, slot) in tv.iter_mut().enumerate() {
+                            *slot = _mm256_loadu_ps(base.add(i * 8));
+                        }
+                        wsola_mid_side_sign_avx2_fma(&tv)
+                    }
+                }
+                let avx2 = unsafe { run_avx2(&history) };
+                assert_eq!(avx2, scalar);
+            }
+            if std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                #[target_feature(enable = "avx512f", enable = "fma")]
+                unsafe fn run_avx512(h: &[f32; HISTORY_FRAMES * 2]) -> f32 {
+                    use core::arch::x86_64::_mm512_loadu_ps;
+                    unsafe {
+                        let base = h.as_ptr().add(688 * 2);
+                        let tv0 = _mm512_loadu_ps(base);
+                        let tv1 = _mm512_loadu_ps(base.add(16));
+                        let tv2 = _mm512_loadu_ps(base.add(32));
+                        let tv3 = _mm512_loadu_ps(base.add(48));
+                        wsola_mid_side_sign_avx512(tv0, tv1, tv2, tv3)
+                    }
+                }
+                let avx512 = unsafe { run_avx512(&history) };
+                assert_eq!(avx512, scalar);
+            }
+        }
+    }
+
+    #[test]
+    fn p1_f2_2_sequencer_parabolic_sub_sample_never_returns_nan_on_huge_scores() {
+        let delta =
+            ZeroJitterSequencer::parabolic_sub_sample(0.6 * f32::MAX, 0.8 * f32::MAX, -0.6 * f32::MAX);
+        assert!(delta.is_finite(), "parabolic_sub_sample returned non-finite {delta}");
+        assert_eq!(delta, 0.0);
+        assert_eq!(ZeroJitterSequencer::parabolic_sub_sample(f32::NAN, 1.0, 0.5), 0.0);
+    }
+
+    #[test]
+    fn post_plc_tail_crossfade_completes_across_subframe_boundary() {
+        for &k in &[104usize, 119usize] {
+            let mut seq = ZeroJitterSequencer::new();
+            let fill_const = |val: f32| {
+                let mut f = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+                for i in 0..SUBFRAME_FRAMES {
+                    f[i * 2] = val;
+                    f[i * 2 + 1] = val;
+                }
+                f
+            };
+
+            // Prime history and consume initial fade-in at -0.4.
+            let mut prime = fill_const(-0.4);
+            seq.finalize_external_frame(&mut prime, false);
+
+            // Enter external PLC at -0.4, then exit to arm post_plc_guard_frames = 3.
+            let mut plc = fill_const(-0.4);
+            seq.finalize_external_frame(&mut plc, true);
+            let mut exit = fill_const(-0.4);
+            seq.finalize_external_frame(&mut exit, false);
+            assert_eq!(seq.post_plc_guard_frames, 3);
+
+            // Guard frames 1 and 2 remain steady at -0.4.
+            let mut g1 = fill_const(-0.4);
+            seq.finalize_external_frame(&mut g1, false);
+            assert_eq!(seq.post_plc_guard_frames, 2);
+            let mut g2 = fill_const(-0.4);
+            seq.finalize_external_frame(&mut g2, false);
+            assert_eq!(seq.post_plc_guard_frames, 1);
+
+            // Guard frame 3 has a step jump (-0.4 -> +0.6) at sample k.
+            let mut frame3 = fill_const(-0.4);
+            for i in k..SUBFRAME_FRAMES {
+                frame3[i * 2] = 0.6;
+                frame3[i * 2 + 1] = 0.6;
+            }
+            seq.finalize_external_frame(&mut frame3, false);
+            let n = SUBFRAME_FRAMES - k;
+            let rem = CROSSFADE_32_COS_DOWN_LUT.len() - n;
+            assert_eq!(seq.post_plc_guard_frames, 0);
+            assert_eq!(seq.post_plc_tail_fade_pos, n as u8);
+
+            // Frame 4 continues smoothly at +0.6 even though post_plc_guard_frames == 0.
+            let mut frame4 = fill_const(0.6);
+            seq.finalize_external_frame(&mut frame4, false);
+            assert_eq!(seq.post_plc_tail_fade_pos, 0);
+
+            let boundary_step_l =
+                (frame4[0] - frame3[(SUBFRAME_FRAMES - 1) * 2]).abs();
+            let boundary_step_r =
+                (frame4[1] - frame3[(SUBFRAME_FRAMES - 1) * 2 + 1]).abs();
+            assert!(
+                boundary_step_l < 0.08 && boundary_step_r < 0.08,
+                "k={k}: boundary discontinuity L={boundary_step_l} R={boundary_step_r}"
+            );
+            assert!(
+                (frame4[rem * 2] - 0.6).abs() < 1e-6
+                    && (frame4[rem * 2 + 1] - 0.6).abs() < 1e-6,
+                "k={k}: not converged at sample {rem}: L={} R={}",
+                frame4[rem * 2],
+                frame4[rem * 2 + 1]
+            );
+            assert!(
+                (frame4[(rem - 1) * 2] - 0.6).abs() < 0.01,
+                "k={k}: tail LUT end did not reach target: {}",
+                frame4[(rem - 1) * 2]
+            );
+        }
+    }
+
+    #[test]
+    fn pop_next_clears_stale_post_plc_guard_and_tail_fade() {
+        let mut seq = ZeroJitterSequencer::new();
+        let mut frame = [0.1f32; SUBFRAME_STEREO_SAMPLES];
+
+        // Path 1: live ring slot pop clears stale Opus post-PLC state.
+        seq.post_plc_guard_frames = 3;
+        seq.post_plc_tail_fade_pos = 12;
+        assert!(seq.push_primary(1, &frame));
+        let status = seq.pop_next(1, &mut frame);
+        assert_eq!(status, STATUS_PRIMARY_LOSSLESS);
+        assert_eq!(seq.post_plc_guard_frames, 0);
+        assert_eq!(seq.post_plc_tail_fade_pos, 0);
+
+        // Path 2: WSOLA PLC fallback clears stale Opus post-PLC state.
+        seq.post_plc_guard_frames = 2;
+        seq.post_plc_tail_fade_pos = 7;
+        let _ = seq.pop_next(2, &mut frame);
+        assert_eq!(seq.post_plc_guard_frames, 0);
+        assert_eq!(seq.post_plc_tail_fade_pos, 0);
+    }
+
+    #[test]
+    fn post_plc_delayed_seam_guard_ignores_clean_hf_sine_and_smooth_overshoot() {
+        // 1. Clean 3.0..10.0 kHz full-scale sines right after PLC must not be notched.
+        let mut tmp = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        for freq in [3000.0f32, 3500.0, 3800.0, 4000.0, 8000.0, 10000.0] {
+            let mut seq = ZeroJitterSequencer::new();
+            let w = 2.0 * std::f32::consts::PI * freq / 48_000.0;
+            let mut seed = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            for i in 0..SUBFRAME_FRAMES {
+                let v = (w * i as f32).sin();
+                seed[i * 2] = v;
+                seed[i * 2 + 1] = v;
+            }
+            assert!(seq.push_primary(1, &seed));
+            let _ = seq.pop_next(1, &mut tmp);
+            seq.post_plc_guard_frames = 3;
+
+            let mut next_sf = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            for i in 0..SUBFRAME_FRAMES {
+                let v = (w * (SUBFRAME_FRAMES + i) as f32).sin();
+                next_sf[i * 2] = v;
+                next_sf[i * 2 + 1] = v;
+            }
+            let expected = next_sf;
+            seq.finalize_external_frame(&mut next_sf, false);
+            assert_eq!(
+                next_sf, expected,
+                "clean {freq} Hz sine must not false-trigger delayed-seam crossfade"
+            );
+        }
+
+        // 2. Smooth overshoot above +1.12 must not false-trigger either.
+        let mut seq2 = ZeroJitterSequencer::new();
+        let mut ramp = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        for i in 0..SUBFRAME_FRAMES {
+            let v = 1.00 + 0.002 * i as f32;
+            ramp[i * 2] = v;
+            ramp[i * 2 + 1] = v;
+        }
+        assert!(seq2.push_primary(1, &ramp));
+        let _ = seq2.pop_next(1, &mut tmp);
+        seq2.post_plc_guard_frames = 3;
+
+        let mut ramp2 = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        for i in 0..SUBFRAME_FRAMES {
+            let v = 1.00 + 0.002 * (SUBFRAME_FRAMES + i) as f32;
+            ramp2[i * 2] = v;
+            ramp2[i * 2 + 1] = v;
+        }
+        let expected2 = ramp2;
+        seq2.finalize_external_frame(&mut ramp2, false);
+        assert_eq!(
+            ramp2, expected2,
+            "smooth > +1.12 overshoot must not false-trigger delayed-seam crossfade"
+        );
+    }
+
+    #[test]
+    fn wsola_short_lag_ramp_does_not_false_early_exit() {
+        // Low-frequency tone (185 Hz, period ~259.5 frames) over 6 subframes (720 frames)
+        // places the 32-frame template at frames 688..720 where lag=16 achieves
+        // r^2 ~ 0.9885 (> old 0.985 early_exit_thresh, < exact 1/1.002 Cauchy-Schwarz
+        // bound 0.998004). Verify every cached WSOLA backend (and uncached AVX-512 when
+        // available) does not short-circuit onto lag=16 and selects the true period (~259/519).
+        let mut seq = ZeroJitterSequencer::new();
+        let freq = 185.0f32;
+        for s in 0..6u16 {
+            let mut frame = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            for i in 0..SUBFRAME_FRAMES {
+                let n = s as usize * SUBFRAME_FRAMES + i;
+                let v = ((n as f32) * std::f32::consts::TAU * freq / 48_000.0).sin() * 0.5;
+                frame[i * 2] = v;
+                frame[i * 2 + 1] = v;
+            }
+            assert!(seq.push_primary(s, &frame));
+            let mut out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            assert_eq!(seq.pop_next(s, &mut out), STATUS_PRIMARY_LOSSLESS);
+        }
+
+        let hist_head = 0usize;
+        let history = *seq.history_slice();
+        let template_start = HISTORY_FRAMES - CROSSFADE_FRAMES;
+        let tmpl = &history[template_start * 2..HISTORY_STEREO_SAMPLES];
+        let tmpl_energy: f32 = tmpl.iter().map(|&v| v * v).sum();
+        let lag16_r2 = eval_lag_full_scalar(&history, template_start, tmpl, 16) / tmpl_energy;
+        assert!(
+            lag16_r2 > 0.985 && lag16_r2 < 0.998004,
+            "fixture must fall strictly between old 0.985 and new 0.998004 bounds, got r^2={lag16_r2}"
+        );
+
+        let fresh_coarse = || {
+            let mut c = CoarseHistoryCache::new_boxed();
+            c.dirty_mid_mask = 0x3F;
+            c.dirty_side_mask = 0x3F;
+            c
+        };
+
+        let mut coarse = fresh_coarse();
+        let (lag_scalar, frac_scalar) =
+            find_best_pitch_period_cached_scalar(&history, hist_head, &mut coarse);
+        assert!(
+            lag_scalar >= 250,
+            "cached scalar WSOLA falsely early-exited onto lag={lag_scalar} (frac={frac_scalar})"
+        );
+
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+            let mut coarse_avx2 = fresh_coarse();
+            let (lag, frac) = unsafe {
+                use core::arch::x86_64::*;
+                let tp = history.as_ptr().add(template_start * 2);
+                let t = [
+                    _mm256_loadu_ps(tp),
+                    _mm256_loadu_ps(tp.add(8)),
+                    _mm256_loadu_ps(tp.add(16)),
+                    _mm256_loadu_ps(tp.add(24)),
+                    _mm256_loadu_ps(tp.add(32)),
+                    _mm256_loadu_ps(tp.add(40)),
+                    _mm256_loadu_ps(tp.add(48)),
+                    _mm256_loadu_ps(tp.add(56)),
+                ];
+                find_best_pitch_period_cached_avx2_fma(&history, hist_head, &mut coarse_avx2, &t)
+            };
+            assert!(
+                lag >= 250,
+                "cached AVX2+FMA WSOLA falsely early-exited onto lag={lag} (frac={frac})"
+            );
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            let mut coarse_512 = fresh_coarse();
+            let (lag_cached, frac_cached) = unsafe {
+                use core::arch::x86_64::*;
+                let tp = history.as_ptr().add(template_start * 2);
+                let t0 = _mm512_loadu_ps(tp);
+                let t1 = _mm512_loadu_ps(tp.add(16));
+                let t2 = _mm512_loadu_ps(tp.add(32));
+                let t3 = _mm512_loadu_ps(tp.add(48));
+                find_best_pitch_period_cached_avx512(
+                    &history,
+                    hist_head,
+                    &mut coarse_512,
+                    t0,
+                    t1,
+                    t2,
+                    t3,
+                )
+            };
+            assert!(
+                lag_cached >= 250,
+                "cached AVX-512 WSOLA falsely early-exited onto lag={lag_cached} (frac={frac_cached})"
+            );
+            let (lag_uncached, frac_uncached) = unsafe { find_best_pitch_period_avx512(&history) };
+            assert!(
+                lag_uncached >= 250,
+                "uncached AVX-512 WSOLA falsely early-exited onto lag={lag_uncached} (frac={frac_uncached})"
+            );
+        }
+
+        #[cfg(target_arch = "aarch64")]
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            let mut coarse_neon = fresh_coarse();
+            let (lag, frac) = unsafe {
+                use core::arch::aarch64::*;
+                let tp = history.as_ptr().add(template_start * 2);
+                let t = core::array::from_fn(|k| vld1q_f32(tp.add(k * 4)));
+                find_best_pitch_period_cached_neon(&history, hist_head, &mut coarse_neon, &t)
+            };
+            assert!(
+                lag >= 250,
+                "cached NEON WSOLA falsely early-exited onto lag={lag} (frac={frac})"
+            );
+        }
+    }
 }
 
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_seq_slot_index_in_bounds() {
+        let seq: u16 = kani::any();
+        assert!(RING_SLOTS.is_power_of_two());
+        assert_eq!(RING_MASK, RING_SLOTS - 1);
+        let idx = (seq as usize) & RING_MASK;
+        assert!(idx < RING_SLOTS);
+    }
+
+    #[kani::proof]
+    fn verify_sanitize_sample_finite_and_bounded() {
+        let x: f32 = kani::any();
+        let y = ZeroJitterSequencer::sanitize_sample(x);
+        assert!(y.is_finite());
+        assert!(y >= -1.0e6 && y <= 1.0e6);
+    }
+
+    #[kani::proof]
+    fn verify_parabolic_sub_sample_clamped() {
+        let s_m: f32 = kani::any();
+        let best_score: f32 = kani::any();
+        let s_p: f32 = kani::any();
+        let frac = parabolic_sub_sample_free(s_m, best_score, s_p);
+        assert!(frac.is_finite());
+        assert!(frac >= -0.5 && frac <= 0.5);
+    }
+
+    #[kani::proof]
+    fn verify_wraparound_slot_alias_guard() {
+        let seq_a: u16 = kani::any();
+        let step: u16 = kani::any();
+        kani::assume(step > 0 && step < RING_SLOTS as u16);
+        let seq_b = seq_a.wrapping_add(step);
+        let idx_a = (seq_a as usize) & RING_MASK;
+        let idx_b = (seq_b as usize) & RING_MASK;
+        assert_ne!(idx_a, idx_b);
+    }
+}
+
+
+
+
+#[cfg(kani)]
+mod kani_post_plc_seam_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn kani_post_plc_tail_fade_and_splice_bounds() {
+        let tail_pos: u8 = kani::any();
+        kani::assume(tail_pos > 0 && (tail_pos as usize) < CROSSFADE_32_COS_DOWN_LUT.len());
+        let pos = tail_pos as usize;
+        let rem = CROSSFADE_32_COS_DOWN_LUT.len() - pos;
+        assert!(rem >= 1 && rem < CROSSFADE_32_COS_DOWN_LUT.len());
+        assert!((rem - 1) * 2 + 1 < SUBFRAME_STEREO_SAMPLES);
+
+        let scan_start = rem;
+        let k: usize = kani::any();
+        kani::assume(k >= scan_start && k < SUBFRAME_FRAMES);
+        let n = CROSSFADE_32_COS_DOWN_LUT.len().min(SUBFRAME_FRAMES - k);
+        assert!(n >= 1 && n <= CROSSFADE_32_COS_DOWN_LUT.len());
+        assert!((k + n - 1) * 2 + 1 < SUBFRAME_STEREO_SAMPLES);
+        if n < CROSSFADE_32_COS_DOWN_LUT.len() {
+            assert!(n <= u8::MAX as usize);
+            assert!((n as u8) as usize == n);
+        }
+
+        let anchor: f32 = kani::any();
+        let sample: f32 = kani::any();
+        let w_idx: usize = kani::any();
+        kani::assume(w_idx < CROSSFADE_32_COS_DOWN_LUT.len());
+        kani::assume(anchor.is_finite() && anchor >= -1.0e6 && anchor <= 1.0e6);
+        kani::assume(sample.is_finite() && sample >= -1.0e6 && sample <= 1.0e6);
+        let w = CROSSFADE_32_COS_DOWN_LUT[w_idx];
+        assert!(w >= 0.0 && w <= 1.0);
+        let blended = anchor * w + sample * (1.0 - w);
+        assert!(blended.is_finite());
+        assert!(blended >= -1.0001e6 && blended <= 1.0001e6);
+    }
+}

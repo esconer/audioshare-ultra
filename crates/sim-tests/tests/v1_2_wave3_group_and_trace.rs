@@ -912,6 +912,7 @@ fn wave3_trace_corpus_clean_usb_2_5ms() {
             bt_coex: false,
             encrypted: true,
             capture_wavs: false,
+            gaming: false,
         },
     );
     let r = &out.report;
@@ -997,6 +998,7 @@ fn wave3_trace_corpus_wifi_clumpy_ap_jitter() {
             bt_coex: false,
             encrypted: true,
             capture_wavs: false,
+            gaming: false,
         },
     );
     let r = &out.report;
@@ -1076,6 +1078,7 @@ fn wave3_trace_corpus_mesh_roam_blackout_recovery() {
             bt_coex: false,
             encrypted: true,
             capture_wavs: false,
+            gaming: false,
         },
     );
     let r = &out.report;
@@ -1159,6 +1162,7 @@ fn wave3_trace_corpus_bt_coex_loss_and_red_healing() {
             bt_coex: true,
             encrypted: true,
             capture_wavs: false,
+            gaming: false,
         },
     );
     let r = &out.report;

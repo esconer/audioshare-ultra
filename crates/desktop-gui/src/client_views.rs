@@ -12,7 +12,7 @@ use audioshare_protocol::sync_and_eq::ChannelRole;
 use eframe::egui;
 
 use super::state::{
-    blend_aura_tint, format_client_auth_or_idle_banner, format_client_hardware_delay_banner,
+    format_client_auth_or_idle_banner, format_client_hardware_delay_banner,
     format_client_v3_telemetry, format_host_peer_diagnostics_line, format_host_peer_hud_line,
     host_codec_display_name, should_show_ap_isolation_hint, WorkspaceTab,
 };
@@ -27,18 +27,8 @@ impl AudioShareApp {
         let dark = self.dark_mode;
         let p = uw::Palette::for_mode(dark);
         let client_live = self.client_engine.is_some();
-        let active_aura_rgb: Option<[u8; 3]> = self.scanner.as_ref().and_then(|s| {
-            let target_addr = self.client_connected_addr.or_else(|| {
-                s.discovered_hosts().first().map(|h| h.addr)
-            })?;
-            s.discovered_host_now_playing(target_addr)?.aura_rgb
-        });
-        let header_title_color = blend_aura_tint(p.ink_primary, active_aura_rgb, 0.28);
-        let header_status_color = if client_live {
-            blend_aura_tint(p.ok_fg, active_aura_rgb, 0.35)
-        } else {
-            blend_aura_tint(p.muted_text, active_aura_rgb, 0.20)
-        };
+        let header_title_color = p.ink_primary;
+        let header_status_color = if client_live { p.ok_fg } else { p.muted_text };
 
         // 1. Header Strip: Connection status, Disconnect / Reconnect, PPM Meter & Client Tools
         uw::studio_card(ui, dark, |ui| {
@@ -49,15 +39,6 @@ impl AudioShareApp {
                         .strong()
                         .color(header_title_color),
                 );
-                if let Some([r, g, b]) = active_aura_rgb {
-                    let swatch = egui::Color32::from_rgb(r, g, b);
-                    uw::status_pill(
-                        ui,
-                        "Aura",
-                        uw::with_alpha(swatch, 38),
-                        blend_aura_tint(p.ink_primary, active_aura_rgb, 0.45),
-                    );
-                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if client_live {
                         let disc_btn = egui::Button::new(
@@ -197,6 +178,14 @@ impl AudioShareApp {
                         }
                     }
                     ui.separator();
+                    let tools_lbl = if self.show_listen_tools { "Tools ▴" } else { "Tools ▾" };
+                    if ui.small_button(tools_lbl).clicked() {
+                        self.show_listen_tools = !self.show_listen_tools;
+                    }
+                });
+                if self.show_listen_tools {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
                     if ui
                         .small_button("Ping 1 kHz")
                         .on_hover_text("Play 180 ms 1 kHz chime on active speaker role")
@@ -230,6 +219,7 @@ impl AudioShareApp {
                         }
                     }
                 });
+                }
             });
 
             if ping_clicked {
@@ -245,8 +235,8 @@ impl AudioShareApp {
 
         ui.add_space(8.0);
 
-        // 2. Responsive 2-col -> 1-col (< 920px collapses on Listen)
-        let two_col = ui.available_width() >= 920.0;
+        // 2. Responsive 2-col -> 1-col (< 860px collapses on Listen)
+        let two_col = ui.available_width() >= 860.0;
         if two_col {
             ui.columns(2, |cols| {
                 self.render_listen_left_column(&mut cols[0]);
@@ -430,6 +420,10 @@ impl AudioShareApp {
                         .color(p.ink_primary),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let fader_lbl = if self.show_eq_faders { "Faders ▴" } else { "Faders ▾" };
+                    if ui.small_button(fader_lbl).clicked() {
+                        self.show_eq_faders = !self.show_eq_faders;
+                    }
                     if ui.small_button("Reset Flat").clicked() {
                         self.eq_bass_db = 0.0;
                         self.eq_presence_db = 0.0;
@@ -511,16 +505,6 @@ impl AudioShareApp {
             });
 
             ui.add_space(6.0);
-            let preamp_resp = uw::studio_fader_row(
-                ui,
-                dark,
-                "Pre-Amp Gain",
-                "True-Peak Limited",
-                &mut self.preamp_gain_db,
-                -12.0..=24.0,
-            );
-            dsp_changed |= preamp_resp.changed;
-            dsp_committed |= preamp_resp.committed;
             if self.preamp_gain_db > 6.0 {
                 uw::status_pill(
                     ui,
@@ -530,36 +514,48 @@ impl AudioShareApp {
                 );
                 ui.add_space(4.0);
             }
-            let bass_resp = uw::studio_fader_row(
-                ui,
-                dark,
-                "Sub-Bass",
-                "90 Hz",
-                &mut self.eq_bass_db,
-                -12.0..=12.0,
-            );
-            dsp_changed |= bass_resp.changed;
-            dsp_committed |= bass_resp.committed;
-            let pres_resp = uw::studio_fader_row(
-                ui,
-                dark,
-                "Vocal Presence",
-                "2.5 kHz",
-                &mut self.eq_presence_db,
-                -12.0..=12.0,
-            );
-            dsp_changed |= pres_resp.changed;
-            dsp_committed |= pres_resp.committed;
-            let treb_resp = uw::studio_fader_row(
-                ui,
-                dark,
-                "Treble Air",
-                "10 kHz",
-                &mut self.eq_treble_db,
-                -12.0..=12.0,
-            );
-            dsp_changed |= treb_resp.changed;
-            dsp_committed |= treb_resp.committed;
+            if self.show_eq_faders {
+                let preamp_resp = uw::studio_fader_row(
+                    ui,
+                    dark,
+                    "Pre-Amp Gain",
+                    "True-Peak Limited",
+                    &mut self.preamp_gain_db,
+                    -12.0..=24.0,
+                );
+                dsp_changed |= preamp_resp.changed;
+                dsp_committed |= preamp_resp.committed;
+                let bass_resp = uw::studio_fader_row(
+                    ui,
+                    dark,
+                    "Sub-Bass",
+                    "90 Hz",
+                    &mut self.eq_bass_db,
+                    -12.0..=12.0,
+                );
+                dsp_changed |= bass_resp.changed;
+                dsp_committed |= bass_resp.committed;
+                let pres_resp = uw::studio_fader_row(
+                    ui,
+                    dark,
+                    "Vocal Presence",
+                    "2.5 kHz",
+                    &mut self.eq_presence_db,
+                    -12.0..=12.0,
+                );
+                dsp_changed |= pres_resp.changed;
+                dsp_committed |= pres_resp.committed;
+                let treb_resp = uw::studio_fader_row(
+                    ui,
+                    dark,
+                    "Treble Air",
+                    "10 kHz",
+                    &mut self.eq_treble_db,
+                    -12.0..=12.0,
+                );
+                dsp_changed |= treb_resp.changed;
+                dsp_committed |= treb_resp.committed;
+            }
             if uw::setting_switch_row(
                 ui,
                 dark,

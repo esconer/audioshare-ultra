@@ -119,6 +119,134 @@ unsafe fn apply_aaudio_profile(builder: *mut AAudioStreamBuilder, profile: AAudi
     }
 }
 
+#[repr(C)]
+struct APerformanceHintManager(c_void);
+#[repr(C)]
+struct APerformanceHintSession(c_void);
+
+type AdpfGetManagerFn = unsafe extern "C" fn() -> *mut APerformanceHintManager;
+type AdpfCreateSessionFn = unsafe extern "C" fn(
+    *mut APerformanceHintManager,
+    *const i32,
+    usize,
+    i64,
+) -> *mut APerformanceHintSession;
+type AdpfUpdateTargetFn = unsafe extern "C" fn(*mut APerformanceHintSession, i64) -> i32;
+type AdpfReportActualFn = unsafe extern "C" fn(*mut APerformanceHintSession, i64) -> i32;
+type AdpfCloseSessionFn = unsafe extern "C" fn(*mut APerformanceHintSession);
+
+struct AdpfSymbols {
+    get_manager: AdpfGetManagerFn,
+    create_session: AdpfCreateSessionFn,
+    update_target: AdpfUpdateTargetFn,
+    report_actual: AdpfReportActualFn,
+    close_session: AdpfCloseSessionFn,
+}
+
+static ADPF_SYMBOLS: std::sync::OnceLock<Option<AdpfSymbols>> = std::sync::OnceLock::new();
+
+/// Resolve Android API 33+ ADPF (`<android/performance_hint.h>`) symbols from
+/// `libandroid.so` via `dlsym` once per process. Returns `None` cleanly on older
+/// Android releases without introducing any link-time dependency.
+#[inline]
+fn adpf_symbols() -> Option<&'static AdpfSymbols> {
+    ADPF_SYMBOLS
+        .get_or_init(|| unsafe {
+            let handle = libc::dlopen(c"libandroid.so".as_ptr(), libc::RTLD_NOW);
+            if handle.is_null() {
+                return None;
+            }
+            let get_manager = libc::dlsym(handle, c"APerformanceHint_getManager".as_ptr());
+            let create_session = libc::dlsym(handle, c"APerformanceHint_createSession".as_ptr());
+            let update_target =
+                libc::dlsym(handle, c"APerformanceHint_updateTargetWorkDuration".as_ptr());
+            let report_actual =
+                libc::dlsym(handle, c"APerformanceHint_reportActualWorkDuration".as_ptr());
+            let close_session = libc::dlsym(handle, c"APerformanceHint_closeSession".as_ptr());
+            if get_manager.is_null()
+                || create_session.is_null()
+                || update_target.is_null()
+                || report_actual.is_null()
+                || close_session.is_null()
+            {
+                return None;
+            }
+            Some(AdpfSymbols {
+                get_manager: core::mem::transmute(get_manager),
+                create_session: core::mem::transmute(create_session),
+                update_target: core::mem::transmute(update_target),
+                report_actual: core::mem::transmute(report_actual),
+                close_session: core::mem::transmute(close_session),
+            })
+        })
+        .as_ref()
+}
+
+/// RAII wrapper around an Android API 33+ `APerformanceHintSession`.
+/// Never invoked inside the AAudio RT callback itself (binder IPC must stay
+/// on the control/RX management path).
+pub struct AdpfHintSession {
+    session: *mut APerformanceHintSession,
+    syms: &'static AdpfSymbols,
+}
+
+unsafe impl Send for AdpfHintSession {}
+
+impl AdpfHintSession {
+    /// Create a hint session covering `tids` with `initial_target_duration_ns`.
+    /// Returns `None` on Android API < 33, invalid TIDs/durations, or when the
+    /// HAL declines to create a session.
+    pub fn create(tids: &[i32], initial_target_duration_ns: i64) -> Option<Self> {
+        if tids.is_empty() || initial_target_duration_ns <= 0 {
+            return None;
+        }
+        let syms = adpf_symbols()?;
+        unsafe {
+            let mgr = (syms.get_manager)();
+            if mgr.is_null() {
+                return None;
+            }
+            let session = (syms.create_session)(
+                mgr,
+                tids.as_ptr(),
+                tids.len(),
+                initial_target_duration_ns,
+            );
+            if session.is_null() {
+                return None;
+            }
+            Some(Self { session, syms })
+        }
+    }
+
+    #[inline]
+    pub fn update_target_work_duration(&self, target_duration_ns: i64) -> bool {
+        if target_duration_ns <= 0 {
+            return false;
+        }
+        unsafe { (self.syms.update_target)(self.session, target_duration_ns) == 0 }
+    }
+
+    #[inline]
+    pub fn report_actual_work_duration(&self, actual_duration_ns: i64) -> bool {
+        if actual_duration_ns <= 0 {
+            return false;
+        }
+        unsafe { (self.syms.report_actual)(self.session, actual_duration_ns) == 0 }
+    }
+}
+
+impl Drop for AdpfHintSession {
+    fn drop(&mut self) {
+        if !self.session.is_null() {
+            unsafe {
+                (self.syms.close_session)(self.session);
+            }
+            self.session = core::ptr::null_mut();
+        }
+    }
+}
+
 type AAudioDataCallback = extern "C" fn(
     stream: *mut AAudioStream,
     user_data: *mut c_void,
@@ -181,18 +309,30 @@ extern "C" {
     fn AAudioStream_close(stream: *mut AAudioStream) -> i32;
 }
 
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
 struct CallbackContext {
     fifo: Arc<BurstDecouplerRing>,
     // The AAudio data callback and the RX/error threads share this
     // context. A `&mut CallbackContext` in the callback would alias the
     // `&CallbackContext` used by `needs_reopen()`/the error callback, so
     // the RNG state is atomic and every access uses a shared reference.
-    dither_rng: AtomicU32,
-    disconnected: AtomicBool,
+    // Each cross-thread or frequently-mutated atomic sits on its own
+    // 64-byte cache line to prevent false sharing on ARM big.LITTLE.
+    dither_rng: CachePadded<AtomicU32>,
+    disconnected: CachePadded<AtomicBool>,
     /// Incremented whenever `pop_exact_or_dither` returns `false` (partial
     /// or empty ring read) so the RX loop can arm a fade-in and widen the
     /// jitter cushion instead of letting silent underruns click.
-    ring_underruns: AtomicU32,
+    ring_underruns: CachePadded<AtomicU32>,
+    /// Kernel TID of the AAudio output callback thread, captured once on the
+    /// first callback so ADPF hint sessions can pin/boost the RT callback
+    /// thread on big cores without ongoing syscall overhead.
+    callback_tid: CachePadded<AtomicI32>,
+    /// Monotonic lock-free count of completed/entered AAudio output callbacks.
+    /// Polled by `CallbackStallWatchdog` to detect a wedged HAL callback thread.
+    callback_count: CachePadded<AtomicU64>,
     /// Actual AAudio output format (`AAUDIO_FORMAT_PCM_FLOAT` or
     /// `AAUDIO_FORMAT_PCM_I16`) stored before `requestStart` so the RT
     /// callback safely matches the HAL buffer layout.
@@ -217,17 +357,21 @@ extern "C" fn aaudio_output_callback(
     }
     unsafe {
         let ctx = &*(user_data as *const CallbackContext);
+        ctx.callback_count.0.fetch_add(1, Ordering::Relaxed);
+        if ctx.callback_tid.0.load(Ordering::Relaxed) == 0 {
+            ctx.callback_tid.0.store(libc::gettid(), Ordering::Relaxed);
+        }
         let format = ctx.actual_format.load(Ordering::Acquire);
         let channels = ctx.actual_channels.load(Ordering::Acquire);
         let frames = num_frames as usize;
-        let mut rng = ctx.dither_rng.load(Ordering::Relaxed);
+        let mut rng = ctx.dither_rng.0.load(Ordering::Relaxed);
         if format == AAUDIO_FORMAT_PCM_FLOAT && channels == 2 {
             // Zero-copy fast path for standard stereo f32 AAudio streams.
             let total_samples = frames * 2;
             let out_slice =
                 core::slice::from_raw_parts_mut(audio_data as *mut f32, total_samples);
             if !ctx.fifo.pop_exact_or_dither(out_slice, &mut rng) {
-                ctx.ring_underruns.fetch_add(1, Ordering::Relaxed);
+                ctx.ring_underruns.0.fetch_add(1, Ordering::Relaxed);
             }
         } else {
             // Chunked zero-allocation conversion path for PCM_I16 or mono HALs.
@@ -273,10 +417,10 @@ extern "C" fn aaudio_output_callback(
                 _ => {}
             }
             if had_underrun {
-                ctx.ring_underruns.fetch_add(1, Ordering::Relaxed);
+                ctx.ring_underruns.0.fetch_add(1, Ordering::Relaxed);
             }
         }
-        ctx.dither_rng.store(rng, Ordering::Relaxed);
+        ctx.dither_rng.0.store(rng, Ordering::Relaxed);
     }
     AAUDIO_CALLBACK_RESULT_CONTINUE
 }
@@ -289,7 +433,7 @@ extern "C" fn aaudio_error_callback(
     if !user_data.is_null() {
         unsafe {
             let ctx = &*(user_data as *const CallbackContext);
-            ctx.disconnected.store(true, Ordering::Release);
+            ctx.disconnected.0.store(true, Ordering::Release);
         }
     }
 }
@@ -303,7 +447,7 @@ pub struct AAudioOutputGuard {
     /// one counter jump cannot re-trigger growth on subsequent polls.
     last_xrun_count: u32,
     /// Timestamp of the last observed XRun (or stream open / last shrink)
-    /// enforcing the 60 s XRun-free cooldown before stepping down.
+    /// enforcing the 20 s XRun-free cooldown before stepping down.
     last_xrun_at: Instant,
     /// Initial buffer size AAudio granted at open; shrink-back never goes
     /// below this floor.
@@ -343,7 +487,7 @@ impl AAudioOutputGuard {
         if self.ctx_ptr.is_null() {
             return true;
         }
-        unsafe { (*self.ctx_ptr).disconnected.load(Ordering::Acquire) }
+        unsafe { (*self.ctx_ptr).disconnected.0.load(Ordering::Acquire) }
     }
 
     /// Number of `BurstDecouplerRing` partial/empty reads observed by the
@@ -353,7 +497,27 @@ impl AAudioOutputGuard {
         if self.ctx_ptr.is_null() {
             return 0;
         }
-        unsafe { (*self.ctx_ptr).ring_underruns.load(Ordering::Relaxed) }
+        unsafe { (*self.ctx_ptr).ring_underruns.0.load(Ordering::Relaxed) }
+    }
+
+    /// Kernel TID of the AAudio output callback thread (`0` until the first
+    /// callback runs), for Android API 33+ ADPF hint session registration.
+    #[inline]
+    pub fn callback_tid(&self) -> i32 {
+        if self.ctx_ptr.is_null() {
+            return 0;
+        }
+        unsafe { (*self.ctx_ptr).callback_tid.0.load(Ordering::Relaxed) }
+    }
+
+    /// Monotonic lock-free count of AAudio output callback invocations since
+    /// this stream opened.
+    #[inline]
+    pub fn callback_count(&self) -> u64 {
+        if self.ctx_ptr.is_null() {
+            return 0;
+        }
+        unsafe { (*self.ctx_ptr).callback_count.0.load(Ordering::Relaxed) }
     }
 
     /// The rate AAudio actually opened, which may be 44.1 kHz on an A2DP
@@ -466,7 +630,9 @@ impl AAudioOutputGuard {
                 return None;
             }
             #[allow(clippy::unnecessary_cast)]
-            let now_ns = (now_ts.tv_sec as i64) * 1_000_000_000 + (now_ts.tv_nsec as i64);
+            let now_ns = (now_ts.tv_sec as i64)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(now_ts.tv_nsec as i64);
             let written = AAudioStream_getFramesWritten(self.stream);
             pending_hardware_delay_ms(
                 frame_position,
@@ -486,8 +652,8 @@ impl AAudioOutputGuard {
 
     /// Open the output stream in one of two deliberately different modes:
     ///
-    /// * `enable_dolby_effects = false`: exclusive MMAP first, game /
-    ///   sonification attributes, spatialization never. This is the
+    /// * `enable_dolby_effects = false`: exclusive MMAP first, MEDIA /
+    ///   MUSIC attributes, spatialization never. This is the
     ///   lowest-latency path and bypasses AudioFlinger effects.
     /// * `enable_dolby_effects = true`: shared mixer with media / music
     ///   attributes and automatic spatialization so OEM Dolby Atmos,
@@ -560,9 +726,11 @@ impl AAudioOutputGuard {
 
             let ctx = Box::new(CallbackContext {
                 fifo,
-                dither_rng: AtomicU32::new(0x1357_9BDF),
-                disconnected: AtomicBool::new(false),
-                ring_underruns: AtomicU32::new(0),
+                dither_rng: CachePadded(AtomicU32::new(0x1357_9BDF)),
+                disconnected: CachePadded(AtomicBool::new(false)),
+                ring_underruns: CachePadded(AtomicU32::new(0)),
+                callback_tid: CachePadded(AtomicI32::new(0)),
+                callback_count: CachePadded(AtomicU64::new(0)),
                 actual_format: AtomicI32::new(requested_format),
                 actual_channels: AtomicI32::new(2),
                 scratch: core::cell::UnsafeCell::new([0.0f32; 512]),
@@ -712,7 +880,7 @@ impl AAudioOutputGuard {
                     "output started: rate={}Hz burst={} buf={}/{} sharing={} perf={} mmap={}",
                     actual_sample_rate,
                     raw_burst,
-                    AAudioStream_getBufferSizeInFrames(stream),
+                    current_buf_frames,
                     cap_for_burst,
                     granted_sharing_mode,
                     granted_performance_mode,
@@ -756,15 +924,23 @@ impl Drop for AAudioOutputGuard {
     }
 }
 
-/// `AAUDIO_INPUT_PRESET_VOICE_PERFORMANCE` (Android API 29+): requests the
-/// HAL's lowest-latency real-time voice capture path (MMAP / fast track).
-const AAUDIO_INPUT_PRESET_VOICE_PERFORMANCE: i32 = 10;
+/// `AAUDIO_INPUT_PRESET_VOICE_RECOGNITION` (Android API 28+): clean voice capture
+/// with normal hardware preamp gain and without aggressive OEM call AEC/NS fighting
+/// PC-side RNNoise. Avoids `VOICE_PERFORMANCE` (10), which routes to raw/unprocessed
+/// `-20..-26 dB` MMAP on Qualcomm/OnePlus OxygenOS HALs.
+const AAUDIO_INPUT_PRESET_VOICE_RECOGNITION: i32 = 6;
+
+/// Returns the AAudio input preset used for `LOW_LATENCY` microphone capture profiles.
+#[inline]
+pub(crate) const fn aaudio_input_preset_for_capture() -> i32 {
+    AAUDIO_INPUT_PRESET_VOICE_RECOGNITION
+}
 
 struct InputContext {
     fifo: Arc<BurstDecouplerRing>,
     wake_thread: Option<std::thread::Thread>,
     wake_threshold_samples: usize,
-    disconnected: AtomicBool,
+    disconnected: CachePadded<AtomicBool>,
     /// Granted AAudio sample format (`AAUDIO_FORMAT_PCM_FLOAT` or
     /// `AAUDIO_FORMAT_PCM_I16`). Many Android capture HALs only grant I16.
     actual_format: i32,
@@ -859,7 +1035,7 @@ extern "C" fn aaudio_input_error_callback(
     if !user_data.is_null() {
         unsafe {
             let ctx = &*(user_data as *const InputContext);
-            ctx.disconnected.store(true, Ordering::Release);
+            ctx.disconnected.0.store(true, Ordering::Release);
         }
     }
 }
@@ -877,7 +1053,7 @@ impl AAudioInputGuard {
         if self.ctx_ptr.is_null() {
             return true;
         }
-        unsafe { (*self.ctx_ptr).disconnected.load(Ordering::Acquire) }
+        unsafe { (*self.ctx_ptr).disconnected.0.load(Ordering::Acquire) }
     }
 
     /// Open a low-latency microphone stream and expand it to the stereo
@@ -975,7 +1151,7 @@ impl AAudioInputGuard {
                 fifo,
                 wake_thread,
                 wake_threshold_samples,
-                disconnected: AtomicBool::new(false),
+                disconnected: CachePadded(AtomicBool::new(false)),
                 actual_format: format,
                 actual_channels: 1,
                 needs_resample: false,
@@ -993,7 +1169,7 @@ impl AAudioInputGuard {
                     aaudio_builder_symbol(b"AAudioStreamBuilder_setInputPreset\0")
                 {
                     let set_preset: SetI32Fn = core::mem::transmute(sym);
-                    set_preset(builder, AAUDIO_INPUT_PRESET_VOICE_PERFORMANCE);
+                    set_preset(builder, aaudio_input_preset_for_capture());
                 }
             }
             AAudioStreamBuilder_setSampleRate(builder, requested_rate);
@@ -1126,5 +1302,14 @@ mod tests {
         // Overflow guard: values above i32::MAX / 2 must never wrap negative.
         assert!(!guard_with_buf((i32::MAX as u32) / 2 + 1, 192).is_double_buffered());
         assert!(!guard_with_buf(u32::MAX, i32::MAX).is_double_buffered());
+    }
+
+    #[test]
+    fn test_aaudio_input_preset_uses_voice_recognition() {
+        assert_eq!(aaudio_input_preset_for_capture(), 6);
+        assert_eq!(
+            aaudio_input_preset_for_capture(),
+            AAUDIO_INPUT_PRESET_VOICE_RECOGNITION
+        );
     }
 }

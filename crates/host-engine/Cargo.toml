@@ -23,6 +23,9 @@ libc = "0.2"
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
     "Win32_System_Threading",
 ] }
 windows = { version = "0.58", features = [
@@ -36,3 +39,6 @@ windows = { version = "0.58", features = [
     "Win32_Security",
 ] }
 windows-core = "0.58"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

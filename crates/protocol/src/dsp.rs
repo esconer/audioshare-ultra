@@ -16,6 +16,11 @@ const SINC_TAPS: usize = 20;
 const SINC_CENTER: usize = 9;
 const SINC_PHASES: usize = 128;
 
+#[repr(C, align(64))]
+struct AlignedSincTable {
+    rows: [[f32; SINC_TAPS]; SINC_PHASES + 1],
+}
+
 fn bessel_i0(x: f64) -> f64 {
     let mut sum = 1.0f64;
     let mut term = 1.0f64;
@@ -69,8 +74,12 @@ fn build_sinc_table(fc: f64) -> [[f32; SINC_TAPS]; SINC_PHASES + 1] {
 }
 
 fn sinc_table() -> &'static [[f32; SINC_TAPS]; SINC_PHASES + 1] {
-    static TABLE: OnceLock<[[f32; SINC_TAPS]; SINC_PHASES + 1]> = OnceLock::new();
-    TABLE.get_or_init(|| build_sinc_table(0.96))
+    static TABLE: OnceLock<AlignedSincTable> = OnceLock::new();
+    &TABLE
+        .get_or_init(|| AlignedSincTable {
+            rows: build_sinc_table(0.96),
+        })
+        .rows
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -81,6 +90,8 @@ const DSP_CPU_AVX512F: u8 = 0x01;
 const DSP_CPU_AVX512F_DQ: u8 = 0x02;
 #[cfg(target_arch = "x86_64")]
 const DSP_CPU_AVX2: u8 = 0x04;
+#[cfg(target_arch = "x86_64")]
+const DSP_CPU_AVX2_FMA: u8 = 0x08;
 
 #[cfg(target_arch = "x86_64")]
 static DSP_CPU_FLAGS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -98,6 +109,9 @@ fn init_dsp_cpu_flags() -> u8 {
     }
     if std::arch::is_x86_feature_detected!("avx2") {
         flags |= DSP_CPU_AVX2;
+        if std::arch::is_x86_feature_detected!("fma") {
+            flags |= DSP_CPU_AVX2_FMA;
+        }
     }
     DSP_CPU_FLAGS.store(flags, std::sync::atomic::Ordering::Relaxed);
     flags
@@ -747,11 +761,33 @@ unsafe fn interpolate_sinc_kernel_avx2_fma(
     }
 }
 
+/// Computes the clamped polyphase table index `idx in 0..SINC_PHASES` and
+/// fractional interpolation weight `alpha in [0.0, 1.0]` for any finite phase.
+/// Extracted so Kani can exhaustively verify table-index bounds (`idx + 1 <= SINC_PHASES`).
+#[inline(always)]
+fn sinc_phase_index_alpha(phase: f64) -> (usize, f32) {
+    let frac = (phase as f32).clamp(0.0, 1.0);
+    let scaled = frac * (SINC_PHASES as f32);
+    let idx = (scaled as usize).min(SINC_PHASES - 1);
+    let alpha = scaled - (idx as f32);
+    (idx, alpha)
+}
+
+/// Fast-path phase index/alpha when caller already guarantees `0.0 <= phase < 1.0`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn sinc_phase_index_alpha_unit(phase: f64) -> (usize, f32) {
+    let scaled = (phase as f32) * (SINC_PHASES as f32);
+    let idx = (scaled as usize).min(SINC_PHASES - 1);
+    let alpha = scaled - (idx as f32);
+    (idx, alpha)
+}
+
 /// Hoisted AVX-512F+FMA 20-tap Kaiser-sinc resampler over a contiguous planar
 /// history+input window (`buf_l`/`buf_r` of length `SINC_TAPS + in_avail`).
-/// Eliminates per-sample `copy_within` history shifts, per-sample feature
-/// detection, and per-sample function call overhead; processes 16 taps in a
-/// single ZMM + 4 taps in an XMM.
+/// Uses 4-frame batched phase calculation to break the serial `p += ratio` ->
+/// table-load -> FMA dependency chain, and a merged L/R horizontal reduction
+/// with a single 64-bit stereo store per frame.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f", enable = "fma")]
 unsafe fn resample_window_avx512_fma(
@@ -771,26 +807,22 @@ unsafe fn resample_window_avx512_fma(
         let mut out_idx = 0usize;
         let out_ptr = out_stereo.as_mut_ptr();
 
-        macro_rules! eval_sinc_avx512 {
-            () => {{
-                let frac = (p as f32).clamp(0.0, 1.0);
-                let scaled = frac * (SINC_PHASES as f32);
-                let idx = (scaled as usize).min(SINC_PHASES - 1);
-                let alpha = scaled - (idx as f32);
-                let row0 = table.get_unchecked(idx).as_ptr();
-                let row1 = table.get_unchecked(idx + 1).as_ptr();
+        macro_rules! eval_sinc_avx512_at {
+            ($base_v:expr, $idx_v:expr, $alpha_v:expr, $out_i:expr) => {{
+                let row0 = table.get_unchecked($idx_v).as_ptr();
+                let row1 = table.get_unchecked($idx_v + 1).as_ptr();
 
                 // Taps 0..16 in one 512-bit ZMM using single-broadcast lerp:
                 // r0 + (r1 - r0) * alpha
-                let v_al = _mm512_set1_ps(alpha);
+                let v_al = _mm512_set1_ps($alpha_v);
                 let r0_0 = _mm512_loadu_ps(row0);
                 let w0 = _mm512_fmadd_ps(
                     _mm512_sub_ps(_mm512_loadu_ps(row1), r0_0),
                     v_al,
                     r0_0,
                 );
-                let acc_l = _mm512_mul_ps(_mm512_loadu_ps(buf_l.add(base)), w0);
-                let acc_r = _mm512_mul_ps(_mm512_loadu_ps(buf_r.add(base)), w0);
+                let acc_l = _mm512_mul_ps(_mm512_loadu_ps(buf_l.add($base_v)), w0);
+                let acc_r = _mm512_mul_ps(_mm512_loadu_ps(buf_r.add($base_v)), w0);
 
                 // Taps 16..20 in one 128-bit XMM reusing low 128-bit lane of v_al
                 let v_al4 = _mm512_castps512_ps128(v_al);
@@ -800,28 +832,27 @@ unsafe fn resample_window_avx512_fma(
                     v_al4,
                     r0_1,
                 );
-                let tail_l = _mm_mul_ps(_mm_loadu_ps(buf_l.add(base + 16)), w1);
-                let tail_r = _mm_mul_ps(_mm_loadu_ps(buf_r.add(base + 16)), w1);
+                let tail_l = _mm_mul_ps(_mm_loadu_ps(buf_l.add($base_v + 16)), w1);
+                let tail_r = _mm_mul_ps(_mm_loadu_ps(buf_r.add($base_v + 16)), w1);
 
-                // Pure AVX-512F reduction (no AVX-512DQ extractf32x8): 4x128-bit lanes + tail
+                // Pure AVX-512F reduction (no AVX-512DQ) + merged stereo store
                 let l0 = _mm512_castps512_ps128(acc_l);
                 let l1 = _mm512_extractf32x4_ps(acc_l, 1);
                 let l2 = _mm512_extractf32x4_ps(acc_l, 2);
                 let l3 = _mm512_extractf32x4_ps(acc_l, 3);
                 let sum_l4 = _mm_add_ps(_mm_add_ps(_mm_add_ps(l0, l1), _mm_add_ps(l2, l3)), tail_l);
-                let pair_l = _mm_add_ps(sum_l4, _mm_movehdup_ps(sum_l4));
-                let res_l = _mm_cvtss_f32(_mm_add_ss(pair_l, _mm_movehl_ps(pair_l, pair_l)));
 
                 let r0 = _mm512_castps512_ps128(acc_r);
                 let r1 = _mm512_extractf32x4_ps(acc_r, 1);
                 let r2 = _mm512_extractf32x4_ps(acc_r, 2);
                 let r3 = _mm512_extractf32x4_ps(acc_r, 3);
                 let sum_r4 = _mm_add_ps(_mm_add_ps(_mm_add_ps(r0, r1), _mm_add_ps(r2, r3)), tail_r);
-                let pair_r = _mm_add_ps(sum_r4, _mm_movehdup_ps(sum_r4));
-                let res_r = _mm_cvtss_f32(_mm_add_ss(pair_r, _mm_movehl_ps(pair_r, pair_r)));
 
-                *out_ptr.add(out_idx * 2) = res_l;
-                *out_ptr.add(out_idx * 2 + 1) = res_r;
+                let lo = _mm_unpacklo_ps(sum_l4, sum_r4);
+                let hi = _mm_unpackhi_ps(sum_l4, sum_r4);
+                let lr01 = _mm_add_ps(lo, hi);
+                let lr = _mm_add_ps(lr01, _mm_movehl_ps(lr01, lr01));
+                _mm_store_sd(out_ptr.add($out_i * 2) as *mut f64, _mm_castps_pd(lr));
             }};
         }
 
@@ -832,7 +863,8 @@ unsafe fn resample_window_avx512_fma(
                         *out_ptr.add(out_idx * 2) = *buf_l.add(base + SINC_CENTER);
                         *out_ptr.add(out_idx * 2 + 1) = *buf_r.add(base + SINC_CENTER);
                     } else {
-                        eval_sinc_avx512!();
+                        let (idx, alpha) = sinc_phase_index_alpha(p);
+                        eval_sinc_avx512_at!(base, idx, alpha, out_idx);
                     }
                     out_idx += 1;
                     p += ratio;
@@ -846,9 +878,53 @@ unsafe fn resample_window_avx512_fma(
                 }
             }
         } else {
-            loop {
-                while p < 1.0 && out_idx < max_out_frames {
-                    eval_sinc_avx512!();
+            // Fast 4-frame batched path when p is finite in [0, 1) and ratio is finite >= 0.
+            let mut batch_exhausted = false;
+            if ratio.is_finite() && ratio >= 0.0 && (0.0..1.0).contains(&p) && base < in_avail {
+                let mut bases = [0usize; 4];
+                let mut idxs = [0usize; 4];
+                let mut alphas = [0.0f32; 4];
+                while out_idx + 4 <= max_out_frames && base < in_avail {
+                    let mut filled = 0usize;
+                    while filled < 4 {
+                        let (idx, alpha) = sinc_phase_index_alpha_unit(p);
+                        bases[filled] = base;
+                        idxs[filled] = idx;
+                        alphas[filled] = alpha;
+                        filled += 1;
+                        p += ratio;
+                        while p >= 1.0 && base < in_avail {
+                            base += 1;
+                            p -= 1.0;
+                        }
+                        if p >= 1.0 || base >= in_avail {
+                            break;
+                        }
+                    }
+                    if filled == 4 {
+                        eval_sinc_avx512_at!(bases[0], idxs[0], alphas[0], out_idx);
+                        eval_sinc_avx512_at!(bases[1], idxs[1], alphas[1], out_idx + 1);
+                        eval_sinc_avx512_at!(bases[2], idxs[2], alphas[2], out_idx + 2);
+                        eval_sinc_avx512_at!(bases[3], idxs[3], alphas[3], out_idx + 3);
+                        out_idx += 4;
+                    } else {
+                        for k in 0..filled {
+                            eval_sinc_avx512_at!(bases[k], idxs[k], alphas[k], out_idx + k);
+                        }
+                        out_idx += filled;
+                        batch_exhausted = true;
+                        break;
+                    }
+                }
+                if base >= in_avail {
+                    batch_exhausted = true;
+                }
+            }
+            if !batch_exhausted {
+                loop {
+                    while p < 1.0 && out_idx < max_out_frames {
+                    let (idx, alpha) = sinc_phase_index_alpha(p);
+                    eval_sinc_avx512_at!(base, idx, alpha, out_idx);
                     out_idx += 1;
                     p += ratio;
                 }
@@ -856,8 +932,9 @@ unsafe fn resample_window_avx512_fma(
                     base += 1;
                     p -= 1.0;
                 }
-                if out_idx >= max_out_frames || base >= in_avail {
-                    break;
+                    if out_idx >= max_out_frames || base >= in_avail {
+                        break;
+                    }
                 }
             }
         }
@@ -868,8 +945,8 @@ unsafe fn resample_window_avx512_fma(
 
 /// Hoisted AVX2+FMA 20-tap Kaiser-sinc resampler over a contiguous planar
 /// history+input window (`buf_l`/`buf_r` of length `SINC_TAPS + in_avail`).
-/// Eliminates per-sample `copy_within` history shifts and per-sample feature
-/// detection; processes 8+8 taps in YMM + 4 taps in XMM.
+/// Uses 4-frame batched phase calculation and merged L/R horizontal reduction
+/// with a single 64-bit stereo store per frame.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "fma")]
 unsafe fn resample_window_avx2_fma(
@@ -889,17 +966,13 @@ unsafe fn resample_window_avx2_fma(
         let mut out_idx = 0usize;
         let out_ptr = out_stereo.as_mut_ptr();
 
-        macro_rules! eval_sinc_avx2 {
-            () => {{
-                let frac = (p as f32).clamp(0.0, 1.0);
-                let scaled = frac * (SINC_PHASES as f32);
-                let idx = (scaled as usize).min(SINC_PHASES - 1);
-                let alpha = scaled - (idx as f32);
-                let row0 = table.get_unchecked(idx).as_ptr();
-                let row1 = table.get_unchecked(idx + 1).as_ptr();
+        macro_rules! eval_sinc_avx2_at {
+            ($base_v:expr, $idx_v:expr, $alpha_v:expr, $out_i:expr) => {{
+                let row0 = table.get_unchecked($idx_v).as_ptr();
+                let row1 = table.get_unchecked($idx_v + 1).as_ptr();
 
                 // Single-broadcast lerp: r0 + (r1 - r0) * alpha
-                let v_al = _mm256_set1_ps(alpha);
+                let v_al = _mm256_set1_ps($alpha_v);
 
                 let r0_0 = _mm256_loadu_ps(row0);
                 let w0 = _mm256_fmadd_ps(
@@ -907,8 +980,8 @@ unsafe fn resample_window_avx2_fma(
                     v_al,
                     r0_0,
                 );
-                let mut acc_l = _mm256_mul_ps(_mm256_loadu_ps(buf_l.add(base)), w0);
-                let mut acc_r = _mm256_mul_ps(_mm256_loadu_ps(buf_r.add(base)), w0);
+                let mut acc_l = _mm256_mul_ps(_mm256_loadu_ps(buf_l.add($base_v)), w0);
+                let mut acc_r = _mm256_mul_ps(_mm256_loadu_ps(buf_r.add($base_v)), w0);
 
                 let r0_1 = _mm256_loadu_ps(row0.add(8));
                 let w1 = _mm256_fmadd_ps(
@@ -916,8 +989,8 @@ unsafe fn resample_window_avx2_fma(
                     v_al,
                     r0_1,
                 );
-                acc_l = _mm256_fmadd_ps(_mm256_loadu_ps(buf_l.add(base + 8)), w1, acc_l);
-                acc_r = _mm256_fmadd_ps(_mm256_loadu_ps(buf_r.add(base + 8)), w1, acc_r);
+                acc_l = _mm256_fmadd_ps(_mm256_loadu_ps(buf_l.add($base_v + 8)), w1, acc_l);
+                acc_r = _mm256_fmadd_ps(_mm256_loadu_ps(buf_r.add($base_v + 8)), w1, acc_r);
 
                 // Reuse low 128-bit lane of v_al instead of re-broadcasting _mm_set1_ps.
                 let v_al4 = _mm256_castps256_ps128(v_al);
@@ -927,25 +1000,22 @@ unsafe fn resample_window_avx2_fma(
                     v_al4,
                     r0_2,
                 );
-                let tail_l = _mm_mul_ps(_mm_loadu_ps(buf_l.add(base + 16)), w2);
-                let tail_r = _mm_mul_ps(_mm_loadu_ps(buf_r.add(base + 16)), w2);
+                let tail_l = _mm_mul_ps(_mm_loadu_ps(buf_l.add($base_v + 16)), w2);
+                let tail_r = _mm_mul_ps(_mm_loadu_ps(buf_r.add($base_v + 16)), w2);
 
                 let sum_l4 = _mm_add_ps(
                     _mm_add_ps(_mm256_castps256_ps128(acc_l), _mm256_extractf128_ps(acc_l, 1)),
                     tail_l,
                 );
-                let pair_l = _mm_add_ps(sum_l4, _mm_movehdup_ps(sum_l4));
-                let res_l = _mm_cvtss_f32(_mm_add_ss(pair_l, _mm_movehl_ps(pair_l, pair_l)));
-
                 let sum_r4 = _mm_add_ps(
                     _mm_add_ps(_mm256_castps256_ps128(acc_r), _mm256_extractf128_ps(acc_r, 1)),
                     tail_r,
                 );
-                let pair_r = _mm_add_ps(sum_r4, _mm_movehdup_ps(sum_r4));
-                let res_r = _mm_cvtss_f32(_mm_add_ss(pair_r, _mm_movehl_ps(pair_r, pair_r)));
-
-                *out_ptr.add(out_idx * 2) = res_l;
-                *out_ptr.add(out_idx * 2 + 1) = res_r;
+                let lo = _mm_unpacklo_ps(sum_l4, sum_r4);
+                let hi = _mm_unpackhi_ps(sum_l4, sum_r4);
+                let lr01 = _mm_add_ps(lo, hi);
+                let lr = _mm_add_ps(lr01, _mm_movehl_ps(lr01, lr01));
+                _mm_store_sd(out_ptr.add($out_i * 2) as *mut f64, _mm_castps_pd(lr));
             }};
         }
 
@@ -956,7 +1026,8 @@ unsafe fn resample_window_avx2_fma(
                         *out_ptr.add(out_idx * 2) = *buf_l.add(base + SINC_CENTER);
                         *out_ptr.add(out_idx * 2 + 1) = *buf_r.add(base + SINC_CENTER);
                     } else {
-                        eval_sinc_avx2!();
+                        let (idx, alpha) = sinc_phase_index_alpha(p);
+                        eval_sinc_avx2_at!(base, idx, alpha, out_idx);
                     }
                     out_idx += 1;
                     p += ratio;
@@ -970,9 +1041,52 @@ unsafe fn resample_window_avx2_fma(
                 }
             }
         } else {
-            loop {
-                while p < 1.0 && out_idx < max_out_frames {
-                    eval_sinc_avx2!();
+            let mut batch_exhausted = false;
+            if ratio.is_finite() && ratio >= 0.0 && (0.0..1.0).contains(&p) && base < in_avail {
+                let mut bases = [0usize; 4];
+                let mut idxs = [0usize; 4];
+                let mut alphas = [0.0f32; 4];
+                while out_idx + 4 <= max_out_frames && base < in_avail {
+                    let mut filled = 0usize;
+                    while filled < 4 {
+                        let (idx, alpha) = sinc_phase_index_alpha_unit(p);
+                        bases[filled] = base;
+                        idxs[filled] = idx;
+                        alphas[filled] = alpha;
+                        filled += 1;
+                        p += ratio;
+                        while p >= 1.0 && base < in_avail {
+                            base += 1;
+                            p -= 1.0;
+                        }
+                        if p >= 1.0 || base >= in_avail {
+                            break;
+                        }
+                    }
+                    if filled == 4 {
+                        eval_sinc_avx2_at!(bases[0], idxs[0], alphas[0], out_idx);
+                        eval_sinc_avx2_at!(bases[1], idxs[1], alphas[1], out_idx + 1);
+                        eval_sinc_avx2_at!(bases[2], idxs[2], alphas[2], out_idx + 2);
+                        eval_sinc_avx2_at!(bases[3], idxs[3], alphas[3], out_idx + 3);
+                        out_idx += 4;
+                    } else {
+                        for k in 0..filled {
+                            eval_sinc_avx2_at!(bases[k], idxs[k], alphas[k], out_idx + k);
+                        }
+                        out_idx += filled;
+                        batch_exhausted = true;
+                        break;
+                    }
+                }
+                if base >= in_avail {
+                    batch_exhausted = true;
+                }
+            }
+            if !batch_exhausted {
+                loop {
+                    while p < 1.0 && out_idx < max_out_frames {
+                    let (idx, alpha) = sinc_phase_index_alpha(p);
+                    eval_sinc_avx2_at!(base, idx, alpha, out_idx);
                     out_idx += 1;
                     p += ratio;
                 }
@@ -980,8 +1094,9 @@ unsafe fn resample_window_avx2_fma(
                     base += 1;
                     p -= 1.0;
                 }
-                if out_idx >= max_out_frames || base >= in_avail {
-                    break;
+                    if out_idx >= max_out_frames || base >= in_avail {
+                        break;
+                    }
                 }
             }
         }
@@ -1284,10 +1399,20 @@ unsafe fn aa_biquad_cascaded_pipelined_fma(
         }
 
         let b0 = _mm_setr_ps(s1.b0, s1.b0, s2.b0, s2.b0);
-        let b1 = _mm_setr_ps(s1.b1, s1.b1, s2.b1, s2.b1);
-        let b2 = _mm_setr_ps(s1.b2, s1.b2, s2.b2, s2.b2);
-        let a1 = _mm_setr_ps(s1.a1, s1.a1, s2.a1, s2.a1);
-        let a2 = _mm_setr_ps(s1.a2, s1.a2, s2.a2, s2.a2);
+        let c1 = _mm_setr_ps(
+            s1.b1 - s1.a1 * s1.b0,
+            s1.b1 - s1.a1 * s1.b0,
+            s2.b1 - s2.a1 * s2.b0,
+            s2.b1 - s2.a1 * s2.b0,
+        );
+        let c2 = _mm_setr_ps(
+            s1.b2 - s1.a2 * s1.b0,
+            s1.b2 - s1.a2 * s1.b0,
+            s2.b2 - s2.a2 * s2.b0,
+            s2.b2 - s2.a2 * s2.b0,
+        );
+        let neg_a1 = _mm_setr_ps(-s1.a1, -s1.a1, -s2.a1, -s2.a1);
+        let neg_a2 = _mm_setr_ps(-s1.a2, -s1.a2, -s2.a2, -s2.a2);
         let mut z1 = _mm_setr_ps(s1.z1_l, s1.z1_r, s2.z1_l, s2.z1_r);
         let mut z2 = _mm_setr_ps(s1.z2_l, s1.z2_r, s2.z2_l, s2.z2_r);
         let mut y1_prev = _mm_setr_ps(y1_0_l, y1_0_r, 0.0, 0.0);
@@ -1296,8 +1421,11 @@ unsafe fn aa_biquad_cascaded_pipelined_fma(
             let in_k = _mm_castpd_ps(_mm_load_sd(in_ptr.add(k * 2) as *const f64));
             let x = _mm_movelh_ps(in_k, y1_prev);
             let y = _mm_fmadd_ps(b0, x, z1);
-            z1 = _mm_fnmadd_ps(a1, y, _mm_fmadd_ps(b1, x, z2));
-            z2 = _mm_fnmadd_ps(a2, y, _mm_mul_ps(b2, x));
+            let t1 = _mm_fmadd_ps(c1, x, z2);
+            let t2 = _mm_mul_ps(c2, x);
+            let next_z1 = _mm_fmadd_ps(neg_a1, z1, t1);
+            z2 = _mm_fmadd_ps(neg_a2, z1, t2);
+            z1 = next_z1;
 
             let hi = _mm_movehl_ps(y, y);
             _mm_store_ss(l_ptr.add(k - 1), hi);
@@ -1328,13 +1456,13 @@ unsafe fn aa_biquad_cascaded_pipelined_fma(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f", enable = "avx512dq")]
-unsafe fn sanitize_add_antidenormal_avx512(src: &[f32], dst: &mut [f32]) {
+unsafe fn sanitize_add_antidenormal_avx512(src: &[f32], dst: &mut [core::mem::MaybeUninit<f32>]) {
     unsafe {
         use core::arch::x86_64::*;
         const ANTI_DENORMAL: f32 = 1.0e-25;
         let len = src.len().min(dst.len());
         let s_ptr = src.as_ptr();
-        let d_ptr = dst.as_mut_ptr();
+        let d_ptr = dst.as_mut_ptr() as *mut f32;
         let neg_lim = _mm512_set1_ps(-1.0e6);
         let pos_lim = _mm512_set1_ps(1.0e6);
         let ad = _mm512_set1_ps(ANTI_DENORMAL);
@@ -1396,13 +1524,13 @@ unsafe fn sanitize_deinterleave_stereo_avx2(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn sanitize_add_antidenormal_avx2(src: &[f32], dst: &mut [f32]) {
+unsafe fn sanitize_add_antidenormal_avx2(src: &[f32], dst: &mut [core::mem::MaybeUninit<f32>]) {
     unsafe {
         use core::arch::x86_64::*;
         const ANTI_DENORMAL: f32 = 1.0e-25;
         let len = src.len().min(dst.len());
         let s_ptr = src.as_ptr();
-        let d_ptr = dst.as_mut_ptr();
+        let d_ptr = dst.as_mut_ptr() as *mut f32;
         let neg_lim = _mm256_set1_ps(-1.0e6);
         let pos_lim = _mm256_set1_ps(1.0e6);
         let sign_mask = _mm256_set1_ps(-0.0);
@@ -1659,32 +1787,37 @@ impl ClockDriftResampler {
         if self.has_fma {
             const MAX_BATCH: usize = 256;
             let mut offset = 0usize;
-            let mut san = [0.0f32; MAX_BATCH * 2];
+            let mut san = [core::mem::MaybeUninit::<f32>::uninit(); MAX_BATCH * 2];
             while offset < frames {
                 let n = (frames - offset).min(MAX_BATCH);
+                let n2 = n * 2;
                 let src_slice = &in_stereo[offset * 2..(offset + n) * 2];
+                // SAFETY: Each branch initializes every element of `san[..n2]` via
+                // `MaybeUninit::write` or raw SIMD stores without ever creating `&mut [f32]`
+                // over uninitialized bytes.
                 if self.has_avx512f_dq {
-                    // SAFETY: `san[..n*2]` matches `src_slice`, gated 1-to-1 by AVX-512F+DQ.
                     unsafe {
-                        sanitize_add_antidenormal_avx512(src_slice, &mut san[..n * 2]);
+                        sanitize_add_antidenormal_avx512(src_slice, &mut san[..n2]);
                     }
                 } else if self.has_avx2 {
-                    // SAFETY: `san[..n*2]` matches `src_slice`, gated 1-to-1 by AVX2.
                     unsafe {
-                        sanitize_add_antidenormal_avx2(src_slice, &mut san[..n * 2]);
+                        sanitize_add_antidenormal_avx2(src_slice, &mut san[..n2]);
                     }
                 } else {
                     const ANTI_DENORMAL: f32 = 1.0e-25;
-                    for i in 0..n * 2 {
-                        san[i] = sanitize_f32_scalar(src_slice[i]) + ANTI_DENORMAL;
+                    for i in 0..n2 {
+                        san[i].write(sanitize_f32_scalar(src_slice[i]) + ANTI_DENORMAL);
                     }
                 }
-                // SAFETY: `san`, `dst_l`, `dst_r` all cover `n` frames; gated 1-to-1 by FMA.
+                // SAFETY: All `n2` elements in `san[..n2]` have been initialized above.
+                let san_slice =
+                    unsafe { core::slice::from_raw_parts(san.as_ptr() as *const f32, n2) };
+                // SAFETY: `san_slice`, `dst_l`, `dst_r` all cover `n` frames; gated 1-to-1 by FMA.
                 unsafe {
                     aa_biquad_cascaded_pipelined_fma(
                         &mut self.aa_stage1,
                         &mut self.aa_stage2,
-                        &san[..n * 2],
+                        san_slice,
                         dst_l.add(offset),
                         dst_r.add(offset),
                         n,
@@ -1919,10 +2052,8 @@ impl ClockDriftResampler {
 
         #[cfg(target_arch = "x86_64")]
         {
-            if std::arch::is_x86_feature_detected!("avx2")
-                && std::arch::is_x86_feature_detected!("fma")
-            {
-                // SAFETY: All slices are fixed-size [f32; 20] and gated by AVX2+FMA detection.
+            if (dsp_cpu_flags() & DSP_CPU_AVX2_FMA) != 0 {
+                // SAFETY: All slices are fixed-size [f32; 20] and gated by cached AVX2+FMA detection.
                 return unsafe {
                     interpolate_sinc_kernel_avx2_fma(hist_l, hist_r, row0, row1, one_minus, alpha)
                 };
@@ -2148,7 +2279,14 @@ impl ClockDriftResampler {
                 let rem_in = in_frames - in_idx;
                 let rem_out = max_out_frames - out_idx;
                 let limit = rem_in.min(CHUNK);
-                let chunk = self.needed_input_frames_capped(rem_out, limit);
+                // When the AA filter is inactive, deinterleave+sanitize is stateless
+                // and `resample_window_*` stops at `rem_out` and returns exact `consumed`,
+                // so calling the serial f64 `needed_input_frames_capped` loop is redundant.
+                let chunk = if self.aa_active {
+                    self.needed_input_frames_capped(rem_out, limit)
+                } else {
+                    limit
+                };
                 let bl_ptr = buf_l.as_mut_ptr() as *mut f32;
                 let br_ptr = buf_r.as_mut_ptr() as *mut f32;
                 // SAFETY: `0..SINC_TAPS` are initialized from `self.hist_l`/`self.hist_r` and
@@ -2175,9 +2313,12 @@ impl ClockDriftResampler {
                     {
                         // SAFETY: `bl`/`br` have `SINC_TAPS + chunk` valid floats,
                         // `out_slice` has `rem_out * 2` floats, and each tier is gated 1-to-1.
-                        if self.has_avx512f_fma {
+                        // Prefer AVX2+FMA over AVX-512F+FMA on 20-tap polyphase sinc:
+                        // empirical bench shows 922 ns (AVX2) vs 1205 ns (AVX-512F)
+                        // because AVX2 avoids ZMM extractf32x4 lane-crossing stalls.
+                        if self.has_avx2_fma {
                             unsafe {
-                                resample_window_avx512_fma(
+                                resample_window_avx2_fma(
                                     bl.as_ptr(),
                                     br.as_ptr(),
                                     chunk,
@@ -2187,9 +2328,9 @@ impl ClockDriftResampler {
                                     table,
                                 )
                             }
-                        } else if self.has_avx2_fma {
+                        } else if self.has_avx512f_fma {
                             unsafe {
-                                resample_window_avx2_fma(
+                                resample_window_avx512_fma(
                                     bl.as_ptr(),
                                     br.as_ptr(),
                                     chunk,
@@ -2366,9 +2507,9 @@ impl ClockDriftResampler {
                 {
                     // SAFETY: `buf_l`/`buf_r` have `SINC_TAPS + pull_frames` valid floats,
                     // `out_slice` has `rem_out * 2` floats, each tier gated 1-to-1.
-                    if self.has_avx512f_fma {
+                    if self.has_avx2_fma {
                         unsafe {
-                            resample_window_avx512_fma(
+                            resample_window_avx2_fma(
                                 buf_l.as_ptr(),
                                 buf_r.as_ptr(),
                                 pull_frames,
@@ -2378,9 +2519,9 @@ impl ClockDriftResampler {
                                 table,
                             )
                         }
-                    } else if self.has_avx2_fma {
+                    } else if self.has_avx512f_fma {
                         unsafe {
-                            resample_window_avx2_fma(
+                            resample_window_avx512_fma(
                                 buf_l.as_ptr(),
                                 buf_r.as_ptr(),
                                 pull_frames,
@@ -2725,18 +2866,34 @@ const FIFO_MASK: usize = FIFO_CAPACITY - 1;
 #[repr(align(64))]
 struct CachePadded<T>(T);
 
+struct ActiveFlagGuard<'a>(&'a AtomicBool);
+
+impl Drop for ActiveFlagGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 pub struct BurstDecouplerRing {
     write_idx: CachePadded<AtomicUsize>,
     read_idx: CachePadded<AtomicUsize>,
     needs_recovery_fade: CachePadded<AtomicBool>,
     discard_until: CachePadded<AtomicUsize>,
     discard_pending: CachePadded<AtomicBool>,
+    producer_active: CachePadded<AtomicBool>,
+    consumer_active: CachePadded<AtomicBool>,
     // Heap-boxed to avoid a 256 KB stack frame during `new()` on Android threads.
     buf: Box<[UnsafeCell<f32>]>,
     #[cfg(target_arch = "x86_64")]
     has_avx512f: bool,
 }
 
+// SAFETY: `producer_active` and `consumer_active` enforce runtime single-producer /
+// single-consumer exclusivity across `&self` calls (`push_samples`, `pop_exact_or_dither`,
+// and `clear_when_quiescent`). At most one producer writes disjoint slots before
+// publishing `write_idx` with `Release`, and at most one consumer reads published
+// slots after loading `write_idx` with `Acquire`.
 unsafe impl Sync for BurstDecouplerRing {}
 
 impl BurstDecouplerRing {
@@ -2751,6 +2908,8 @@ impl BurstDecouplerRing {
             needs_recovery_fade: CachePadded(AtomicBool::new(false)),
             discard_until: CachePadded(AtomicUsize::new(0)),
             discard_pending: CachePadded(AtomicBool::new(false)),
+            producer_active: CachePadded(AtomicBool::new(false)),
+            consumer_active: CachePadded(AtomicBool::new(false)),
             buf,
             #[cfg(target_arch = "x86_64")]
             has_avx512f: std::arch::is_x86_feature_detected!("avx512f"),
@@ -2784,15 +2943,27 @@ impl BurstDecouplerRing {
     }
 
     /// Discard all buffered samples when the output consumer stream is stopped
-    /// (quiescent). Callers MUST only invoke this after dropping/closing the
-    /// audio output stream and before starting the replacement stream so no
-    /// concurrent consumer touches `read_idx`.
+    /// (quiescent). If a consumer is currently active inside
+    /// `pop_exact_or_dither`, falls back to `request_clear()` so `read_idx` is
+    /// never written concurrently from two threads.
     #[inline]
     pub fn clear_when_quiescent(&self) {
+        if self
+            .consumer_active
+            .0
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            self.request_clear();
+            return;
+        }
+        let _guard = ActiveFlagGuard(&self.consumer_active.0);
+        // Clear `discard_pending` before reading `write_idx` so a concurrent
+        // `request_clear()` publishing a newer `discard_until` is never dropped.
+        let _ = self.discard_pending.0.swap(false, Ordering::AcqRel);
         let w = self.write_idx.0.load(Ordering::Acquire);
         self.read_idx.0.store(w, Ordering::Release);
         self.needs_recovery_fade.0.store(false, Ordering::Relaxed);
-        self.discard_pending.0.store(false, Ordering::Relaxed);
     }
 
     /// SPSC-safe clear request from the producer thread while an active audio
@@ -2811,6 +2982,15 @@ impl BurstDecouplerRing {
 
     #[inline]
     pub fn push_samples(&self, samples: &[f32]) -> usize {
+        if self
+            .producer_active
+            .0
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return 0;
+        }
+        let _guard = ActiveFlagGuard(&self.producer_active.0);
         let w = self.write_idx.0.load(Ordering::Relaxed);
         let r = self.read_idx.0.load(Ordering::Acquire);
         let free = FIFO_CAPACITY.saturating_sub(w.wrapping_sub(r));
@@ -2868,6 +3048,16 @@ impl BurstDecouplerRing {
     /// Pull exact `out.len()` samples required by Android AAudio hardware burst (e.g., 96, 128, or 192 stereo frames)
     #[inline]
     pub fn pop_exact_or_dither(&self, out: &mut [f32], dither_rng: &mut u32) -> bool {
+        if self
+            .consumer_active
+            .0
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            out.fill(0.0);
+            return false;
+        }
+        let _guard = ActiveFlagGuard(&self.consumer_active.0);
         let mut r = self.read_idx.0.load(Ordering::Relaxed);
         let w = if self.discard_pending.0.load(Ordering::Acquire) && self.discard_pending.0.swap(false, Ordering::AcqRel) {
             let target = self.discard_until.0.load(Ordering::Acquire);
@@ -3932,18 +4122,56 @@ unsafe fn soft_limit_post_resample_avx512f(samples: &mut [f32]) {
         use core::arch::x86_64::*;
         const KNEE: f32 = 0.988;
         const HEADROOM: f32 = 0.011;
+        const KNEE_BITS: u32 = KNEE.to_bits();
 
         let len = samples.len();
         let ptr = samples.as_mut_ptr();
+        let v_abs_mask = _mm512_set1_epi32(0x7FFF_FFFFu32 as i32);
+
+        // Fast 4x unrolled branchless read-only scan: clean buffers (|x| <= 0.988)
+        // return without dirtying cache lines or materializing shaping constants.
+        let mut m0 = _mm512_setzero_si512();
+        let mut m1 = _mm512_setzero_si512();
+        let mut m2 = _mm512_setzero_si512();
+        let mut m3 = _mm512_setzero_si512();
+        let mut i = 0usize;
+        while i + 64 <= len {
+            let a0 = _mm512_and_si512(_mm512_castps_si512(_mm512_loadu_ps(ptr.add(i))), v_abs_mask);
+            let a1 = _mm512_and_si512(_mm512_castps_si512(_mm512_loadu_ps(ptr.add(i + 16))), v_abs_mask);
+            let a2 = _mm512_and_si512(_mm512_castps_si512(_mm512_loadu_ps(ptr.add(i + 32))), v_abs_mask);
+            let a3 = _mm512_and_si512(_mm512_castps_si512(_mm512_loadu_ps(ptr.add(i + 48))), v_abs_mask);
+            m0 = _mm512_max_epu32(m0, a0);
+            m1 = _mm512_max_epu32(m1, a1);
+            m2 = _mm512_max_epu32(m2, a2);
+            m3 = _mm512_max_epu32(m3, a3);
+            i += 64;
+        }
+        let mut mx = _mm512_max_epu32(_mm512_max_epu32(m0, m1), _mm512_max_epu32(m2, m3));
+        while i + 16 <= len {
+            let a = _mm512_and_si512(_mm512_castps_si512(_mm512_loadu_ps(ptr.add(i))), v_abs_mask);
+            mx = _mm512_max_epu32(mx, a);
+            i += 16;
+        }
+        let v_knee_bits = _mm512_set1_epi32(KNEE_BITS as i32);
+        let mut tail_max = 0u32;
+        if i < len {
+            for &s in &samples[i..] {
+                tail_max = tail_max.max(s.to_bits() & 0x7FFF_FFFF);
+            }
+        }
+        if _mm512_cmpgt_epu32_mask(mx, v_knee_bits) == 0 && tail_max <= KNEE_BITS {
+            return;
+        }
+
+        // Lazy constant materialization: only reached when at least one sample > KNEE or non-finite.
         let v_knee = _mm512_set1_ps(KNEE);
         let v_headroom = _mm512_set1_ps(HEADROOM);
         let v_inf = _mm512_set1_ps(f32::INFINITY);
-        let v_abs_mask = _mm512_set1_epi32(0x7FFF_FFFFu32 as i32);
         let v_sign_mask = _mm512_set1_epi32(0x8000_0000u32 as i32);
 
-        let mut i = 0usize;
-        while i + 16 <= len {
-            let v = _mm512_loadu_ps(ptr.add(i));
+        let mut j = 0usize;
+        while j + 16 <= len {
+            let v = _mm512_loadu_ps(ptr.add(j));
             let vi = _mm512_castps_si512(v);
             let abs_v = _mm512_castsi512_ps(_mm512_and_si512(vi, v_abs_mask));
             let ok_mask = _mm512_cmp_ps_mask(abs_v, v_knee, _CMP_LE_OQ);
@@ -3957,12 +4185,12 @@ unsafe fn soft_limit_post_resample_avx512f(samples: &mut [f32]) {
                 let finite_mask = _mm512_cmp_ps_mask(abs_v, v_inf, _CMP_LT_OQ);
                 let sanitized = _mm512_maskz_mov_ps(finite_mask, signed_shaped);
                 let out = _mm512_mask_mov_ps(sanitized, ok_mask, v);
-                _mm512_storeu_ps(ptr.add(i), out);
+                _mm512_storeu_ps(ptr.add(j), out);
             }
-            i += 16;
+            j += 16;
         }
-        if i < len {
-            soft_limit_post_resample_scalar(&mut samples[i..]);
+        if j < len {
+            soft_limit_post_resample_scalar(&mut samples[j..]);
         }
     }
 }
@@ -3974,17 +4202,59 @@ unsafe fn soft_limit_post_resample_avx2(samples: &mut [f32]) {
         use core::arch::x86_64::*;
         const KNEE: f32 = 0.988;
         const HEADROOM: f32 = 0.011;
+        const KNEE_BITS: u32 = KNEE.to_bits();
 
         let len = samples.len();
         let ptr = samples.as_mut_ptr();
+        let v_abs_mask = _mm256_set1_epi32(0x7FFF_FFFFu32 as i32);
+
+        // Fast 4x unrolled branchless read-only scan: clean buffers (|x| <= 0.988)
+        // return without dirtying cache lines or materializing shaping constants.
+        let mut m0 = _mm256_setzero_si256();
+        let mut m1 = _mm256_setzero_si256();
+        let mut m2 = _mm256_setzero_si256();
+        let mut m3 = _mm256_setzero_si256();
+        let mut i = 0usize;
+        while i + 32 <= len {
+            let a0 = _mm256_and_si256(_mm256_castps_si256(_mm256_loadu_ps(ptr.add(i))), v_abs_mask);
+            let a1 = _mm256_and_si256(_mm256_castps_si256(_mm256_loadu_ps(ptr.add(i + 8))), v_abs_mask);
+            let a2 = _mm256_and_si256(_mm256_castps_si256(_mm256_loadu_ps(ptr.add(i + 16))), v_abs_mask);
+            let a3 = _mm256_and_si256(_mm256_castps_si256(_mm256_loadu_ps(ptr.add(i + 24))), v_abs_mask);
+            m0 = _mm256_max_epu32(m0, a0);
+            m1 = _mm256_max_epu32(m1, a1);
+            m2 = _mm256_max_epu32(m2, a2);
+            m3 = _mm256_max_epu32(m3, a3);
+            i += 32;
+        }
+        let mut mx = _mm256_max_epu32(_mm256_max_epu32(m0, m1), _mm256_max_epu32(m2, m3));
+        while i + 8 <= len {
+            let a = _mm256_and_si256(_mm256_castps_si256(_mm256_loadu_ps(ptr.add(i))), v_abs_mask);
+            mx = _mm256_max_epu32(mx, a);
+            i += 8;
+        }
+        let v_knee_bits = _mm256_set1_epi32(KNEE_BITS as i32);
+        let mut tail_max = 0u32;
+        if i < len {
+            for &s in &samples[i..] {
+                tail_max = tail_max.max(s.to_bits() & 0x7FFF_FFFF);
+            }
+        }
+        // Sign bit is 0 in both `mx` (masked by 0x7FFF_FFFF) and `v_knee_bits`,
+        // so signed cmpgt matches unsigned magnitude comparison identically.
+        let gt = _mm256_cmpgt_epi32(mx, v_knee_bits);
+        if _mm256_movemask_epi8(gt) == 0 && tail_max <= KNEE_BITS {
+            return;
+        }
+
+        // Lazy constant materialization: only reached when at least one sample > KNEE or non-finite.
         let v_knee = _mm256_set1_ps(KNEE);
         let v_headroom = _mm256_set1_ps(HEADROOM);
         let v_inf = _mm256_set1_ps(f32::INFINITY);
         let v_sign_mask = _mm256_set1_ps(-0.0);
 
-        let mut i = 0usize;
-        while i + 8 <= len {
-            let v = _mm256_loadu_ps(ptr.add(i));
+        let mut j = 0usize;
+        while j + 8 <= len {
+            let v = _mm256_loadu_ps(ptr.add(j));
             let abs_v = _mm256_andnot_ps(v_sign_mask, v);
             let ok = _mm256_cmp_ps(abs_v, v_knee, _CMP_LE_OQ);
             if _mm256_movemask_ps(ok) != 0xFF {
@@ -3995,12 +4265,12 @@ unsafe fn soft_limit_post_resample_avx2(samples: &mut [f32]) {
                 let finite = _mm256_cmp_ps(abs_v, v_inf, _CMP_LT_OQ);
                 let sanitized = _mm256_and_ps(signed_shaped, finite);
                 let out = _mm256_blendv_ps(sanitized, v, ok);
-                _mm256_storeu_ps(ptr.add(i), out);
+                _mm256_storeu_ps(ptr.add(j), out);
             }
-            i += 8;
+            j += 8;
         }
-        if i < len {
-            soft_limit_post_resample_scalar(&mut samples[i..]);
+        if j < len {
+            soft_limit_post_resample_scalar(&mut samples[j..]);
         }
     }
 }
@@ -4012,16 +4282,19 @@ unsafe fn soft_limit_post_resample_avx2(samples: &mut [f32]) {
 pub fn soft_limit_post_resample(samples: &mut [f32]) {
     #[cfg(target_arch = "x86_64")]
     {
-        let f = dsp_cpu_flags();
-        if samples.len() >= 16 && (f & DSP_CPU_AVX512F) != 0 {
-            // SAFETY: Bounds checked (`samples.len() >= 16`) and gated 1-to-1 by cached AVX-512F detection.
-            unsafe { soft_limit_post_resample_avx512f(samples) };
-            return;
-        }
-        if samples.len() >= 8 && (f & DSP_CPU_AVX2) != 0 {
-            // SAFETY: Bounds checked (`samples.len() >= 8`) and gated 1-to-1 by cached AVX2 detection.
-            unsafe { soft_limit_post_resample_avx2(samples) };
-            return;
+        let len = samples.len();
+        if len >= 8 {
+            let f = dsp_cpu_flags();
+            if len >= 16 && (f & DSP_CPU_AVX512F) != 0 {
+                // SAFETY: Bounds checked (`len >= 16`) and gated 1-to-1 by cached AVX-512F detection.
+                unsafe { soft_limit_post_resample_avx512f(samples) };
+                return;
+            }
+            if (f & DSP_CPU_AVX2) != 0 {
+                // SAFETY: Bounds checked (`len >= 8`) and gated 1-to-1 by cached AVX2 detection.
+                unsafe { soft_limit_post_resample_avx2(samples) };
+                return;
+            }
         }
     }
     soft_limit_post_resample_scalar(samples);
@@ -5455,6 +5728,42 @@ mod tests {
         let off_r = std::mem::offset_of!(BurstDecouplerRing, read_idx);
         assert_ne!(off_w / 64, off_r / 64, "write/read indices share a cache line");
         let _ = ring;
+    }
+
+    #[test]
+    fn test_proto02_burst_ring_concurrent_guards_are_sound() {
+        use std::sync::Arc;
+        use std::thread;
+        let ring = Arc::new(BurstDecouplerRing::new());
+        let mut handles = Vec::new();
+        for tid in 0..2 {
+            let r = Arc::clone(&ring);
+            handles.push(thread::spawn(move || {
+                let samples = [if tid == 0 { 0.25f32 } else { -0.25f32 }; 64];
+                for _ in 0..500 {
+                    let _ = r.push_samples(&samples);
+                }
+            }));
+        }
+        for _ in 0..2 {
+            let r = Arc::clone(&ring);
+            handles.push(thread::spawn(move || {
+                let mut out = [0.0f32; 64];
+                let mut rng = 1u32;
+                for i in 0..500 {
+                    let _ = r.pop_exact_or_dither(&mut out, &mut rng);
+                    for &s in &out {
+                        assert!(s.is_finite());
+                    }
+                    if i % 100 == 0 {
+                        r.clear_when_quiescent();
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("thread must not panic");
+        }
     }
 
     #[test]
@@ -8310,6 +8619,125 @@ mod tests {
     }
 
     #[test]
+    fn w8_5_soft_limit_post_resample_bit_exact_and_edges() {
+        // Empty slice must not panic or touch anything
+        let mut empty: [f32; 0] = [];
+        soft_limit_post_resample_scalar(&mut empty);
+        soft_limit_post_resample(&mut empty);
+
+        // Exhaustive boundary and odd lengths (including every length in 16..=65 for 4x unrolled SIMD tails)
+        let mut lengths = vec![1usize, 7, 8, 9, 15, 240, 241];
+        lengths.extend(16usize..=65);
+        let subnormal = f32::from_bits(1);
+        let neg_subnormal = f32::from_bits(0x8000_0001);
+        let qnan_neg = f32::from_bits(0xFFC0_0001);
+        let snan_bits = f32::from_bits(0x7F80_0001);
+        let just_under = 0.988_f32;
+        let just_over = f32::from_bits(0.988_f32.to_bits() + 1);
+
+        for &len in &lengths {
+            // 1. Clean buffer: strictly bit-exact across all values <= 0.988
+            let clean: Vec<f32> = (0..len)
+                .map(|i| match i % 10 {
+                    0 => 0.0,
+                    1 => -0.0,
+                    2 => just_under,
+                    3 => -just_under,
+                    4 => subnormal,
+                    5 => neg_subnormal,
+                    6 => 0.5,
+                    7 => -0.5,
+                    8 => f32::from_bits(just_under.to_bits() - 1),
+                    _ => -f32::from_bits(just_under.to_bits() - 1),
+                })
+                .collect();
+            let mut c_s = clean.clone();
+            let mut c_d = clean.clone();
+            soft_limit_post_resample_scalar(&mut c_s);
+            soft_limit_post_resample(&mut c_d);
+            for i in 0..len {
+                assert_eq!(c_s[i].to_bits(), clean[i].to_bits(), "scalar clean len={len} i={i}");
+                assert_eq!(c_d[i].to_bits(), clean[i].to_bits(), "dispatch clean len={len} i={i}");
+            }
+
+            // 2. Mixed clean + hot + negative + NaN/Inf
+            let mixed: Vec<f32> = (0..len)
+                .map(|i| match i % 14 {
+                    0 => just_over,
+                    1 => -just_over,
+                    2 => 1.0,
+                    3 => -1.0,
+                    4 => 1.5,
+                    5 => -1.5,
+                    6 => f32::NAN,
+                    7 => qnan_neg,
+                    8 => snan_bits,
+                    9 => f32::INFINITY,
+                    10 => f32::NEG_INFINITY,
+                    11 => -0.0,
+                    12 => just_under,
+                    _ => -just_under,
+                })
+                .collect();
+            let mut m_s = mixed.clone();
+            let mut m_d = mixed.clone();
+            soft_limit_post_resample_scalar(&mut m_s);
+            soft_limit_post_resample(&mut m_d);
+            for i in 0..len {
+                let x = mixed[i];
+                if x.is_finite() && x.abs() <= just_under {
+                    // Clean lanes remain strictly bit-exact even when other lanes are hot
+                    assert_eq!(m_s[i].to_bits(), x.to_bits(), "scalar clean-in-mixed len={len} i={i}");
+                    assert_eq!(m_d[i].to_bits(), x.to_bits(), "dispatch clean-in-mixed len={len} i={i}");
+                } else if !x.is_finite() {
+                    assert_eq!(m_s[i].to_bits(), 0.0f32.to_bits(), "scalar non-finite len={len} i={i}");
+                    assert_eq!(m_d[i].to_bits(), 0.0f32.to_bits(), "dispatch non-finite len={len} i={i}");
+                } else {
+                    assert!(m_s[i].is_finite() && m_d[i].is_finite());
+                    assert!(m_s[i].abs() <= 0.999 && m_d[i].abs() <= 0.999);
+                    assert_eq!(m_s[i].is_sign_negative(), x.is_sign_negative());
+                    assert_eq!(m_d[i].is_sign_negative(), x.is_sign_negative());
+                    assert!((m_s[i] - m_d[i]).abs() <= 1.0e-6, "mismatch len={len} i={i}: {} vs {}", m_s[i], m_d[i]);
+                }
+            }
+
+            #[cfg(target_arch = "x86_64")]
+            {
+                if len >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+                    let mut m_a2 = mixed.clone();
+                    unsafe { soft_limit_post_resample_avx2(&mut m_a2) };
+                    for i in 0..len {
+                        let x = mixed[i];
+                        if x.is_finite() && x.abs() <= just_under {
+                            assert_eq!(m_a2[i].to_bits(), x.to_bits(), "avx2 clean-in-mixed len={len} i={i}");
+                        } else if !x.is_finite() {
+                            assert_eq!(m_a2[i].to_bits(), 0.0_f32.to_bits(), "avx2 non-finite len={len} i={i}");
+                        } else {
+                            assert!(m_a2[i].is_finite());
+                            assert!((m_s[i] - m_a2[i]).abs() <= 1.0e-6);
+                        }
+                    }
+                }
+                if len >= 16 && std::arch::is_x86_feature_detected!("avx512f") {
+                    let mut m_a5 = mixed.clone();
+                    unsafe { soft_limit_post_resample_avx512f(&mut m_a5) };
+                    for i in 0..len {
+                        let x = mixed[i];
+                        if x.is_finite() && x.abs() <= just_under {
+                            assert_eq!(m_a5[i].to_bits(), x.to_bits(), "avx512f clean-in-mixed len={len} i={i}");
+                        } else if !x.is_finite() {
+                            assert_eq!(m_a5[i].to_bits(), 0.0_f32.to_bits(), "avx512f non-finite len={len} i={i}");
+                        } else {
+                            assert!(m_a5[i].is_finite());
+                            assert!((m_s[i] - m_a5[i]).abs() <= 1.0e-6);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn c10_s3_snapshot_ring_scalar_vs_simd_exact() {
         let mut src = [0.0f32; crate::SUBFRAME_STEREO_SAMPLES];
         for (i, v) in src.iter_mut().enumerate() {
@@ -8570,9 +8998,9 @@ mod tests {
                     let (consumed, produced) = {
                         #[cfg(target_arch = "x86_64")]
                         {
-                            if r.has_avx512f_fma {
+                            if r.has_avx2_fma {
                                 unsafe {
-                                    resample_window_avx512_fma(
+                                    resample_window_avx2_fma(
                                         buf_l.as_ptr(),
                                         buf_r.as_ptr(),
                                         chunk,
@@ -8582,9 +9010,9 @@ mod tests {
                                         table,
                                     )
                                 }
-                            } else if r.has_avx2_fma {
+                            } else if r.has_avx512f_fma {
                                 unsafe {
-                                    resample_window_avx2_fma(
+                                    resample_window_avx512_fma(
                                         buf_l.as_ptr(),
                                         buf_r.as_ptr(),
                                         chunk,
@@ -8799,3 +9227,33 @@ mod tests {
         assert_eq!(c2, r.needed_input_frames(120));
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_sinc_phase_index_bounds_any_finite() {
+        let phase: f64 = kani::any();
+        kani::assume(phase.is_finite());
+        let (idx, alpha) = sinc_phase_index_alpha(phase);
+        assert!(idx < SINC_PHASES);
+        assert!(idx + 1 <= SINC_PHASES);
+        assert!(alpha.is_finite());
+        assert!(alpha >= 0.0 && alpha <= 1.0);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[kani::proof]
+    fn verify_sinc_phase_index_unit_equiv_and_bounds() {
+        let phase: f64 = kani::any();
+        kani::assume(phase.is_finite() && phase >= 0.0 && phase < 1.0);
+        let (idx_u, alpha_u) = sinc_phase_index_alpha_unit(phase);
+        let (idx_s, alpha_s) = sinc_phase_index_alpha(phase);
+        assert!(idx_u < SINC_PHASES);
+        assert!(idx_u + 1 <= SINC_PHASES);
+        assert_eq!(idx_u, idx_s);
+        assert_eq!(alpha_u.to_bits(), alpha_s.to_bits());
+    }
+}
+

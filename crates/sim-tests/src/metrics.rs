@@ -114,6 +114,13 @@ impl QualityReport {
     pub fn bottleneck_summary(&self) -> String {
         let tx = self.counters.packets_tx.max(1);
         let loss_pct = (self.counters.packets_lost as f64) * 100.0 / (tx as f64);
+        let total_subframes = self
+            .counters
+            .primary_frames
+            .saturating_add(self.counters.fec_healed_frames)
+            .saturating_add(self.counters.plc_frames);
+        let sf_per_pkt = ((total_subframes as f64) / (tx as f64)).max(1.0);
+        let packets_lost_sf = (self.counters.packets_lost as f64 * sf_per_pkt).max(1.0);
         if self.counters.xruns > 0 || self.counters.partial_xruns > 0 {
             format!(
                 "partial_xruns (xruns={}, partial={}, headroom_min={:.1}ms, p99={:.1}ms)",
@@ -123,7 +130,7 @@ impl QualityReport {
                 self.lat_p99_ms,
             )
         } else if self.late_drop_count > 0
-            && (self.late_drop_count >= self.counters.packets_lost.max(1) / 2
+            && ((self.late_drop_count as f64) >= packets_lost_sf * 0.5
                 || self.late_arrival_max_ms >= 15.0
                 || self.lat_jitter_span_ms >= 35.0)
         {
@@ -137,7 +144,7 @@ impl QualityReport {
         } else if self.counters.packets_lost > 0
             && (loss_pct >= 2.0
                 || (self.counters.plc_frames > 0
-                    && self.counters.packets_lost >= self.counters.plc_frames / 2))
+                    && packets_lost_sf >= (self.counters.plc_frames as f64) * 0.5))
         {
             format!(
                 "true_loss (lost={}/{} [{:.1}%], red_healed={}, plc={}, snr={:.1}dB)",
@@ -696,17 +703,41 @@ fn compute_spectral_metrics(
             fft_radix2(&mut re_out, &mut im_out);
             fft_radix2(&mut re_ref, &mut im_ref);
 
-            let mut bin_diff_sq = 0.0f64;
-            let mut bin_count = 0usize;
+            let mut frame_peak = 0.0f64;
+            let mut frame_non_finite = false;
             for k in min_bin..=max_bin {
-                let p_out =
-                    (re_out[k] * re_out[k] + im_out[k] * im_out[k]) / (hann_norm * fft_n as f64);
                 let p_ref =
                     (re_ref[k] * re_ref[k] + im_ref[k] * im_ref[k]) / (hann_norm * fft_n as f64);
-                let d =
-                    10.0 * (p_out + 1e-12).log10() - 10.0 * (p_ref + 1e-12).log10();
-                bin_diff_sq += d * d;
-                bin_count += 1;
+                if !p_ref.is_finite() {
+                    frame_non_finite = true;
+                    break;
+                }
+                if p_ref > frame_peak {
+                    frame_peak = p_ref;
+                }
+            }
+            let bin_floor = (frame_peak * 1e-8).max(1e-12);
+            let mut bin_diff_sq = 0.0f64;
+            let mut bin_count = 0usize;
+            if frame_non_finite {
+                bin_diff_sq = f64::NAN;
+                bin_count = 1;
+            } else {
+                for k in min_bin..=max_bin {
+                    let p_out = (re_out[k] * re_out[k] + im_out[k] * im_out[k])
+                        / (hann_norm * fft_n as f64);
+                    let p_ref = (re_ref[k] * re_ref[k] + im_ref[k] * im_ref[k])
+                        / (hann_norm * fft_n as f64);
+                    if !p_out.is_finite() || !p_ref.is_finite() {
+                        bin_diff_sq = f64::NAN;
+                        bin_count = 1;
+                        break;
+                    }
+                    let d =
+                        10.0 * p_out.max(bin_floor).log10() - 10.0 * p_ref.max(bin_floor).log10();
+                    bin_diff_sq += d * d;
+                    bin_count += 1;
+                }
             }
             if bin_count > 0 {
                 lsd_sum += (bin_diff_sq / (bin_count as f64)).sqrt();
@@ -1293,5 +1324,117 @@ mod tests {
         assert_eq!(f32_bytes.len(), 44 + samples.len() * 4);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spectral_lsd_propagates_nan_instead_of_swallowing_with_bin_floor() {
+        let n = 4096usize;
+        let reference: Vec<f64> = (0..n)
+            .map(|i| 0.5 * (TAU * 1000.0 * i as f64 / 48_000.0).sin())
+            .collect();
+        let mut output = reference.clone();
+        output[1024] = f64::NAN;
+        let (lsd_db, _, _, _) =
+            compute_spectral_metrics(SignalKind::Sine1k, 48_000, &output, &reference, &reference);
+        assert!(
+            lsd_db.is_nan(),
+            "NaN output sample must not be masked by bin_floor (got {lsd_db})"
+        );
+        let mut bad_ref = reference.clone();
+        bad_ref[1024] = f64::NAN;
+        let (lsd_ref, _, _, _) =
+            compute_spectral_metrics(SignalKind::Sine1k, 48_000, &reference, &bad_ref, &bad_ref);
+        assert!(lsd_ref.is_nan(), "NaN ref sample must propagate (got {lsd_ref})");
+
+        let mut inf_out = reference.clone();
+        inf_out[1024] = f64::INFINITY;
+        let (lsd_inf, _, _, _) =
+            compute_spectral_metrics(SignalKind::Sine1k, 48_000, &inf_out, &reference, &reference);
+        assert!(lsd_inf.is_nan(), "Inf output sample must propagate (got {lsd_inf})");
+    }
+
+    #[test]
+    fn bottleneck_summary_aligns_subframes_with_packets() {
+        let make_report = |counters: SimCounters, late_drop_count: u64| QualityReport {
+            snr_db: 90.0,
+            tracked_snr_db: 90.0,
+            seg_min_snr_db: 90.0,
+            thdn_db: -90.0,
+            thdn_pct: 0.0,
+            error_rms: 0.0,
+            error_rms_dbfs: -90.0,
+            peak_glitch_err: 0.0,
+            max_d2_jump: 0.0,
+            click_count_major: 0,
+            click_count_micro: 0,
+            d1_spikes: 0,
+            rms_flickers: 0,
+            flux_spikes: 0,
+            hf_err_db: -90.0,
+            silence_gaps: 0,
+            silence_gap_ms: 0.0,
+            burst_events: 0,
+            cadence_burst_pct: 0.0,
+            max_skip_ms: 0.0,
+            spectral_lsd_db: 0.0,
+            out_of_band_noise_dbfs: -90.0,
+            dropout_samples: 0,
+            idle_noise_dbfs: -90.0,
+            idle_peak_dbfs: -90.0,
+            latency: LatencyStats::default(),
+            counters,
+            lat_tail_p50_ms: 0.0,
+            lat_jitter_span_ms: 0.0,
+            true_peak_dbfs: -1.0,
+            clipped_samples: 0,
+            switch_clicks: 0,
+            stereo_crosstalk_db: -90.0,
+            lat_p95_ms: 10.0,
+            lat_p99_ms: 12.0,
+            lat_max_ms: 14.0,
+            red_healed_count: 0,
+            late_drop_count,
+            late_arrival_max_ms: 2.0,
+            cushion_headroom_min_ms: 5.0,
+            worst_click_dbfs: -90.0,
+            stereo_imbalance_db: 0.0,
+        };
+
+        // 4 subframes/packet (4000 subframes over 1000 packets):
+        // 50 lost packets = 200 lost subframes. 30 late subframes is only 15% of lost
+        // subframes, so it must classify as true_loss rather than late_jitter.
+        let r_loss = make_report(
+            SimCounters {
+                packets_tx: 1000,
+                packets_lost: 50,
+                primary_frames: 3770,
+                plc_frames: 230,
+                ..SimCounters::default()
+            },
+            30,
+        );
+        assert!(
+            r_loss.bottleneck_summary().starts_with("true_loss"),
+            "expected true_loss, got {}",
+            r_loss.bottleneck_summary()
+        );
+
+        // Low loss (10/1000 = 1.0%, 40 lost subframes) with 40 PLC subframes:
+        // packets_lost_sf (40) >= plc_frames / 2 (20), so classify as true_loss.
+        let r_plc_from_loss = make_report(
+            SimCounters {
+                packets_tx: 1000,
+                packets_lost: 10,
+                primary_frames: 3960,
+                plc_frames: 40,
+                ..SimCounters::default()
+            },
+            0,
+        );
+        assert!(
+            r_plc_from_loss.bottleneck_summary().starts_with("true_loss"),
+            "expected true_loss, got {}",
+            r_plc_from_loss.bottleneck_summary()
+        );
     }
 }

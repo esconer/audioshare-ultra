@@ -386,6 +386,24 @@ struct CvsdState {
     history: u8,
 }
 
+/// Branchless bit-exact CVSD step update.
+/// Equivalent to checking `h == 0 || h == 7` on the 3-bit bit history.
+#[inline(always)]
+fn cvsd_step_update_branchless(step: i32, hist: &mut u8, bit: u8) -> i32 {
+    let h = ((*hist << 1) | (bit & 1)) & 0x07;
+    *hist = h;
+    let grow = (h.wrapping_add(1) & 6) == 0;
+    let up = (step + (step >> 2) + 1).min(16_384);
+    let dn = (step - (step >> 3).max(1)).max(2);
+    if grow { up } else { dn }
+}
+
+/// Bit-exact signed division by 64 (truncating toward zero) without branchy sign adjust.
+#[inline(always)]
+fn div_64_trunc_i32(x: i32) -> i32 {
+    x.wrapping_add((x >> 31) & 63) >> 6
+}
+
 impl CvsdState {
     #[inline(always)]
     fn new() -> Self {
@@ -399,15 +417,7 @@ impl CvsdState {
 
     #[inline(always)]
     fn update_and_get_step(&mut self, bit: u8) -> i32 {
-        self.history = ((self.history << 1) | (bit & 1)) & 0x07;
-        if self.history == 0 || self.history == 0x07 {
-            // Three identical bits in a row: slope overload, grow the step.
-            self.step = (self.step + (self.step >> 2) + 1).min(16_384);
-        } else {
-            // Leaky decay down to a 2 LSB floor (-84 dBFS) keeps idle
-            // granular noise inaudible during digital silence.
-            self.step = (self.step - (self.step >> 3).max(1)).max(2);
-        }
+        self.step = cvsd_step_update_branchless(self.step, &mut self.history, bit);
         self.step
     }
 }
@@ -681,28 +691,18 @@ fn encode_vbr_cvsd_fast(
         let (sl, sr) = unsafe { (*p.add(i * 2) as i32, *p.add(i * 2 + 1) as i32) };
 
         let dl = prev1_l - prev2_l;
-        let pred_l = prev1_l + dl - (dl / 64);
+        let pred_l = prev1_l + dl - div_64_trunc_i32(dl);
         let bl = u8::from(sl >= pred_l);
-        hist_l = ((hist_l << 1) | bl) & 0x07;
-        step_l = if (hist_l.wrapping_add(1) & 6) == 0 {
-            (step_l + (step_l >> 2) + 1).min(16_384)
-        } else {
-            (step_l - (step_l >> 3).max(1)).max(2)
-        };
+        step_l = cvsd_step_update_branchless(step_l, &mut hist_l, bl);
         let recon_l = clamp_i16_fast(pred_l + if bl != 0 { step_l } else { -step_l });
         prev2_l = prev1_l;
         prev1_l = recon_l;
         acc_l0 = (acc_l0 >> 1) | ((bl as u64) << 63);
 
         let dr = prev1_r - prev2_r;
-        let pred_r = prev1_r + dr - (dr / 64);
+        let pred_r = prev1_r + dr - div_64_trunc_i32(dr);
         let br = u8::from(sr >= pred_r);
-        hist_r = ((hist_r << 1) | br) & 0x07;
-        step_r = if (hist_r.wrapping_add(1) & 6) == 0 {
-            (step_r + (step_r >> 2) + 1).min(16_384)
-        } else {
-            (step_r - (step_r >> 3).max(1)).max(2)
-        };
+        step_r = cvsd_step_update_branchless(step_r, &mut hist_r, br);
         let recon_r = clamp_i16_fast(pred_r + if br != 0 { step_r } else { -step_r });
         prev2_r = prev1_r;
         prev1_r = recon_r;
@@ -716,28 +716,18 @@ fn encode_vbr_cvsd_fast(
         let (sl, sr) = unsafe { (*p.add(i * 2) as i32, *p.add(i * 2 + 1) as i32) };
 
         let dl = prev1_l - prev2_l;
-        let pred_l = prev1_l + dl - (dl / 64);
+        let pred_l = prev1_l + dl - div_64_trunc_i32(dl);
         let bl = u8::from(sl >= pred_l);
-        hist_l = ((hist_l << 1) | bl) & 0x07;
-        step_l = if (hist_l.wrapping_add(1) & 6) == 0 {
-            (step_l + (step_l >> 2) + 1).min(16_384)
-        } else {
-            (step_l - (step_l >> 3).max(1)).max(2)
-        };
+        step_l = cvsd_step_update_branchless(step_l, &mut hist_l, bl);
         let recon_l = clamp_i16_fast(pred_l + if bl != 0 { step_l } else { -step_l });
         prev2_l = prev1_l;
         prev1_l = recon_l;
         acc_l1 = (acc_l1 >> 1) | ((bl as u64) << 63);
 
         let dr = prev1_r - prev2_r;
-        let pred_r = prev1_r + dr - (dr / 64);
+        let pred_r = prev1_r + dr - div_64_trunc_i32(dr);
         let br = u8::from(sr >= pred_r);
-        hist_r = ((hist_r << 1) | br) & 0x07;
-        step_r = if (hist_r.wrapping_add(1) & 6) == 0 {
-            (step_r + (step_r >> 2) + 1).min(16_384)
-        } else {
-            (step_r - (step_r >> 3).max(1)).max(2)
-        };
+        step_r = cvsd_step_update_branchless(step_r, &mut hist_r, br);
         let recon_r = clamp_i16_fast(pred_r + if br != 0 { step_r } else { -step_r });
         prev2_r = prev1_r;
         prev1_r = recon_r;
@@ -1372,6 +1362,130 @@ fn vbr_dec_dq_w3(code: u32, step: &mut i32) -> i16 {
     dq as i16
 }
 
+/// Isolated 1-bit CVSD dual-channel interleaved AVX2 decoder (kept cold/out-of-line so it
+/// does not perturb instruction/uop-cache layout for the 320 kbps hot path).
+///
+/// # Safety
+/// Caller must ensure `is_x86_feature_detected!("avx2")` is true and `encoded.len() >= 36`.
+#[cfg(target_arch = "x86_64")]
+#[cold]
+#[inline(never)]
+#[target_feature(enable = "avx2")]
+unsafe fn decode_vbr_cvsd_to_f32_avx2(
+    encoded: &[u8],
+    out_f32: &mut [f32; SUBFRAME_STEREO_SAMPLES],
+) -> bool {
+    use std::arch::x86_64::*;
+
+    // ---- 1-bit CVSD dual-channel interleaved decode with AVX2 i32->f32 ----
+    let seed_l = i16::from_le_bytes([encoded[2], encoded[3]]) as i32;
+    let seed_r = i16::from_le_bytes([encoded[4], encoded[5]]) as i32;
+    let words = vbr_read_60bit_pairs::<2>(&encoded[6..36]);
+    let mut wl = words[0];
+    let mut wr = words[2];
+
+    let mut prev1_l = seed_l;
+    let mut prev2_l = seed_l;
+    let mut prev1_r = seed_r;
+    let mut prev2_r = seed_r;
+    let mut cvsd_l = CvsdState::new();
+    let mut cvsd_r = CvsdState::new();
+
+    let _ = cvsd_l.update_and_get_step((wl & 1) as u8);
+    let _ = cvsd_r.update_and_get_step((wr & 1) as u8);
+    wl >>= 1;
+    wr >>= 1;
+
+    unsafe {
+        let vinv = _mm_set1_ps(1.0f32 / 32_768.0);
+        let out_ptr = out_f32.as_mut_ptr();
+
+        let b1_l = (wl & 1) as u8;
+        let b1_r = (wr & 1) as u8;
+        wl >>= 1;
+        wr >>= 1;
+        let st1_l = cvsd_l.update_and_get_step(b1_l);
+        let dl1 = prev1_l - prev2_l;
+        let r1_l = clamp_i16_fast(
+            prev1_l + dl1 - div_64_trunc_i32(dl1) + if b1_l != 0 { st1_l } else { -st1_l },
+        );
+        prev2_l = prev1_l;
+        prev1_l = r1_l;
+
+        let st1_r = cvsd_r.update_and_get_step(b1_r);
+        let dr1 = prev1_r - prev2_r;
+        let r1_r = clamp_i16_fast(
+            prev1_r + dr1 - div_64_trunc_i32(dr1) + if b1_r != 0 { st1_r } else { -st1_r },
+        );
+        prev2_r = prev1_r;
+        prev1_r = r1_r;
+
+        let v01 = _mm_setr_epi32(seed_l, seed_r, r1_l, r1_r);
+        _mm_storeu_ps(out_ptr, _mm_mul_ps(_mm_cvtepi32_ps(v01), vinv));
+
+        for half in 0..2 {
+            let (start_i, end_i) = if half == 0 {
+                (2usize, 60usize)
+            } else {
+                wl = words[1];
+                wr = words[3];
+                (60usize, SUBFRAME_FRAMES)
+            };
+            let mut i = start_i;
+            while i < end_i {
+                let b0_l = (wl & 1) as u8;
+                let b0_r = (wr & 1) as u8;
+                wl >>= 1;
+                wr >>= 1;
+                let st0_l = cvsd_l.update_and_get_step(b0_l);
+                let dl0 = prev1_l - prev2_l;
+                let r0_l = clamp_i16_fast(
+                    prev1_l + dl0 - div_64_trunc_i32(dl0)
+                        + if b0_l != 0 { st0_l } else { -st0_l },
+                );
+                prev2_l = prev1_l;
+                prev1_l = r0_l;
+
+                let st0_r = cvsd_r.update_and_get_step(b0_r);
+                let dr0 = prev1_r - prev2_r;
+                let r0_r = clamp_i16_fast(
+                    prev1_r + dr0 - div_64_trunc_i32(dr0)
+                        + if b0_r != 0 { st0_r } else { -st0_r },
+                );
+                prev2_r = prev1_r;
+                prev1_r = r0_r;
+
+                let b1_l = (wl & 1) as u8;
+                let b1_r = (wr & 1) as u8;
+                wl >>= 1;
+                wr >>= 1;
+                let st1_l = cvsd_l.update_and_get_step(b1_l);
+                let dl1 = prev1_l - prev2_l;
+                let r1_l = clamp_i16_fast(
+                    prev1_l + dl1 - div_64_trunc_i32(dl1)
+                        + if b1_l != 0 { st1_l } else { -st1_l },
+                );
+                prev2_l = prev1_l;
+                prev1_l = r1_l;
+
+                let st1_r = cvsd_r.update_and_get_step(b1_r);
+                let dr1 = prev1_r - prev2_r;
+                let r1_r = clamp_i16_fast(
+                    prev1_r + dr1 - div_64_trunc_i32(dr1)
+                        + if b1_r != 0 { st1_r } else { -st1_r },
+                );
+                prev2_r = prev1_r;
+                prev1_r = r1_r;
+
+                let vp = _mm_setr_epi32(r0_l, r0_r, r1_l, r1_r);
+                _mm_storeu_ps(out_ptr.add(i * 2), _mm_mul_ps(_mm_cvtepi32_ps(vp), vinv));
+                i += 2;
+            }
+        }
+    }
+    true
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn decode_vbr_subframe_to_f32_avx2(
@@ -1398,109 +1512,7 @@ unsafe fn decode_vbr_subframe_to_f32_avx2(
     }
 
     if spec.block_len == 0 {
-        // ---- 1-bit CVSD dual-channel interleaved decode with AVX2 i32->f32 ----
-        let seed_l = i16::from_le_bytes([encoded[2], encoded[3]]) as i32;
-        let seed_r = i16::from_le_bytes([encoded[4], encoded[5]]) as i32;
-        let words = vbr_read_60bit_pairs::<2>(&encoded[6..36]);
-        let mut wl = words[0];
-        let mut wr = words[2];
-
-        let mut prev1_l = seed_l;
-        let mut prev2_l = seed_l;
-        let mut prev1_r = seed_r;
-        let mut prev2_r = seed_r;
-        let mut cvsd_l = CvsdState::new();
-        let mut cvsd_r = CvsdState::new();
-
-        let _ = cvsd_l.update_and_get_step((wl & 1) as u8);
-        let _ = cvsd_r.update_and_get_step((wr & 1) as u8);
-        wl >>= 1;
-        wr >>= 1;
-
-        unsafe {
-            let vinv = _mm_set1_ps(1.0f32 / 32_768.0);
-            let out_ptr = out_f32.as_mut_ptr();
-
-            let b1_l = (wl & 1) as u8;
-            let b1_r = (wr & 1) as u8;
-            wl >>= 1;
-            wr >>= 1;
-            let st1_l = cvsd_l.update_and_get_step(b1_l);
-            let dl1 = prev1_l - prev2_l;
-            let r1_l = clamp_i16_fast(
-                prev1_l + dl1 - (dl1 / 64) + if b1_l != 0 { st1_l } else { -st1_l },
-            );
-            prev2_l = prev1_l;
-            prev1_l = r1_l;
-
-            let st1_r = cvsd_r.update_and_get_step(b1_r);
-            let dr1 = prev1_r - prev2_r;
-            let r1_r = clamp_i16_fast(
-                prev1_r + dr1 - (dr1 / 64) + if b1_r != 0 { st1_r } else { -st1_r },
-            );
-            prev2_r = prev1_r;
-            prev1_r = r1_r;
-
-            let v01 = _mm_setr_epi32(seed_l, seed_r, r1_l, r1_r);
-            _mm_storeu_ps(out_ptr, _mm_mul_ps(_mm_cvtepi32_ps(v01), vinv));
-
-            for half in 0..2 {
-                let (start_i, end_i) = if half == 0 {
-                    (2usize, 60usize)
-                } else {
-                    wl = words[1];
-                    wr = words[3];
-                    (60usize, SUBFRAME_FRAMES)
-                };
-                let mut i = start_i;
-                while i < end_i {
-                    let b0_l = (wl & 1) as u8;
-                    let b0_r = (wr & 1) as u8;
-                    wl >>= 1;
-                    wr >>= 1;
-                    let st0_l = cvsd_l.update_and_get_step(b0_l);
-                    let dl0 = prev1_l - prev2_l;
-                    let r0_l = clamp_i16_fast(
-                        prev1_l + dl0 - (dl0 / 64) + if b0_l != 0 { st0_l } else { -st0_l },
-                    );
-                    prev2_l = prev1_l;
-                    prev1_l = r0_l;
-
-                    let st0_r = cvsd_r.update_and_get_step(b0_r);
-                    let dr0 = prev1_r - prev2_r;
-                    let r0_r = clamp_i16_fast(
-                        prev1_r + dr0 - (dr0 / 64) + if b0_r != 0 { st0_r } else { -st0_r },
-                    );
-                    prev2_r = prev1_r;
-                    prev1_r = r0_r;
-
-                    let b1_l = (wl & 1) as u8;
-                    let b1_r = (wr & 1) as u8;
-                    wl >>= 1;
-                    wr >>= 1;
-                    let st1_l = cvsd_l.update_and_get_step(b1_l);
-                    let dl1 = prev1_l - prev2_l;
-                    let r1_l = clamp_i16_fast(
-                        prev1_l + dl1 - (dl1 / 64) + if b1_l != 0 { st1_l } else { -st1_l },
-                    );
-                    prev2_l = prev1_l;
-                    prev1_l = r1_l;
-
-                    let st1_r = cvsd_r.update_and_get_step(b1_r);
-                    let dr1 = prev1_r - prev2_r;
-                    let r1_r = clamp_i16_fast(
-                        prev1_r + dr1 - (dr1 / 64) + if b1_r != 0 { st1_r } else { -st1_r },
-                    );
-                    prev2_r = prev1_r;
-                    prev1_r = r1_r;
-
-                    let vp = _mm_setr_epi32(r0_l, r0_r, r1_l, r1_r);
-                    _mm_storeu_ps(out_ptr.add(i * 2), _mm_mul_ps(_mm_cvtepi32_ps(vp), vinv));
-                    i += 2;
-                }
-            }
-        }
-        return true;
+        return unsafe { decode_vbr_cvsd_to_f32_avx2(encoded, out_f32) };
     }
 
     if spec.widths.len() > 1 && !block_layout {
@@ -8305,3 +8317,62 @@ mod kani_proofs {
         assert_eq!(zigzag_decode(zigzag_encode(v)), v);
     }
 }
+
+#[cfg(kani)]
+mod kani_e04_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn proof_cvsd_step_update_equiv() {
+        let step: i32 = kani::any();
+        kani::assume((2..=16_384).contains(&step));
+        let mut hist_fast: u8 = kani::any();
+        kani::assume(hist_fast <= 7);
+        let mut hist_ref = hist_fast;
+        let bit: u8 = kani::any();
+        kani::assume(bit <= 1);
+
+        let fast_step = cvsd_step_update_branchless(step, &mut hist_fast, bit);
+
+        hist_ref = ((hist_ref << 1) | (bit & 1)) & 0x07;
+        let ref_step = if hist_ref == 0 || hist_ref == 0x07 {
+            (step + (step >> 2) + 1).min(16_384)
+        } else {
+            (step - (step >> 3).max(1)).max(2)
+        };
+
+        assert_eq!(fast_step, ref_step);
+        assert_eq!(hist_fast, hist_ref);
+    }
+
+    #[kani::proof]
+    fn proof_div_64_trunc_equiv() {
+        let x: i32 = kani::any();
+        kani::assume((-65_535..=65_535).contains(&x));
+        assert_eq!(div_64_trunc_i32(x), x / 64);
+    }
+
+    #[kani::proof]
+    fn proof_encode_adpcm_step_equiv() {
+        let sample: i16 = kani::any();
+        let pred_init: i32 = kani::any();
+        kani::assume((-32_768..=32_767).contains(&pred_init));
+        let idx_init: usize = kani::any();
+        kani::assume(idx_init < IMA_STEP_TABLE.len());
+
+        let mut pred_fast = pred_init;
+        let mut idx_fast = idx_init;
+        let mut step_fast = IMA_STEP_TABLE[idx_init];
+        let nib_fast = encode_adpcm_step_fast(sample, &mut pred_fast, &mut idx_fast, &mut step_fast);
+
+        let mut pred_ref = pred_init;
+        let mut idx_ref = idx_init as i8;
+        let nib_ref = encode_adpcm_sample(sample, &mut pred_ref, &mut idx_ref, 0, false);
+
+        assert_eq!(nib_fast, nib_ref);
+        assert_eq!(pred_fast, pred_ref);
+        assert_eq!(idx_fast, idx_ref as usize);
+        assert_eq!(step_fast, IMA_STEP_TABLE[idx_fast]);
+    }
+}
+

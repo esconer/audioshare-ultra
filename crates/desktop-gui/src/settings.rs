@@ -78,9 +78,17 @@ impl AudioShareApp {
              manual_lipsync_trim_ms={}\n\
              enable_volume_mirror={}\n\
              phone_rx_rnnoise={}\n\
+             phone_rx_speaker_bleed_ducking={}\n\
              phone_rx_ptt_mode={}\n\
+             phone_rx_pickup_mode={}\n\
+             phone_rx_gate_threshold_db={}\n\
+             phone_rx_input_gain_db={}\n\
              auto_check_updates={}\n\
-             last_update_check_epoch_secs={}\n",
+             last_update_check_epoch_secs={}\n\
+             enable_media_lipsync_server={}\n\
+             cinematic_mode={}\n\
+             vlc_auto_sync={}\n\
+             vlc_http_password={}\n",
             self.dark_mode,
             self.minimize_on_close,
             self.autostart_stream_on_launch,
@@ -113,9 +121,17 @@ impl AudioShareApp {
             self.manual_lipsync_trim_ms,
             self.enable_volume_mirror,
             self.phone_rx_rnnoise,
+            self.phone_rx_speaker_bleed_ducking,
             self.phone_rx_ptt_mode,
+            self.phone_rx_pickup_mode.as_u8(),
+            self.phone_rx_gate_threshold_db,
+            self.phone_rx_input_gain_db,
             self.auto_check_updates,
             self.last_update_check_epoch_secs,
+            self.enable_media_lipsync_server,
+            self.cinematic_mode,
+            self.vlc_auto_sync,
+            self.vlc_http_password.replace(['\r', '\n'], ""),
         )
     }
 
@@ -167,6 +183,7 @@ impl AudioShareApp {
     }
 
     pub(crate) fn parse_config_string(&mut self, text: &str) {
+        let mut saw_pairing_pin = false;
         for line in text.lines() {
             if let Some((k, v)) = line.split_once('=') {
                 match k.trim() {
@@ -176,8 +193,8 @@ impl AudioShareApp {
                         self.autostart_stream_on_launch = v.trim() == "true"
                     }
                     "os_boot_autostart" => self.os_boot_autostart = v.trim() == "true",
-                    "hotspot_ssid" => self.hotspot_ssid = v.trim().to_string(),
-                    "hotspot_pass" => self.hotspot_pass = v.trim().to_string(),
+                    "hotspot_ssid" => self.hotspot_ssid = v.replace(['\r', '\n'], ""),
+                    "hotspot_pass" => self.hotspot_pass = v.replace(['\r', '\n'], ""),
                     "quality_profile" => {
                         if let Ok(n) = v.trim().parse::<u8>() {
                             self.quality_profile = QualityProfile::from_u8(n);
@@ -207,7 +224,10 @@ impl AudioShareApp {
                         }
                     }
                     "enable_pin_encryption" => self.enable_pin_encryption = v.trim() == "true",
-                    "pairing_pin" => self.pairing_pin = v.trim().to_string(),
+                    "pairing_pin" => {
+                        saw_pairing_pin = true;
+                        self.pairing_pin = v.trim().to_string();
+                    }
                     "manual_server_ip" => self.manual_server_ip = v.trim().to_string(),
                     "preamp_gain_db" => {
                         if let Ok(f) = v.trim().parse::<f32>() {
@@ -267,18 +287,64 @@ impl AudioShareApp {
                     }
                     "enable_volume_mirror" => self.enable_volume_mirror = v.trim() == "true",
                     "phone_rx_rnnoise" => self.phone_rx_rnnoise = v.trim() == "true",
+                    "phone_rx_speaker_bleed_ducking" => {
+                        self.phone_rx_speaker_bleed_ducking = v.trim() == "true"
+                    }
                     "phone_rx_ptt_mode" => self.phone_rx_ptt_mode = v.trim() == "true",
+                    "phone_rx_pickup_mode" => {
+                        if let Ok(n) = v.trim().parse::<u8>() {
+                            self.phone_rx_pickup_mode =
+                                audioshare_host_engine::virtual_mic::MicPickupMode::from_u8(n);
+                        }
+                    }
+                    "phone_rx_gate_threshold_db" => {
+                        if let Ok(n) = v.trim().parse::<i32>() {
+                            self.phone_rx_gate_threshold_db = n.clamp(
+                                audioshare_host_engine::virtual_mic::MIC_GATE_THRESHOLD_MIN_DB as i32,
+                                audioshare_host_engine::virtual_mic::MIC_GATE_THRESHOLD_MAX_DB as i32,
+                            ) as i8;
+                        }
+                    }
+                    "phone_rx_input_gain_db" => {
+                        if let Ok(n) = v.trim().parse::<i32>() {
+                            self.phone_rx_input_gain_db = n.clamp(
+                                audioshare_host_engine::virtual_mic::MIC_INPUT_GAIN_MIN_DB as i32,
+                                audioshare_host_engine::virtual_mic::MIC_INPUT_GAIN_MAX_DB as i32,
+                            ) as i8;
+                        }
+                    }
                     "auto_check_updates" => self.auto_check_updates = v.trim() == "true",
                     "last_update_check_epoch_secs" => {
                         if let Ok(n) = v.trim().parse::<u64>() {
                             self.last_update_check_epoch_secs = n;
                         }
                     }
+                    "enable_media_lipsync_server" => {
+                        self.enable_media_lipsync_server = v.trim() == "true";
+                    }
+                    "cinematic_mode" => {
+                        self.cinematic_mode = v.trim() == "true";
+                    }
+                    "vlc_auto_sync" => {
+                        self.vlc_auto_sync = v.trim() == "true";
+                    }
+                    "vlc_http_password" => {
+                        self.vlc_http_password = v.trim().to_string();
+                    }
                     _ => {}
                 }
             }
         }
-        if self.pairing_pin.trim().is_empty() {
+        if !self.enable_media_lipsync_server
+            || self.gaming_hard_lock
+            || self.stream_preset != StreamPreset::Balanced
+        {
+            self.cinematic_mode = false;
+        }
+        if !saw_pairing_pin {
+            self.pairing_pin = Self::generate_initial_pairing_pin();
+            self.enable_pin_encryption = false;
+        } else if self.pairing_pin.trim().is_empty() {
             self.enable_pin_encryption = false;
         }
         self.hotspot_config_dirty = false;

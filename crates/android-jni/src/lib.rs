@@ -1,3 +1,4 @@
+pub mod adpf;
 mod discovery_bridge;
 mod party_tx;
 pub mod sidetone;
@@ -16,11 +17,16 @@ use audioshare_protocol::diagnostics;
 use audioshare_protocol::dsp::unpack_vu_lr;
 use audioshare_protocol::latency::codec_mode_name;
 
+pub use adpf::{
+    adpf_sanitize_actual_duration_us, adpf_target_work_duration_ns, collect_unique_tids,
+    AdpfReportPolicy,
+};
 pub use discovery_bridge::{
     android_get_discovered_host_metadata, android_get_discovered_hosts_csv,
     android_set_scanner_paused, get_or_start_scanner,
 };
 pub use party_tx::{
+    android_get_phone_mic_processing_config, android_set_phone_mic_processing_config,
     parse_target_endpoints, PartyCodecProfile, PartyHostTelemetry, PartyPeerSnapshot,
     PhoneMicTransmitter,
 };
@@ -144,6 +150,12 @@ pub fn android_set_stream_preset(preset: u8) {
 /// waiting for the 3 s silence watchdog.
 pub fn android_trigger_socket_rebind() {
     with_client(ClientEngine::request_socket_rebind);
+}
+
+/// Request a wake/Doze-exit socket freshness check on the active `ClientEngine`.
+/// Only rebinds if inbound traffic is actually stale (`>= 500 ms` non-DTX silence).
+pub fn android_trigger_wake_socket_rebind() {
+    with_client(ClientEngine::request_wake_socket_rebind);
 }
 
 pub fn android_start_stream(
@@ -470,6 +482,25 @@ pub fn android_fill_telemetry_into(out: &mut [i64]) -> bool {
     true
 }
 
+/// Return the latest authenticated/decrypted `ASULMET1` Now-Playing metadata
+/// from the active client session formatted as `"state|title|artist"`
+/// (`state` is `"1"` for playing, `"0"` for paused), or `""` when disconnected
+/// or cleared.
+pub fn android_get_client_now_playing() -> String {
+    let guard = GLOBAL_ANDROID_CLIENT.read().unwrap_or_else(|e| e.into_inner());
+    let Some(ref c) = *guard else {
+        return String::new();
+    };
+    let Some(np) = c.telemetry.now_playing() else {
+        return String::new();
+    };
+    let clean = |s: &str| -> String {
+        s.chars().filter(|&ch| !ch.is_control() && ch != '|').collect()
+    };
+    let state = if np.is_playing { "1" } else { "0" };
+    format!("{}|{}|{}", state, clean(&np.title), clean(&np.artist))
+}
+
 pub fn android_collect_telemetry() -> [i64; ANDROID_TELEMETRY_LEN] {
     let mut stats = [0i64; ANDROID_TELEMETRY_LEN];
     if let Some(ref c) = *GLOBAL_ANDROID_CLIENT.read().unwrap_or_else(|e| e.into_inner()) {
@@ -583,6 +614,14 @@ pub mod android_native {
             let t = v.trim();
             (!t.is_empty()).then(|| t.to_string())
         })
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_audioshare_ultra_service_AudioEngineService_nativeGetClientNowPlaying(
+        env: JNIEnv,
+        _class: JClass,
+    ) -> jstring {
+        jstring_or_null(&env, android_get_client_now_playing())
     }
 
     #[no_mangle]
@@ -794,6 +833,14 @@ pub mod android_native {
     }
 
     #[no_mangle]
+    pub extern "system" fn Java_com_audioshare_ultra_service_AudioEngineService_nativeTriggerWakeSocketRebind(
+        _env: JNIEnv,
+        _class: JClass,
+    ) {
+        android_trigger_wake_socket_rebind();
+    }
+
+    #[no_mangle]
     pub extern "system" fn Java_com_audioshare_ultra_service_AudioEngineService_nativeSendMediaCommand(
         _env: JNIEnv,
         _class: JClass,
@@ -848,10 +895,9 @@ pub mod android_native {
                 return;
             }
         };
-        let guard = GLOBAL_PHONE_MIC_TX.read().unwrap_or_else(|e| e.into_inner());
-        let Some(ref tx) = *guard else { return };
         let mut buf = [0.0f32; SUBFRAME_STEREO_SAMPLES];
         let mut offset = 0usize;
+        let mut pushed_any = false;
         while offset < total_len {
             let chunk = (total_len - offset).min(SUBFRAME_STEREO_SAMPLES);
             if env
@@ -859,12 +905,20 @@ pub mod android_native {
                 .is_err()
             {
                 let _ = env.exception_clear();
-                return;
+                break;
             }
+            let guard = GLOBAL_PHONE_MIC_TX.read().unwrap_or_else(|e| e.into_inner());
+            let Some(ref tx) = *guard else { return };
             tx.mic_input_ring.push_samples(&buf[..chunk]);
+            pushed_any = true;
             offset += chunk;
         }
-        tx.unpark_tx_if_ready();
+        if pushed_any {
+            let guard = GLOBAL_PHONE_MIC_TX.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref tx) = *guard {
+                tx.unpark_tx_if_ready();
+            }
+        }
     }
 
     #[no_mangle]
@@ -905,6 +959,27 @@ pub mod android_native {
     }
 
     #[no_mangle]
+    pub extern "system" fn Java_com_audioshare_ultra_service_AudioEngineService_nativeSetPhoneMicProcessingConfig(
+        _env: JNIEnv,
+        _class: JClass,
+        pickup_mode: jint,
+        gate_threshold_db: jint,
+        rnnoise_enabled: jboolean,
+    ) {
+        let clamped_mode = pickup_mode.clamp(0, 3) as u8;
+        let clamped_db = gate_threshold_db.clamp(-65, -30) as i8;
+        android_set_phone_mic_processing_config(clamped_mode, clamped_db, rnnoise_enabled != 0);
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_audioshare_ultra_service_AudioEngineService_nativeGetPhoneMicProcessingConfig(
+        _env: JNIEnv,
+        _class: JClass,
+    ) -> jlong {
+        android_get_phone_mic_processing_config() as jlong
+    }
+
+    #[no_mangle]
     pub extern "system" fn Java_com_audioshare_ultra_service_AudioEngineService_nativeSetMicSidetoneConfig(
         _env: JNIEnv,
         _class: JClass,
@@ -925,20 +1000,16 @@ pub mod android_native {
         env: JNIEnv,
         _class: JClass,
     ) -> jintArray {
-        let mut tids: Vec<jint> = Vec::with_capacity(2);
-        for tid in [
+        let candidates = [
             with_client(|c| c.telemetry.rt_thread_tid.load(Ordering::Relaxed)).unwrap_or(0),
             with_mic_tx(|tx| tx.party_telemetry.rt_thread_tid.load(Ordering::Relaxed)).unwrap_or(0),
-        ] {
-            if tid > 0 && !tids.contains(&tid) {
-                tids.push(tid);
-            }
-        }
-        let Ok(arr) = env.new_int_array(tids.len() as i32) else {
+        ];
+        let (tids, count) = collect_unique_tids(&candidates);
+        let Ok(arr) = env.new_int_array(count as i32) else {
             let _ = env.exception_clear();
             return std::ptr::null_mut();
         };
-        if !tids.is_empty() && env.set_int_array_region(&arr, 0, &tids).is_err() {
+        if count > 0 && env.set_int_array_region(&arr, 0, &tids[..count]).is_err() {
             let _ = env.exception_clear();
             return std::ptr::null_mut();
         }

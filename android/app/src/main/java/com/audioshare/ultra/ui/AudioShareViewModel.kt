@@ -8,6 +8,7 @@ import androidx.compose.runtime.Immutable
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.audioshare.ultra.service.AudioEngineService
+import com.audioshare.ultra.widget.QuickConnectWidgetProvider
 import com.audioshare.ultra.service.SnapshotExportResult
 import com.audioshare.ultra.service.UsbHandoffCandidate
 import com.audioshare.ultra.service.UsbHandoffMonitor
@@ -269,6 +270,9 @@ data class AudioShareUiState(
     val sharePhoneMic: Boolean = false,
     val sidetoneEnabled: Boolean = false,
     val sidetoneGainPct: Int = 50,
+    val micPickupMode: Int = 0, // 0=Auto, 1=Close, 2=Far, 3=Raw
+    val micGateThresholdDb: Int = -45, // -65..-30 dBFS (used in Close mode)
+    val micRnnoiseEnabled: Boolean = false,
     val headsetConnected: Boolean = false,
     val castPhoneInternalAudio: Boolean = false,
     val sleepRemainingMins: Int = 0,
@@ -342,12 +346,16 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
     private val _telemetry = MutableStateFlow(TelemetrySnapshot())
     val telemetry: StateFlow<TelemetrySnapshot> = _telemetry.asStateFlow()
 
+    private val _vuState = MutableStateFlow(TelemetryVuState())
+    val vuState: StateFlow<TelemetryVuState> = _vuState.asStateFlow()
+
     private val _latencyHistory = MutableStateFlow<List<Float>>(emptyList())
     val latencyHistory: StateFlow<List<Float>> = _latencyHistory.asStateFlow()
 
     private val _partyPeers = MutableStateFlow<List<PartyPeerUiState>>(emptyList())
     val partyPeers: StateFlow<List<PartyPeerUiState>> = _partyPeers.asStateFlow()
-    private var tickCounter = 0
+
+    private val telemetryThrottleGate = TelemetryThrottleGate(TELEMETRY_READOUT_INTERVAL_MS)
 
     private val usbHandoffMonitor = UsbHandoffMonitor(
         context = app,
@@ -400,14 +408,13 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
             candidate = usbHandoffAvailable.value
         ) ?: return false
 
+        val prevHostAddr = state.hostAddress
+        val prevPinCode = state.pinCode
         val port = UsbHandoffMonitor.extractPort(state.hostAddress)
         val targetAddr = candidate.toHostAddress(port)
         val cleanPin = state.pinCode.trim().ifEmpty {
             HostPinStore.getPin(prefs, targetAddr).trim()
         }
-
-        prefs.edit().putString("last_host_addr", targetAddr).apply()
-        HostPinStore.savePin(prefs, targetAddr, cleanPin)
 
         runCatching {
             AudioEngineService.nativeSetStartupPreferences(
@@ -432,9 +439,6 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
                 protocolMismatchDismissed = false
             )
         }
-        AudioEngineService.resetProtocolMismatchState()
-        resetTelemetry()
-
         val intent = Intent(context, AudioEngineService::class.java).apply {
             putExtra("HOST_ADDR", targetAddr)
             putExtra("IS_USB", true)
@@ -451,9 +455,30 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
             true
         }.getOrDefault(false)
         if (!started) {
-            _uiState.update { it.copy(awaitingConnectResult = false) }
+            _uiState.update {
+                it.copy(
+                    hostAddress = prevHostAddr,
+                    pinCode = prevPinCode,
+                    awaitingConnectResult = false
+                )
+            }
             return false
         }
+        AudioEngineService.resetProtocolMismatchState()
+        val keepPartyOrMicTelemetry = state.castPhoneInternalAudio ||
+            state.sharePhoneMic ||
+            AudioEngineService.isPartyCasting ||
+            AudioEngineService.isPhoneMicActive
+        if (keepPartyOrMicTelemetry) {
+            resetClientTelemetry()
+        } else {
+            resetTelemetry()
+        }
+        prefs.edit().putString("last_host_addr", targetAddr).apply()
+        if (cleanPin.isNotEmpty()) {
+            HostPinStore.savePin(prefs, targetAddr, cleanPin)
+        }
+        QuickConnectWidgetProvider.requestWidgetUpdate(context)
         usbHandoffMonitor.clearAvailableCandidate()
         return true
     }
@@ -485,6 +510,9 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
             sharePhoneMic = AudioEngineService.isPhoneMicActive,
             sidetoneEnabled = prefs.getBoolean("sidetone_enabled", false),
             sidetoneGainPct = prefs.getInt("sidetone_gain_pct", 50).coerceIn(0, 100),
+            micPickupMode = prefs.getInt("mic_pickup_mode", 0).coerceIn(0, 3),
+            micGateThresholdDb = prefs.getInt("mic_gate_threshold_db", -45).coerceIn(-65, -30),
+            micRnnoiseEnabled = prefs.getBoolean("mic_rnnoise_enabled", false),
             headsetConnected = run {
                 val am = getApplication<Application>().getSystemService(Context.AUDIO_SERVICE)
                     as? android.media.AudioManager
@@ -664,6 +692,93 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
         _uiState.update { it.copy(sidetoneGainPct = clamped, headsetConnected = headset) }
     }
 
+    private var lastHostMicCfgGen: Long = 0L
+    private var lastLocalMicEditMs: Long = 0L
+
+    fun setMicPickupMode(mode: Int) {
+        val clamped = mode.coerceIn(0, 3)
+        val cur = _uiState.value
+        if (clamped == cur.micPickupMode) return
+        lastLocalMicEditMs = android.os.SystemClock.elapsedRealtime()
+        prefs.edit().putInt("mic_pickup_mode", clamped).apply()
+        AudioEngineService.syncPhoneMicProcessingConfig(
+            clamped,
+            cur.micGateThresholdDb,
+            cur.micRnnoiseEnabled
+        )
+        _uiState.update { it.copy(micPickupMode = clamped) }
+    }
+
+    fun setMicGateThresholdDb(db: Int, persist: Boolean = false) {
+        val clamped = db.coerceIn(-65, -30)
+        val cur = _uiState.value
+        if (clamped == cur.micGateThresholdDb) {
+            if (persist) {
+                prefs.edit().putInt("mic_gate_threshold_db", clamped).apply()
+            }
+            return
+        }
+        lastLocalMicEditMs = android.os.SystemClock.elapsedRealtime()
+        if (persist) {
+            prefs.edit().putInt("mic_gate_threshold_db", clamped).apply()
+        }
+        AudioEngineService.syncPhoneMicProcessingConfig(
+            cur.micPickupMode,
+            clamped,
+            cur.micRnnoiseEnabled
+        )
+        _uiState.update { it.copy(micGateThresholdDb = clamped) }
+    }
+
+    fun setMicRnnoiseEnabled(enabled: Boolean) {
+        val cur = _uiState.value
+        if (enabled == cur.micRnnoiseEnabled) return
+        lastLocalMicEditMs = android.os.SystemClock.elapsedRealtime()
+        prefs.edit().putBoolean("mic_rnnoise_enabled", enabled).apply()
+        AudioEngineService.syncPhoneMicProcessingConfig(
+            cur.micPickupMode,
+            cur.micGateThresholdDb,
+            enabled
+        )
+        _uiState.update { it.copy(micRnnoiseEnabled = enabled) }
+    }
+
+    fun applyHostMicProcessingPacked(packed: Long) {
+        val hostGen = (packed ushr 24) and 0xFFFF_FFFFL
+        if (hostGen == 0L || hostGen == lastHostMicCfgGen) return
+        val mode = (packed and 0x03L).toInt().coerceIn(0, 3)
+        val gateDb = ((packed ushr 8) and 0xFFL).toByte().toInt().coerceIn(-65, -30)
+        val rnnoise = ((packed ushr 16) and 0x01L) != 0L
+        val cur = _uiState.value
+        val nowMs = android.os.SystemClock.elapsedRealtime()
+        val recentlyEdited = lastLocalMicEditMs != 0L && (nowMs - lastLocalMicEditMs) < 500L
+        if (recentlyEdited &&
+            (cur.micPickupMode != mode ||
+                cur.micGateThresholdDb != gateDb ||
+                cur.micRnnoiseEnabled != rnnoise)
+        ) {
+            return
+        }
+        lastHostMicCfgGen = hostGen
+        if (cur.micPickupMode != mode ||
+            cur.micGateThresholdDb != gateDb ||
+            cur.micRnnoiseEnabled != rnnoise
+        ) {
+            prefs.edit()
+                .putInt("mic_pickup_mode", mode)
+                .putInt("mic_gate_threshold_db", gateDb)
+                .putBoolean("mic_rnnoise_enabled", rnnoise)
+                .apply()
+            _uiState.update {
+                it.copy(
+                    micPickupMode = mode,
+                    micGateThresholdDb = gateDb,
+                    micRnnoiseEnabled = rnnoise
+                )
+            }
+        }
+    }
+
     fun setPerRouteProfilesEnabled(enabled: Boolean) {
         prefs.edit().putBoolean("per_route_profiles_enabled", enabled).apply()
         _uiState.update { it.copy(perRouteProfilesEnabled = enabled) }
@@ -781,7 +896,7 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
         val existing = _uiState.value.savedWolHosts.firstOrNull {
             it.mac.equals(normalizedMac, ignoreCase = true)
         }
-        if (existing != null && existing.lastIp == cleanIp && existing.name == name.trim()) {
+        if (existing != null && existing.lastIp == cleanIp && existing.name == WakeOnLanHelper.sanitizeName(name)) {
             return
         }
         val updated = WakeOnLanHelper.saveHost(prefs, name, normalizedMac, cleanIp)
@@ -888,50 +1003,135 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun hasStaleTelemetry(): Boolean =
+        _telemetry.value != TelemetrySnapshot() ||
+            _vuState.value != TelemetryVuState() ||
+            _latencyHistory.value.isNotEmpty() ||
+            _uiState.value.wireProtocolMismatch ||
+            _uiState.value.btEarbudsDetected ||
+            telemetryThrottleGate.hasState() ||
+            hostSyncTracker.hasState()
+
     fun resetTelemetry() {
         _telemetry.value = TelemetrySnapshot()
+        _vuState.value = TelemetryVuState()
         _latencyHistory.value = emptyList()
-        tickCounter = 0
-        if (_uiState.value.wireProtocolMismatch) {
-            _uiState.update { it.copy(wireProtocolMismatch = false) }
+        telemetryThrottleGate.reset()
+        hostSyncTracker.reset()
+        if (_uiState.value.wireProtocolMismatch || _uiState.value.btEarbudsDetected) {
+            _uiState.update {
+                it.copy(
+                    wireProtocolMismatch = false,
+                    btEarbudsDetected = false
+                )
+            }
         }
     }
 
     /**
-     * Publishes a 16 Hz telemetry tick on [telemetry] without touching
-     * [uiState] unless [AudioShareUiState.btEarbudsDetected] or
-     * [AudioShareUiState.wireProtocolMismatch] actually changes.
+     * Resets PC-client telemetry fields (counters, sparkline history, mismatch/BT flags)
+     * while preserving active Party Cast / Phone Mic VU and party sync metrics.
      */
-    private var lastAppliedHostStateRev: Long = 0L
-    private var wasConnectedForHostSync: Boolean = false
-
-    fun updateTelemetry(raw: LongArray) {
-        val snap = TelemetrySnapshot.fromRaw(raw)
-        _telemetry.value = snap
-        tickCounter += 1
-        if (tickCounter % 4 == 0 && snap.estimatedLatencyTenthsMs > 0L) {
-            val ms = snap.estimatedLatencyTenthsMs / 10f
-            _latencyHistory.update { hist ->
-                val next = if (hist.size >= 48) hist.drop(hist.size - 47) + ms else hist + ms
-                next
+    fun resetClientTelemetry() {
+        _telemetry.update { cur ->
+            TelemetrySnapshot(
+                partyPacked = cur.partyPacked,
+                partySyncMs = cur.partySyncMs
+            )
+        }
+        _vuState.update { cur -> TelemetryVuState(partyVu = cur.partyVu) }
+        _latencyHistory.value = emptyList()
+        telemetryThrottleGate.reset()
+        hostSyncTracker.reset()
+        if (_uiState.value.wireProtocolMismatch || _uiState.value.btEarbudsDetected) {
+            _uiState.update {
+                it.copy(
+                    wireProtocolMismatch = false,
+                    btEarbudsDetected = false
+                )
             }
         }
+    }
+
+    /**
+     * Ingests a 16 Hz (~60 ms) native telemetry tick:
+     * - Updates [vuState] immediately on every tick so VU meters stay smooth at 16 Hz.
+     * - Propagates discrete state changes immediately into [uiState] and [telemetry].
+     * - Throttles pure numeric telemetry readouts and [latencyHistory] sparkline
+     *   samples to ~2.78 Hz (effective 360 ms under 60 ms ticks; threshold
+     *   [TELEMETRY_READOUT_INTERVAL_MS] = 330 ms).
+     */
+    private val hostSyncTracker = HostSyncStateTracker()
+
+    fun updateTelemetry(
+        raw: LongArray,
+        nowMs: Long = android.os.SystemClock.elapsedRealtime()
+    ) {
+        val isConnectedNow = _uiState.value.isConnected
+        val rawSnap = TelemetrySnapshot.fromRaw(raw)
+        // When PC client is disconnected (e.g. Party Cast or Phone Mic stays active while
+        // nativeStopClient() tears down asynchronously), strip PC-client fields so stale
+        // native telemetry cannot repopulate PC VU, counters, BT/mismatch flags, or sparkline.
+        val snap = if (isConnectedNow) {
+            rawSnap
+        } else {
+            TelemetrySnapshot(
+                partyPacked = rawSnap.partyPacked,
+                partySyncMs = rawSnap.partySyncMs
+            )
+        }
+        val partyVu = ((snap.partyPacked ushr 40) and 0xFFL).toInt().coerceIn(0, 100)
+        _vuState.value = TelemetryVuState(
+            vuPeak = snap.vuPeak,
+            stereoVuLeft = snap.stereoVuLeft,
+            stereoVuRight = snap.stereoVuRight,
+            partyVu = partyVu
+        )
+
         val btDetected = snap.btMs > 0L
         val mismatch = snap.wireProtocolMismatch
-        val isConnectedNow = _uiState.value.isConnected
-        val justConnected = isConnectedNow && !wasConnectedForHostSync
-        wasConnectedForHostSync = isConnectedNow
         val hostPacked = snap.hostSyncedStatePacked
-        if (!isConnectedNow || hostPacked == 0L) {
-            lastAppliedHostStateRev = 0L
+        val hostSync = hostSyncTracker.evaluate(
+            isConnectedNow = isConnectedNow,
+            hostSyncedStatePacked = hostPacked
+        )
+        val justConnected = hostSync.justConnected
+        val applyHostState = hostSync.applyHostState
+
+        val discreteState = TelemetryDiscreteState(
+            isConnected = isConnectedNow,
+            hasRxPackets = snap.rxPackets > 0L,
+            dtxSilent = snap.dtxSilent != 0L,
+            codecMode = snap.codecMode,
+            prebufferReady = snap.prebufferReady != 0L,
+            btActive = btDetected,
+            wireProtocolMismatch = mismatch,
+            authRejected = snap.authErrors > AUTH_ERROR_WARNING_THRESHOLD,
+            hostSilentAlert = snap.hostSilenceSec >= 3L,
+            partyPeers = (snap.partyPacked and 0xFFL).toInt(),
+            partyCodec = (snap.partyPacked ushr 8) and 0xFFL,
+            partyPort = ((snap.partyPacked ushr 16) and 0xFFFFL).toInt(),
+            hostSyncedStatePacked = hostPacked
+        )
+        val decision = telemetryThrottleGate.evaluate(
+            nowMs = nowMs,
+            discreteState = discreteState,
+            latencyTenthsMs = snap.estimatedLatencyTenthsMs
+        )
+        if (decision.emitNumeric) {
+            _telemetry.value = snap
         }
-        val hostRev = (hostPacked ushr 16) and 0xFFFFL
-        val applyHostState = isConnectedNow &&
-            hostRev != 0L &&
-            hostRev != lastAppliedHostStateRev
-        if (applyHostState) {
-            lastAppliedHostStateRev = hostRev
+        if (!isConnectedNow) {
+            if (_latencyHistory.value.isNotEmpty()) {
+                _latencyHistory.value = emptyList()
+            }
+        } else if (decision.pushSparkline) {
+            val ms = snap.estimatedLatencyTenthsMs / 10f
+            _latencyHistory.update { hist ->
+                appendSparklineSample(hist, ms, maxSamples = SPARKLINE_MAX_SAMPLES)
+            }
         }
+
         // On a fresh connect before ASULHST3 arrives (or on legacy hosts that
         // never send ASULHST3), align live session UI to the native engine's
         // neutral startup state (Balanced, Auto, gamingLock=false) without

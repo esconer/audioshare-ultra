@@ -3,10 +3,8 @@ use std::io::Write;
 use std::net::{SocketAddr, UdpSocket};
 #[cfg(target_os = "linux")]
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-#[cfg(target_os = "linux")]
-use std::sync::Condvar;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicI8, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use audioshare_protocol::crypto::SessionKey;
@@ -23,10 +21,16 @@ use audioshare_protocol::opus_codec::{
 use audioshare_protocol::sequencer::{
     ZeroJitterSequencer, RING_SLOTS, STATUS_EMPTY, STATUS_HEALED_BY_FEC, STATUS_PRIMARY_LOSSLESS,
 };
+pub use audioshare_protocol::sync_and_eq::{
+    apply_mic_input_gain_in_place, mic_input_gain_db_to_linear, MicInputGainSmoother,
+    MicPickupMode, MIC_GATE_THRESHOLD_DEFAULT_DB, MIC_GATE_THRESHOLD_MAX_DB,
+    MIC_GATE_THRESHOLD_MIN_DB, MIC_INPUT_GAIN_DEFAULT_DB, MIC_INPUT_GAIN_MAX_DB,
+    MIC_INPUT_GAIN_MIN_DB,
+};
 use audioshare_protocol::sync_and_eq::GroupSyncEstimator;
 use audioshare_protocol::wire::{
-    is_legacy_v2_feedback, is_legacy_v2_packet, ClientFeedbackPacket, CodecMode, ParsedPacket,
-    CONTROL_FEEDBACK_LEN,
+    is_legacy_v2_feedback, is_legacy_v2_packet, ClientFeedbackPacket, CodecMode, MicConfigPacket,
+    ParsedPacket, CONTROL_FEEDBACK_LEN, MIC_CONFIG_LEN, MIC_CONFIG_MAGIC,
 };
 use audioshare_protocol::{MAX_SAFE_UDP_PAYLOAD, SUBFRAME_FRAMES, SUBFRAME_STEREO_SAMPLES};
 
@@ -193,27 +197,17 @@ fn cleanup_linux_virtual_mic_setup(
     sink_mod: Option<String>,
 ) {
     if let Some(prev) = prev_src {
-        let cur = crate::discovery_and_os::pactl_command()
-            .arg("get-default-source")
-            .output()
-            .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        let cur = crate::discovery_and_os::pactl_stdout_trimmed(&["get-default-source"])
             .unwrap_or_default();
         if cur.is_empty() || cur == "AudioShare_Phone_Mic" {
-            let _ = crate::discovery_and_os::pactl_command()
-                .args(["set-default-source", &prev])
-                .output();
+            let _ = crate::discovery_and_os::pactl_run(&["set-default-source", &prev]);
         }
     }
     if let Some(id) = src_mod {
-        let _ = crate::discovery_and_os::pactl_command()
-            .args(["unload-module", &id])
-            .output();
+        let _ = crate::discovery_and_os::pactl_run(&["unload-module", &id]);
     }
     if let Some(id) = sink_mod {
-        let _ = crate::discovery_and_os::pactl_command()
-            .args(["unload-module", &id])
-            .output();
+        let _ = crate::discovery_and_os::pactl_run(&["unload-module", &id]);
     }
 }
 
@@ -696,6 +690,36 @@ fn to_rnnoise_pcm(s: f32) -> f32 {
     (sanitize_audio_sample(s) * RNNOISE_PCM_SCALE).clamp(-32768.0, 32767.0)
 }
 
+/// Knee threshold for gentle pre-RNNoise soft-knee saturation.
+/// Signals at or below `0.75` (~-2.5 dBFS) pass through bit-exact unchanged.
+const PRE_RNNOISE_SOFT_KNEE: f32 = 0.75;
+/// Asymptotic ceiling below `1.0` so `to_rnnoise_pcm` never brickwall-clips at `±1.0`.
+const PRE_RNNOISE_SOFT_CEILING: f32 = 0.985;
+const PRE_RNNOISE_SOFT_HEADROOM: f32 = PRE_RNNOISE_SOFT_CEILING - PRE_RNNOISE_SOFT_KNEE;
+
+/// Gentle soft-knee saturator applied after pre-RNNoise input boost when boost is active.
+///
+/// Bit-exact identity for `|s| <= 0.75`; smoothly compresses hot peaks toward `0.985` via
+/// `knee + headroom * tanh((|s| - knee) / headroom)` to preserve waveform curvature for
+/// RNNoise instead of flat-top brickwall clipping at `±1.0`.
+#[inline]
+pub fn soft_limit_pre_rnnoise_in_place(samples: &mut [f32]) {
+    for sample in samples.iter_mut() {
+        let s = *sample;
+        if !s.is_finite() {
+            *sample = 0.0;
+            continue;
+        }
+        let abs = s.abs();
+        if abs > PRE_RNNOISE_SOFT_KNEE {
+            let compressed = PRE_RNNOISE_SOFT_KNEE
+                + PRE_RNNOISE_SOFT_HEADROOM
+                    * ((abs - PRE_RNNOISE_SOFT_KNEE) / PRE_RNNOISE_SOFT_HEADROOM).tanh();
+            *sample = compressed.copysign(s);
+        }
+    }
+}
+
 #[inline]
 fn from_rnnoise_pcm(y: f32) -> f32 {
     if y.is_finite() {
@@ -731,7 +755,8 @@ fn ptt_half_cosine_gain(ramp_pos: u16) -> f32 {
 /// - When PTT mode is enabled, gain smoothly ramps over 5 ms (240 frames @
 ///   48 kHz) via a half-cosine envelope between exact `0.0` (inactive) and
 ///   `1.0` (active).
-pub(crate) struct PhoneMicVoiceProcessor {
+#[doc(hidden)]
+pub struct PhoneMicVoiceProcessor {
     denoise_l: Option<Box<nnnoiseless::DenoiseState<'static>>>,
     denoise_r: Option<Box<nnnoiseless::DenoiseState<'static>>>,
     in_l: [f32; RNNOISE_FRAME_SIZE],
@@ -742,11 +767,13 @@ pub(crate) struct PhoneMicVoiceProcessor {
     frame_pos: usize,
     rnnoise_was_enabled: bool,
     ptt_ramp_pos: u16,
+    pending_vad_prob: f32,
     last_vad_prob: f32,
+    input_gain_smoother: MicInputGainSmoother,
 }
 
 impl PhoneMicVoiceProcessor {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             denoise_l: None,
             denoise_r: None,
@@ -758,7 +785,9 @@ impl PhoneMicVoiceProcessor {
             frame_pos: 0,
             rnnoise_was_enabled: false,
             ptt_ramp_pos: PTT_RAMP_FRAMES,
+            pending_vad_prob: 0.0,
             last_vad_prob: 0.0,
+            input_gain_smoother: MicInputGainSmoother::new(),
         }
     }
 
@@ -773,11 +802,18 @@ impl PhoneMicVoiceProcessor {
         self.scratch.fill(0.0);
         self.frame_pos = 0;
         self.rnnoise_was_enabled = false;
+        self.pending_vad_prob = 0.0;
         self.last_vad_prob = 0.0;
     }
 
+    /// Snap the pre-RNNoise input-gain smoother to the active boost setting at
+    /// hard session boundaries (PIN change, stream epoch switch, idle standby).
+    pub(crate) fn snap_input_gain_to_db(&mut self, target_gain_db: i8) {
+        self.input_gain_smoother.snap_to_db(target_gain_db);
+    }
+
     /// Process interleaved 48 kHz stereo (`[L, R, ...]`) audio in place.
-    pub(crate) fn process_stereo_in_place(
+    pub fn process_stereo_in_place(
         &mut self,
         samples: &mut [f32],
         rnnoise_enabled: bool,
@@ -824,6 +860,7 @@ impl PhoneMicVoiceProcessor {
             }
             match channels {
                 1 => {
+                    self.last_vad_prob = self.pending_vad_prob;
                     let state_l = self
                         .denoise_l
                         .get_or_insert_with(nnnoiseless::DenoiseState::new);
@@ -834,7 +871,7 @@ impl PhoneMicVoiceProcessor {
                         self.frame_pos = pos + 1;
                         if self.frame_pos == RNNOISE_FRAME_SIZE {
                             let vad = state_l.process_frame(&mut self.scratch, &self.in_l);
-                            self.last_vad_prob = if vad.is_finite() {
+                            self.pending_vad_prob = if vad.is_finite() {
                                 vad.clamp(0.0, 1.0)
                             } else {
                                 0.0
@@ -847,6 +884,7 @@ impl PhoneMicVoiceProcessor {
                     }
                 }
                 2 => {
+                    self.last_vad_prob = self.pending_vad_prob;
                     let state_l = self
                         .denoise_l
                         .get_or_insert_with(nnnoiseless::DenoiseState::new);
@@ -870,7 +908,7 @@ impl PhoneMicVoiceProcessor {
                                 *dst = from_rnnoise_pcm(src);
                             }
                             let vad = vad_l.max(vad_r);
-                            self.last_vad_prob = if vad.is_finite() {
+                            self.pending_vad_prob = if vad.is_finite() {
                                 vad.clamp(0.0, 1.0)
                             } else {
                                 0.0
@@ -944,9 +982,253 @@ impl PhoneMicVoiceProcessor {
         ptt_half_cosine_gain(self.ptt_ramp_pos)
     }
 
-    #[cfg(test)]
-    pub(crate) fn last_vad_prob(&self) -> f32 {
+    pub fn last_vad_prob(&self) -> f32 {
         self.last_vad_prob
+    }
+
+    pub(crate) fn is_ptt_fully_muted(&self) -> bool {
+        self.ptt_ramp_pos == 0
+    }
+}
+
+impl Default for PhoneMicVoiceProcessor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Default speaker-bleed ducking attenuation floor in dB (S3 recommendation).
+pub const BLEED_DUCK_DEFAULT_DB: f32 = 15.0;
+/// Minimum configurable speaker-bleed ducking attenuation in dB.
+pub const BLEED_DUCK_MIN_DB: f32 = 12.0;
+/// Maximum configurable speaker-bleed ducking attenuation in dB.
+pub const BLEED_DUCK_MAX_DB: f32 = 18.0;
+/// Default 10%-90% attack time in milliseconds (smooth duck-down ramp).
+pub const BLEED_DUCK_ATTACK_MS: f32 = 5.0;
+/// Default 10%-90% release time in milliseconds (fast near-end speech snap-back).
+pub const BLEED_DUCK_RELEASE_MS: f32 = 5.0;
+/// Far-end PC playback RMS threshold (~-36.5 dBFS) required to engage ducking.
+pub const BLEED_DUCK_PC_RMS_THRESHOLD: f32 = 0.015;
+/// RNNoise VAD probability threshold above which near-end speech releases ducking.
+pub const BLEED_DUCK_VAD_SPEECH_THRESHOLD: f32 = 0.35;
+/// Near-end RMS fallback (~-20.9 dBFS) above which speech releases ducking even
+/// when RNNoise VAD is unavailable or low-confidence on tonal speech.
+pub const BLEED_DUCK_NEAR_ENERGY_SPEECH_RMS: f32 = 0.09;
+/// Stale timeout for published PC loopback RMS: if the PC TX loop stops for
+/// longer than this, `pc_loopback_rms()` decays cleanly to `0.0`.
+const PC_LOOPBACK_RMS_STALE_MS: u64 = 100;
+
+/// Latest PC loopback RMS packed via `f32::to_bits()`, clamped to `[0.0, 1.0]`.
+static PC_LOOPBACK_RMS_BITS: AtomicU32 = AtomicU32::new(0);
+/// Monotonic timestamp (ms since `PC_LOOPBACK_EPOCH`) of the last RMS update.
+static PC_LOOPBACK_RMS_UPDATED_MS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn pc_loopback_monotonic_ms() -> u64 {
+    static PC_LOOPBACK_EPOCH: OnceLock<Instant> = OnceLock::new();
+    let epoch = PC_LOOPBACK_EPOCH.get_or_init(Instant::now);
+    // Offset by 1 so 0 remains the sentinel "never updated".
+    (epoch.elapsed().as_millis() as u64).saturating_add(1)
+}
+
+/// Sanitize and clamp a raw RMS reading into `[0.0, 1.0]`.
+#[inline]
+fn sanitize_unit_rms(rms: f32) -> f32 {
+    if rms.is_finite() && rms > 0.0 {
+        rms.min(1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Publish the latest far-end PC loopback RMS (lock-free, zero allocation).
+/// Non-finite or negative values sanitize to `0.0`.
+#[inline]
+pub fn set_pc_loopback_rms(rms: f32) {
+    let clean = sanitize_unit_rms(rms);
+    PC_LOOPBACK_RMS_BITS.store(clean.to_bits(), Ordering::Relaxed);
+    PC_LOOPBACK_RMS_UPDATED_MS.store(pc_loopback_monotonic_ms(), Ordering::Relaxed);
+}
+
+/// Read the latest far-end PC loopback RMS, decaying cleanly to `0.0` if the
+/// publisher has gone stale for more than `PC_LOOPBACK_RMS_STALE_MS` (100 ms).
+#[inline]
+pub fn pc_loopback_rms() -> f32 {
+    let updated_ms = PC_LOOPBACK_RMS_UPDATED_MS.load(Ordering::Relaxed);
+    if updated_ms == 0 {
+        return 0.0;
+    }
+    let now_ms = pc_loopback_monotonic_ms();
+    if now_ms.saturating_sub(updated_ms) > PC_LOOPBACK_RMS_STALE_MS {
+        return 0.0;
+    }
+    sanitize_unit_rms(f32::from_bits(PC_LOOPBACK_RMS_BITS.load(Ordering::Relaxed)))
+}
+
+/// Compute a 1-pole exponential coefficient using the 10%-90% step convention
+/// (`exp(-2.2 / (ms * 0.001 * sample_rate_hz))`).
+#[inline]
+fn exp_coeff_10_90_ms(ms: f32, sample_rate_hz: f32) -> f32 {
+    let safe_ms = if ms.is_finite() { ms.max(0.1) } else { 5.0 };
+    let safe_sr = if sample_rate_hz.is_finite() {
+        sample_rate_hz.max(8_000.0)
+    } else {
+        48_000.0
+    };
+    (-2.2 / (safe_ms * 0.001 * safe_sr)).exp().clamp(0.0, 0.999999)
+}
+
+/// Zero-allocation sidechain ducker that attenuates phone-mic speaker bleed
+/// during far-end PC playback when the near-end user is not speaking.
+///
+/// Uses S3's tuned defaults: `-15.0 dB` floor (configurable `12..=18 dB`),
+/// `5.0 ms` smooth exponential attack & release (`~4.6 ms` release from
+/// `-15 dB` back to `-1 dB`), zero heap allocation, and strict NaN/Inf safety.
+#[derive(Debug, Clone, Copy)]
+pub struct SpeakerBleedDucker {
+    min_gain: f32,
+    attack_coeff: f32,
+    release_coeff: f32,
+    current_gain: f32,
+}
+
+impl SpeakerBleedDucker {
+    /// Construct a ducker with S3 default tuning (`-15 dB`, `5 ms` attack/release).
+    #[inline]
+    pub fn new(sample_rate_hz: f32) -> Self {
+        Self::with_params(
+            sample_rate_hz,
+            BLEED_DUCK_DEFAULT_DB,
+            BLEED_DUCK_ATTACK_MS,
+            BLEED_DUCK_RELEASE_MS,
+        )
+    }
+
+    /// Construct a ducker with configurable attenuation (`12..=18 dB`) and
+    /// 10%-90% exponential attack/release times in milliseconds.
+    #[inline]
+    pub fn with_params(
+        sample_rate_hz: f32,
+        duck_db: f32,
+        attack_ms: f32,
+        release_ms: f32,
+    ) -> Self {
+        let clamped_db = if duck_db.is_finite() {
+            duck_db.clamp(BLEED_DUCK_MIN_DB, BLEED_DUCK_MAX_DB)
+        } else {
+            BLEED_DUCK_DEFAULT_DB
+        };
+        let min_gain = 10.0f32.powf(-clamped_db / 20.0).clamp(0.01, 1.0);
+        Self {
+            min_gain,
+            attack_coeff: exp_coeff_10_90_ms(attack_ms, sample_rate_hz),
+            release_coeff: exp_coeff_10_90_ms(release_ms, sample_rate_hz),
+            current_gain: 1.0,
+        }
+    }
+
+    /// Minimum linear gain applied when fully ducked (strictly in `[0.01, 1.0]`).
+    #[inline]
+    pub fn min_gain(&self) -> f32 {
+        self.min_gain
+    }
+
+    /// Current smoothed linear gain (strictly finite in `[min_gain, 1.0]`).
+    #[inline]
+    pub fn current_gain(&self) -> f32 {
+        self.current_gain
+    }
+
+    /// Reset envelope gain to unity (`1.0`).
+    #[inline]
+    pub fn reset(&mut self) {
+        self.current_gain = 1.0;
+    }
+
+    /// Decide whether ducking should engage for a given far-end PC RMS,
+    /// optional RNNoise VAD speech probability, and near-end frame RMS.
+    #[inline]
+    pub fn should_duck(pc_rms: f32, vad_prob: Option<f32>, near_rms: f32) -> bool {
+        let safe_pc = sanitize_unit_rms(pc_rms);
+        if safe_pc <= BLEED_DUCK_PC_RMS_THRESHOLD {
+            return false;
+        }
+        let safe_near = sanitize_unit_rms(near_rms);
+        let vad_says_speech = match vad_prob {
+            Some(p) if p.is_finite() => p >= BLEED_DUCK_VAD_SPEECH_THRESHOLD,
+            _ => false,
+        };
+        let energy_says_speech = safe_near >= BLEED_DUCK_NEAR_ENERGY_SPEECH_RMS;
+        !(vad_says_speech || energy_says_speech)
+    }
+
+    /// Advance the gain envelope by one stereo frame.
+    #[inline]
+    fn step_gain(&mut self, target_gain: f32) -> f32 {
+        let safe_target = if target_gain.is_finite() {
+            target_gain.clamp(self.min_gain, 1.0)
+        } else {
+            1.0
+        };
+        let prev = if self.current_gain.is_finite() {
+            self.current_gain.clamp(self.min_gain, 1.0)
+        } else {
+            1.0
+        };
+        let coeff = if safe_target < prev {
+            self.attack_coeff
+        } else {
+            self.release_coeff
+        };
+        let next = safe_target + coeff * (prev - safe_target);
+        let safe_next = if next.is_finite() {
+            next.clamp(self.min_gain, 1.0)
+        } else {
+            1.0
+        };
+        self.current_gain = safe_next;
+        safe_next
+    }
+
+    /// Apply speaker-bleed ducking in place to interleaved stereo PCM.
+    /// When `enabled` is `false`, performs a bit-exact pass-through and resets
+    /// internal gain to `1.0`. Returns the ending linear gain.
+    #[inline]
+    pub fn process_stereo_in_place(
+        &mut self,
+        samples: &mut [f32],
+        enabled: bool,
+        pc_rms: f32,
+        vad_prob: Option<f32>,
+    ) -> f32 {
+        if !enabled {
+            self.current_gain = 1.0;
+            return 1.0;
+        }
+        let mut sum_sq = 0.0f32;
+        let mut count = 0usize;
+        for &s in samples.iter() {
+            if s.is_finite() {
+                sum_sq += s * s;
+                count += 1;
+            }
+        }
+        let near_rms = if count > 0 {
+            (sum_sq / count as f32).sqrt()
+        } else {
+            0.0
+        };
+        let target_gain = if Self::should_duck(pc_rms, vad_prob, near_rms) {
+            self.min_gain
+        } else {
+            1.0
+        };
+        for pair in samples.as_chunks_mut::<2>().0 {
+            let g = self.step_gain(target_gain);
+            pair[0] *= g;
+            pair[1] *= g;
+        }
+        self.current_gain
     }
 }
 
@@ -957,10 +1239,15 @@ fn push_one_subframe(
     mode: PhoneRxRoutingMode,
     sequencer: &mut ZeroJitterSequencer,
     mic_gate: &mut audioshare_protocol::sync_and_eq::MicRumbleAndNoiseGate,
+    pickup_mode: MicPickupMode,
+    gate_threshold_db: i8,
+    input_gain_db: i8,
     voice_processor: &mut PhoneMicVoiceProcessor,
     rnnoise_enabled: bool,
     ptt_mode_enabled: bool,
     ptt_active: bool,
+    bleed_ducker: &mut SpeakerBleedDucker,
+    bleed_ducking_enabled: bool,
     limiter: &mut TruePeakLimiter,
     resampler: &mut ClockDriftResampler,
     resampled_out: &mut [f32],
@@ -1104,14 +1391,85 @@ fn push_one_subframe(
         *next_seq = play_seq.wrapping_add(1);
     }
     if mode == PhoneRxRoutingMode::VirtualMicForCalls {
-        mic_gate.process_in_place(&mut frame);
+        if rnnoise_enabled {
+            // Run only the 80 Hz rumble HPF before RNNoise so quiet far-field
+            // speech is never pre-chopped; apply smoothed optional pre-RNNoise
+            // input boost (bit-exact no-op when 0 dB and settled at unity),
+            // gently soft-limit hot boosted peaks so `to_rnnoise_pcm` never
+            // brickwall-clips at ±1.0, then adaptive gate + VAD-guided AGC
+            // after RNNoise (frozen when PTT is muted).
+            mic_gate.process_highpass_only(&mut frame);
+            let boost_active = input_gain_db > MIC_INPUT_GAIN_MIN_DB
+                || voice_processor.input_gain_smoother.current_gain() > 1.0 + 1e-6;
+            voice_processor
+                .input_gain_smoother
+                .apply_in_place(&mut frame, input_gain_db);
+            if boost_active {
+                soft_limit_pre_rnnoise_in_place(&mut frame);
+            }
+            voice_processor.process_stereo_in_place(
+                &mut frame,
+                true,
+                ptt_mode_enabled,
+                ptt_active,
+            );
+            if !ptt_mode_enabled || ptt_active {
+                mic_gate.process_gate_and_agc(
+                    &mut frame,
+                    pickup_mode,
+                    gate_threshold_db,
+                    Some(voice_processor.last_vad_prob()),
+                );
+            } else if !voice_processor.is_ptt_fully_muted() {
+                mic_gate.apply_frozen_gain(&mut frame);
+            }
+        } else {
+            let boost_active = input_gain_db > MIC_INPUT_GAIN_MIN_DB
+                || voice_processor.input_gain_smoother.current_gain() > 1.0 + 1e-6;
+            if boost_active {
+                mic_gate.process_highpass_only(&mut frame);
+                voice_processor
+                    .input_gain_smoother
+                    .apply_in_place(&mut frame, input_gain_db);
+                if !ptt_mode_enabled || ptt_active {
+                    mic_gate.process_gate_and_agc(&mut frame, pickup_mode, gate_threshold_db, None);
+                } else if !voice_processor.is_ptt_fully_muted() {
+                    mic_gate.apply_frozen_gain(&mut frame);
+                }
+            } else if !ptt_mode_enabled || ptt_active {
+                mic_gate.process_with_config(&mut frame, pickup_mode, gate_threshold_db, None);
+            } else {
+                mic_gate.process_highpass_only(&mut frame);
+                if !voice_processor.is_ptt_fully_muted() {
+                    mic_gate.apply_frozen_gain(&mut frame);
+                }
+            }
+            voice_processor.process_stereo_in_place(
+                &mut frame,
+                false,
+                ptt_mode_enabled,
+                ptt_active,
+            );
+        }
+        let vad_prob = if rnnoise_enabled {
+            Some(voice_processor.last_vad_prob())
+        } else {
+            None
+        };
+        bleed_ducker.process_stereo_in_place(
+            &mut frame,
+            bleed_ducking_enabled,
+            pc_loopback_rms(),
+            vad_prob,
+        );
+    } else {
+        voice_processor.process_stereo_in_place(
+            &mut frame,
+            rnnoise_enabled,
+            ptt_mode_enabled,
+            ptt_active,
+        );
     }
-    voice_processor.process_stereo_in_place(
-        &mut frame,
-        rnnoise_enabled,
-        ptt_mode_enabled,
-        ptt_active,
-    );
     limiter.process_in_place(&mut frame);
 
     let frames = resampler.process(&frame, resampled_out);
@@ -1132,12 +1490,12 @@ struct LinuxVirtualMicOutput {
     writer: Option<std::thread::JoinHandle<()>>,
     running: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
-    wakeup: Arc<(Mutex<u64>, Condvar)>,
+    wakeup: Arc<crate::CaptureWakeup>,
 }
 
 #[cfg(target_os = "linux")]
 impl LinuxVirtualMicOutput {
-    fn start(fifo: Arc<BurstDecouplerRing>, wakeup: Arc<(Mutex<u64>, Condvar)>) -> Option<Self> {
+    fn start(fifo: Arc<BurstDecouplerRing>, wakeup: Arc<crate::CaptureWakeup>) -> Option<Self> {
         let mut child = Command::new("pacat")
             .args([
                 "--playback",
@@ -1182,7 +1540,6 @@ impl LinuxVirtualMicOutput {
                 let mut rng = 0x2468_ACE0u32;
                 let mut frame = [0.0f32; SUBFRAME_STEREO_SAMPLES];
                 let mut bytes = [0u8; SUBFRAME_STEREO_SAMPLES * 4];
-                let mut last_seq = 0u64;
                 while writer_running.load(Ordering::Relaxed) {
                     if fifo.available_samples() >= SUBFRAME_STEREO_SAMPLES {
                         fifo.pop_exact_or_dither(&mut frame, &mut rng);
@@ -1193,18 +1550,11 @@ impl LinuxVirtualMicOutput {
                             break;
                         }
                     } else {
-                        let (lock, cvar) = &*writer_wakeup;
-                        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        if *guard == last_seq
-                            && writer_running.load(Ordering::Relaxed)
+                        let seen = writer_wakeup.current_seq();
+                        if writer_running.load(Ordering::Relaxed)
                             && fifo.available_samples() < SUBFRAME_STEREO_SAMPLES
                         {
-                            let (new_guard, _) = cvar
-                                .wait_timeout(guard, Duration::from_millis(10))
-                                .unwrap_or_else(|e| e.into_inner());
-                            last_seq = *new_guard;
-                        } else {
-                            last_seq = *guard;
+                            writer_wakeup.wait_bounded(seen, Duration::from_millis(10));
                         }
                     }
                 }
@@ -1237,12 +1587,7 @@ impl LinuxVirtualMicOutput {
 impl Drop for LinuxVirtualMicOutput {
     fn drop(&mut self) {
         self.running.store(false, Ordering::Release);
-        {
-            let (lock, cvar) = &*self.wakeup;
-            let mut seq = lock.lock().unwrap_or_else(|e| e.into_inner());
-            *seq = seq.wrapping_add(1);
-            cvar.notify_one();
-        }
+        self.wakeup.notify();
         let _ = self.child.kill();
         let _ = self.child.wait();
         if let Some(handle) = self.writer.take() {
@@ -1357,8 +1702,14 @@ pub struct PhoneMicReceiver {
     /// version-mismatch banner.
     pub legacy_v2_mismatch_packets: Arc<AtomicU64>,
     rnnoise_enabled: Arc<AtomicBool>,
+    speaker_bleed_ducking: Arc<AtomicBool>,
     ptt_mode_enabled: Arc<AtomicBool>,
     ptt_active: Arc<AtomicBool>,
+    pickup_mode: Arc<AtomicU8>,
+    gate_threshold_db: Arc<AtomicI8>,
+    input_gain_db: Arc<AtomicI8>,
+    remote_config_gen: Arc<AtomicU64>,
+    host_config_gen: Arc<AtomicU64>,
     /// Human-readable output endpoint the receiver routed to (e.g.
     /// `"Speakers (VB-Audio Virtual Cable)"`, `"AudioShare_Phone_Mic"`, or
     /// `"Default PC Speakers"`).
@@ -1469,6 +1820,109 @@ fn await_sink_ready_or_abort(
 #[inline]
 pub fn group_sync_pad_subframes(target_depth: i16, buf_depth: i16, fifo_now_sf: i16) -> usize {
     (i32::from(target_depth) - (i32::from(buf_depth) + i32::from(fifo_now_sf))).max(0) as usize
+}
+
+/// Decides whether an incoming packet's `stream_epoch` (`WireHeader::stream_id`
+/// in `VirtualMicForCalls` mode) indicates a fresh transmitter restart that
+/// should immediately reset `ReplayWindow` and decoder state.
+///
+/// - Only applies to `PhoneRxRoutingMode::VirtualMicForCalls`; `PlayOnPcSpeakers`
+///   uses `stream_id` for group-sync delay (`max_group_delay_ms = stream_id * 2`).
+/// - Legacy senders emit `incoming_epoch == 0` and keep the 1.5 s idle timeout fallback.
+/// - Same non-zero epoch returns `false` so replays within a session stay rejected.
+#[inline]
+const fn should_reset_for_stream_epoch(
+    mode: PhoneRxRoutingMode,
+    initialized: bool,
+    last_epoch: u8,
+    incoming_epoch: u8,
+) -> bool {
+    matches!(mode, PhoneRxRoutingMode::VirtualMicForCalls)
+        && initialized
+        && incoming_epoch != 0
+        && incoming_epoch != last_epoch
+}
+
+const SUPERSEDED_EPOCH_CAPACITY: usize = 16;
+
+/// Fixed-size zero-alloc ring tracking recently superseded `stream_epoch`
+/// values in `VirtualMicForCalls` mode so a delayed or replayed packet from
+/// an old transmitter session cannot trigger a spurious reconnect reset or
+/// overwrite the active `last_stream_epoch`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct SupersededEpochRing {
+    epochs: [u8; SUPERSEDED_EPOCH_CAPACITY],
+    write_idx: usize,
+    len: usize,
+}
+
+impl SupersededEpochRing {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            epochs: [0u8; SUPERSEDED_EPOCH_CAPACITY],
+            write_idx: 0,
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.epochs = [0u8; SUPERSEDED_EPOCH_CAPACITY];
+        self.write_idx = 0;
+        self.len = 0;
+    }
+
+    #[inline]
+    fn contains(&self, epoch: u8) -> bool {
+        if epoch == 0 {
+            return false;
+        }
+        let mut i = 0;
+        while i < self.len {
+            if self.epochs[i] == epoch {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    #[inline]
+    fn record(&mut self, epoch: u8) {
+        if epoch == 0 || self.contains(epoch) {
+            return;
+        }
+        self.epochs[self.write_idx] = epoch;
+        self.write_idx = (self.write_idx + 1) % SUPERSEDED_EPOCH_CAPACITY;
+        if self.len < SUPERSEDED_EPOCH_CAPACITY {
+            self.len += 1;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamEpochAction {
+    Continue,
+    DropSuperseded,
+    ResetAndSwitch,
+}
+
+#[inline]
+fn classify_stream_epoch(
+    mode: PhoneRxRoutingMode,
+    initialized: bool,
+    last_epoch: u8,
+    incoming_epoch: u8,
+    superseded_epochs: &SupersededEpochRing,
+) -> StreamEpochAction {
+    if !should_reset_for_stream_epoch(mode, initialized, last_epoch, incoming_epoch) {
+        StreamEpochAction::Continue
+    } else if superseded_epochs.contains(incoming_epoch) {
+        StreamEpochAction::DropSuperseded
+    } else {
+        StreamEpochAction::ResetAndSwitch
+    }
 }
 
 /// Tracks the 500 ms Party Host feedback measurement window so fresh session
@@ -1588,6 +2042,17 @@ impl PcFeedbackWindow {
     }
 }
 
+/// Returns `true` when an incoming authenticated phone-to-host `MicConfigPacket`
+/// carries a strictly newer non-zero `config_seq` than the last accepted value.
+/// Intentionally does NOT bypass sequence monotonicity on `src_addr` changes
+/// because the HMAC tag does not bind the UDP source address.
+#[inline]
+pub(crate) fn should_accept_phone_mic_config(config_seq: u32, last_phone_cfg_seq: u32) -> bool {
+    config_seq != 0
+        && (last_phone_cfg_seq == 0
+            || (config_seq.wrapping_sub(last_phone_cfg_seq) as i32) > 0)
+}
+
 impl PhoneMicReceiver {
     pub fn start(port: u16) -> Result<Self, String> {
         Self::start_with_mode(port, PhoneRxRoutingMode::VirtualMicForCalls)
@@ -1704,9 +2169,10 @@ impl PhoneMicReceiver {
                 // Do not overwrite `AudioShare_Ultra.monitor` if Linux per-app
                 // capture is currently isolating an application.
                 if prev_src.as_deref() != Some("AudioShare_Ultra.monitor") {
-                    let _ = crate::discovery_and_os::pactl_command()
-                        .args(["set-default-source", "AudioShare_Phone_Mic"])
-                        .output();
+                    let _ = crate::discovery_and_os::pactl_run(&[
+                        "set-default-source",
+                        "AudioShare_Phone_Mic",
+                    ]);
                 }
                 (sink_id, remap_id, prev_src)
             } else {
@@ -1727,8 +2193,14 @@ impl PhoneMicReceiver {
         let auth_failures = Arc::new(AtomicU64::new(0));
         let legacy_v2_mismatch_packets = Arc::new(AtomicU64::new(0));
         let rnnoise_enabled = Arc::new(AtomicBool::new(false));
+        let speaker_bleed_ducking = Arc::new(AtomicBool::new(false));
         let ptt_mode_enabled = Arc::new(AtomicBool::new(false));
         let ptt_active = Arc::new(AtomicBool::new(false));
+        let pickup_mode = Arc::new(AtomicU8::new(MicPickupMode::Auto.as_u8()));
+        let gate_threshold_db = Arc::new(AtomicI8::new(MIC_GATE_THRESHOLD_DEFAULT_DB));
+        let input_gain_db = Arc::new(AtomicI8::new(MIC_INPUT_GAIN_DEFAULT_DB));
+        let remote_config_gen = Arc::new(AtomicU64::new(0));
+        let host_config_gen = Arc::new(AtomicU64::new(0));
         // Default to the low-latency 240-frame callback the sink asks for,
         // expressed in 48 kHz-equivalent frames. `ClientPreviewSink`
         // overwrites this with the backend's real callback duration as soon
@@ -1744,8 +2216,14 @@ impl PhoneMicReceiver {
         let auth_fail_clone = Arc::clone(&auth_failures);
         let v2_mismatch_clone = Arc::clone(&legacy_v2_mismatch_packets);
         let rnnoise_thread = Arc::clone(&rnnoise_enabled);
+        let speaker_bleed_ducking_thread = Arc::clone(&speaker_bleed_ducking);
         let ptt_mode_thread = Arc::clone(&ptt_mode_enabled);
         let ptt_active_thread = Arc::clone(&ptt_active);
+        let pickup_mode_thread = Arc::clone(&pickup_mode);
+        let gate_thresh_thread = Arc::clone(&gate_threshold_db);
+        let input_gain_thread = Arc::clone(&input_gain_db);
+        let remote_config_gen_thread = Arc::clone(&remote_config_gen);
+        let host_config_gen_thread = Arc::clone(&host_config_gen);
         let mic_fifo_thread = Arc::clone(&mic_fifo);
         let session_key_thread = Arc::clone(&session_key);
         let key_version_thread = Arc::clone(&key_version);
@@ -1766,19 +2244,17 @@ impl PhoneMicReceiver {
                 let mut limiter = TruePeakLimiter::new(preamp_db);
                 let mut mic_gate = audioshare_protocol::sync_and_eq::MicRumbleAndNoiseGate::new();
                 let mut voice_processor = PhoneMicVoiceProcessor::new();
+                let mut bleed_ducker = SpeakerBleedDucker::new(audioshare_protocol::SAMPLE_RATE as f32);
 
                 // Helper to open (and reopen on hotplug/sleep-resume error) the
                 // CPAL output sink. VirtualMicForCalls uses `require_preferred = true`
                 // so it NEVER silently falls back to PC Speakers and howls.
                 #[cfg(target_os = "linux")]
-                let linux_mic_wakeup = Arc::new((Mutex::new(0u64), Condvar::new()));
+                let linux_mic_wakeup = Arc::new(crate::CaptureWakeup::new());
                 #[cfg(target_os = "linux")]
                 let notify_linux_mic = |active: bool| {
                     if active {
-                        let (lock, cvar) = &*linux_mic_wakeup;
-                        let mut seq = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        *seq = seq.wrapping_add(1);
-                        cvar.notify_one();
+                        linux_mic_wakeup.notify();
                     }
                 };
                 #[cfg(target_os = "linux")]
@@ -1906,8 +2382,15 @@ impl PhoneMicReceiver {
                 let pull_sink_active = false;
 
                 let mut recv_buf = [0u8; MAX_SAFE_UDP_PAYLOAD];
+                let mut last_phone_cfg_addr: Option<SocketAddr> = None;
+                let mut last_phone_cfg_seq: u32 = 0;
+                let mut host_cfg_seq: u32 = 0;
+                let mut last_sent_host_cfg_gen: u64 = 0;
+                let mut last_host_cfg_sync = Instant::now() - Duration::from_secs(2);
                 let mut initialized = false;
                 let mut replay_window = ReplayWindow::default();
+                let mut last_stream_epoch: u8 = 0;
+                let mut superseded_epochs = SupersededEpochRing::new();
                 let mut prebuffer_ready = false;
                 let mut dtx_silent = false;
                 let mut next_seq: u16 = 0;
@@ -1959,7 +2442,27 @@ impl PhoneMicReceiver {
                             .unwrap_or_else(|poison| poison.into_inner())
                             .clone();
                         key_version_seen = current_key_version;
+                        initialized = false;
+                        prebuffer_ready = false;
+                        dtx_silent = false;
+                        max_group_delay_ms = 0;
+                        last_target_depth = 0;
                         replay_window = ReplayWindow::default();
+                        last_stream_epoch = 0;
+                        superseded_epochs.clear();
+                        last_phone_cfg_seq = 0;
+                        last_phone_cfg_addr = None;
+                        last_sender_addr = None;
+                        sequencer.reset();
+                        opus_decoder = None;
+                        opus_stream_active = false;
+                        for slot in &mut opus_ring {
+                            slot.clear();
+                        }
+                        resampler = ClockDriftResampler::new();
+                        voice_processor.reset_denoiser();
+                        voice_processor.snap_input_gain_to_db(input_gain_thread.load(Ordering::Relaxed));
+                        feedback_window.reset(Instant::now());
                     }
                     // Size the decoupler target to cover at least one full OS
                     // callback period plus 3 subframes (7.5 ms) of network
@@ -1986,6 +2489,61 @@ impl PhoneMicReceiver {
                             break;
                         };
                         rx_drained += 1;
+                        if len == MIC_CONFIG_LEN && &recv_buf[..8] == MIC_CONFIG_MAGIC {
+                            match MicConfigPacket::decode_verified(
+                                &recv_buf[..len],
+                                key_for_batch.as_ref(),
+                            ) {
+                                Some(cfg) if !cfg.from_host => {
+                                    if mode == PhoneRxRoutingMode::VirtualMicForCalls {
+                                        let fresh = should_accept_phone_mic_config(
+                                            cfg.config_seq,
+                                            last_phone_cfg_seq,
+                                        );
+                                        if fresh {
+                                            last_phone_cfg_addr = Some(src_addr);
+                                            last_phone_cfg_seq = cfg.config_seq;
+                                            let next_mode = MicPickupMode::from_u8(cfg.pickup_mode);
+                                            let next_db = cfg.gate_threshold_db.clamp(
+                                                MIC_GATE_THRESHOLD_MIN_DB,
+                                                MIC_GATE_THRESHOLD_MAX_DB,
+                                            );
+                                            pickup_mode_thread
+                                                .store(next_mode.as_u8(), Ordering::Relaxed);
+                                            gate_thresh_thread.store(next_db, Ordering::Relaxed);
+                                            rnnoise_thread
+                                                .store(cfg.rnnoise_enabled, Ordering::Relaxed);
+                                            remote_config_gen_thread.fetch_add(1, Ordering::Release);
+                                        }
+                                        if fresh || last_phone_cfg_addr == Some(src_addr) {
+                                            host_cfg_seq = host_cfg_seq.wrapping_add(1).max(1);
+                                            let echo = MicConfigPacket {
+                                                pickup_mode: pickup_mode_thread
+                                                    .load(Ordering::Relaxed),
+                                                gate_threshold_db: gate_thresh_thread
+                                                    .load(Ordering::Relaxed),
+                                                rnnoise_enabled: rnnoise_thread
+                                                    .load(Ordering::Relaxed),
+                                                from_host: true,
+                                                config_seq: host_cfg_seq,
+                                                auth_tag: [0u8; 16],
+                                            };
+                                            let mut out = [0u8; MIC_CONFIG_LEN];
+                                            echo.encode_signed(key_for_batch.as_ref(), &mut out);
+                                            let _ = socket.send_to(&out, src_addr);
+                                            last_host_cfg_sync = Instant::now();
+                                        }
+                                    }
+                                }
+                                Some(_) => {}
+                                None => {
+                                    if key_for_batch.is_some() {
+                                        auth_fail_clone.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
+                            }
+                            continue;
+                        }
                         let parsed =
                             match ParsedPacket::parse_and_decrypt(
                                 &mut recv_buf[..len],
@@ -2013,6 +2571,46 @@ impl PhoneMicReceiver {
                         {
                             let base_seq = parsed.header.sequence;
                             let is_heartbeat = parsed.header.mode == CodecMode::SilenceHeartbeat;
+                            let incoming_epoch = if mode == PhoneRxRoutingMode::VirtualMicForCalls {
+                                parsed.header.stream_id
+                            } else {
+                                0
+                            };
+                            match classify_stream_epoch(
+                                mode,
+                                initialized,
+                                last_stream_epoch,
+                                incoming_epoch,
+                                &superseded_epochs,
+                            ) {
+                                StreamEpochAction::Continue => {}
+                                StreamEpochAction::DropSuperseded => {
+                                    // Delayed or replayed packet from an old
+                                    // superseded session: drop immediately
+                                    // without resetting replay/sequencer/decoder
+                                    // state or overwriting `last_stream_epoch`.
+                                    continue;
+                                }
+                                StreamEpochAction::ResetAndSwitch => {
+                                    superseded_epochs.record(last_stream_epoch);
+                                    reset_replay_window_on_idle_standby(&mut replay_window);
+                                    sequencer.reset();
+                                    resampler.reset_clock_window();
+                                    voice_processor.reset_denoiser();
+                                    voice_processor.snap_input_gain_to_db(input_gain_thread.load(Ordering::Relaxed));
+                                    opus_decoder = None;
+                                    opus_stream_active = false;
+                                    for slot in &mut opus_ring {
+                                        slot.clear();
+                                    }
+                                    next_seq = base_seq;
+                                    latest_seq = base_seq;
+                                    prebuffer_ready = false;
+                                    dtx_silent = false;
+                                    feedback_window.reset(Instant::now());
+                                    last_stream_epoch = incoming_epoch;
+                                }
+                            }
                             let accepted = if is_heartbeat {
                                 replay_window.check_and_record_heartbeat(base_seq, dtx_silent)
                             } else if dtx_silent
@@ -2029,7 +2627,12 @@ impl PhoneMicReceiver {
                                 continue;
                             }
                             last_sender_addr = Some(src_addr);
-                            max_group_delay_ms = (parsed.header.stream_id as u16) * 2;
+                            if mode == PhoneRxRoutingMode::VirtualMicForCalls {
+                                last_stream_epoch = incoming_epoch;
+                                max_group_delay_ms = 0;
+                            } else {
+                                max_group_delay_ms = (parsed.header.stream_id as u16) * 2;
+                            }
                             // PC speakers phase-align with the slowest peer phone;
                             // the call virtual mic keeps its fixed low-latency target.
                             let target_subframes = aligned_pc_receiver_target_subframes(
@@ -2351,6 +2954,31 @@ impl PhoneMicReceiver {
                     // phone every 500 ms so PC speakers stay phase-locked with
                     // peer phones and trigger adaptive bitrate/10 ms framing if
                     // Wi-Fi drops packets. The call virtual mic never sends it.
+                    if mode == PhoneRxRoutingMode::VirtualMicForCalls {
+                        let cur_host_gen = host_config_gen_thread.load(Ordering::Acquire);
+                        let host_dirty = cur_host_gen != last_sent_host_cfg_gen;
+                        let periodic_due = initialized
+                            && last_host_cfg_sync.elapsed() >= Duration::from_secs(1);
+                        if host_dirty || periodic_due {
+                            if let Some(sender) = last_sender_addr.or(last_phone_cfg_addr) {
+                                host_cfg_seq = host_cfg_seq.wrapping_add(1).max(1);
+                                let sync_pkt = MicConfigPacket {
+                                    pickup_mode: pickup_mode_thread.load(Ordering::Relaxed),
+                                    gate_threshold_db: gate_thresh_thread.load(Ordering::Relaxed),
+                                    rnnoise_enabled: rnnoise_thread.load(Ordering::Relaxed),
+                                    from_host: true,
+                                    config_seq: host_cfg_seq,
+                                    auth_tag: [0u8; 16],
+                                };
+                                let mut out = [0u8; MIC_CONFIG_LEN];
+                                sync_pkt.encode_signed(key_for_batch.as_ref(), &mut out);
+                                let _ = socket.send_to(&out, sender);
+                                last_sent_host_cfg_gen = cur_host_gen;
+                                last_host_cfg_sync = Instant::now();
+                            }
+                        }
+                    }
+
                     if mode == PhoneRxRoutingMode::PlayOnPcSpeakers && initialized && !dtx_silent {
                         if let Some(fec_permille) = feedback_window.take_if_due(Instant::now()) {
                             if let Some(sender) = last_sender_addr {
@@ -2384,9 +3012,16 @@ impl PhoneMicReceiver {
                         prebuffer_ready = false;
                         dtx_silent = false;
                         last_sender_addr = None;
+                        last_phone_cfg_addr = None;
+                        // Keep `last_phone_cfg_seq` across audio-idle standby (cleared only on
+                        // `key_version` change) so previously captured `MicConfigPacket`s cannot
+                        // be replayed while the PIN-derived key stays active. Android seeds
+                        // `mic_cfg_seq` from wall-clock 1 ms epoch ticks on reconnect.
                         max_group_delay_ms = 0;
                         last_target_depth = 0;
                         reset_replay_window_on_idle_standby(&mut replay_window);
+                        last_stream_epoch = 0;
+                        superseded_epochs.clear();
                         sequencer.reset();
                         opus_decoder = None;
                         opus_stream_active = false;
@@ -2395,6 +3030,7 @@ impl PhoneMicReceiver {
                         }
                         resampler = ClockDriftResampler::new();
                         voice_processor.reset_denoiser();
+                        voice_processor.snap_input_gain_to_db(input_gain_thread.load(Ordering::Relaxed));
                         feedback_window.reset(Instant::now());
                     }
 
@@ -2529,10 +3165,15 @@ impl PhoneMicReceiver {
                                 mode,
                                 &mut sequencer,
                                 &mut mic_gate,
+                                MicPickupMode::from_u8(pickup_mode_thread.load(Ordering::Relaxed)),
+                                gate_thresh_thread.load(Ordering::Relaxed),
+                                input_gain_thread.load(Ordering::Relaxed),
                                 &mut voice_processor,
                                 rnnoise_thread.load(Ordering::Relaxed),
                                 ptt_mode_thread.load(Ordering::Relaxed),
                                 ptt_active_thread.load(Ordering::Relaxed),
+                                &mut bleed_ducker,
+                                speaker_bleed_ducking_thread.load(Ordering::Relaxed),
                                 &mut limiter,
                                 &mut resampler,
                                 &mut resampled_out,
@@ -2590,10 +3231,15 @@ impl PhoneMicReceiver {
                                 mode,
                                 &mut sequencer,
                                 &mut mic_gate,
+                                MicPickupMode::from_u8(pickup_mode_thread.load(Ordering::Relaxed)),
+                                gate_thresh_thread.load(Ordering::Relaxed),
+                                input_gain_thread.load(Ordering::Relaxed),
                                 &mut voice_processor,
                                 rnnoise_thread.load(Ordering::Relaxed),
                                 ptt_mode_thread.load(Ordering::Relaxed),
                                 ptt_active_thread.load(Ordering::Relaxed),
+                                &mut bleed_ducker,
+                                speaker_bleed_ducking_thread.load(Ordering::Relaxed),
                                 &mut limiter,
                                 &mut resampler,
                                 &mut resampled_out,
@@ -2661,8 +3307,14 @@ impl PhoneMicReceiver {
             auth_failures,
             legacy_v2_mismatch_packets,
             rnnoise_enabled,
+            speaker_bleed_ducking,
             ptt_mode_enabled,
             ptt_active,
+            pickup_mode,
+            gate_threshold_db,
+            input_gain_db,
+            remote_config_gen,
+            host_config_gen,
             output_device_name,
             #[cfg(target_os = "linux")]
             pactl_mic_module_id,
@@ -2693,11 +3345,23 @@ impl PhoneMicReceiver {
     /// Defaults to `false` (0 ms added latency, bit-exact passthrough).
     pub fn set_rnnoise_enabled(&self, enabled: bool) {
         self.rnnoise_enabled.store(enabled, Ordering::Relaxed);
+        self.host_config_gen.fetch_add(1, Ordering::Release);
     }
 
     /// Returns whether RNNoise voice denoising is currently enabled.
     pub fn is_rnnoise_enabled(&self) -> bool {
         self.rnnoise_enabled.load(Ordering::Relaxed)
+    }
+
+    /// Enable or disable lock-free PC speaker-bleed sidechain ducking on the
+    /// virtual microphone. Defaults to `false` (bit-exact pass-through).
+    pub fn set_speaker_bleed_ducking(&self, enabled: bool) {
+        self.speaker_bleed_ducking.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Returns whether PC speaker-bleed sidechain ducking is currently enabled.
+    pub fn is_speaker_bleed_ducking_enabled(&self) -> bool {
+        self.speaker_bleed_ducking.load(Ordering::Relaxed)
     }
 
     /// Enable or disable host-side Push-To-Talk (PTT) gating.
@@ -2720,6 +3384,46 @@ impl PhoneMicReceiver {
     /// Returns whether Push-To-Talk is currently active.
     pub fn is_ptt_active(&self) -> bool {
         self.ptt_active.load(Ordering::Relaxed)
+    }
+
+    /// Set the Virtual Microphone pickup / noise-gate / AGC profile.
+    pub fn set_pickup_mode(&self, mode: MicPickupMode) {
+        self.pickup_mode.store(mode.as_u8(), Ordering::Relaxed);
+        self.host_config_gen.fetch_add(1, Ordering::Release);
+    }
+
+    /// Returns the active Virtual Microphone pickup profile.
+    pub fn pickup_mode(&self) -> MicPickupMode {
+        MicPickupMode::from_u8(self.pickup_mode.load(Ordering::Relaxed))
+    }
+
+    /// Set the manual noise-gate threshold in dBFS (clamped `-65..=-30`, used in Close mode).
+    pub fn set_gate_threshold_db(&self, db: i8) {
+        let clamped = db.clamp(MIC_GATE_THRESHOLD_MIN_DB, MIC_GATE_THRESHOLD_MAX_DB);
+        self.gate_threshold_db.store(clamped, Ordering::Relaxed);
+        self.host_config_gen.fetch_add(1, Ordering::Release);
+    }
+
+    /// Monotonic counter incremented whenever a verified remote Phone -> PC
+    /// `MicConfigPacket` updates pickup mode, gate threshold, or RNNoise.
+    pub fn remote_config_gen(&self) -> u64 {
+        self.remote_config_gen.load(Ordering::Acquire)
+    }
+
+    /// Returns the configured manual noise-gate threshold in dBFS.
+    pub fn gate_threshold_db(&self) -> i8 {
+        self.gate_threshold_db.load(Ordering::Relaxed)
+    }
+
+    /// Set the pre-RNNoise virtual microphone input boost in dB (clamped `0..=24`).
+    pub fn set_input_gain_db(&self, db: i8) {
+        let clamped = db.clamp(MIC_INPUT_GAIN_MIN_DB, MIC_INPUT_GAIN_MAX_DB);
+        self.input_gain_db.store(clamped, Ordering::Relaxed);
+    }
+
+    /// Returns the configured pre-RNNoise virtual microphone input boost in dB.
+    pub fn input_gain_db(&self) -> i8 {
+        self.input_gain_db.load(Ordering::Relaxed)
     }
 
     pub fn set_encryption_pin(&self, pin: Option<&str>) {
@@ -2749,35 +3453,22 @@ impl PhoneMicReceiver {
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
-        if let Some(ref mut key) = *self
+        if let Some(mut key) = self
             .session_key
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
+            .take()
         {
             key.zeroize();
         }
         #[cfg(target_os = "linux")]
         {
             // RX thread already stopped and dropped `linux_output` before join().
-            if let Some(prev_src) = self.prev_default_source.take() {
-                let current_src = crate::discovery_and_os::pactl_command()
-                    .arg("get-default-source")
-                    .output()
-                    .ok()
-                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                    .unwrap_or_default();
-                if current_src.is_empty() || current_src == "AudioShare_Phone_Mic" {
-                    let _ = crate::discovery_and_os::pactl_command()
-                        .args(["set-default-source", &prev_src])
-                        .output();
-                }
-            }
-            if let Some(id) = self.pactl_mic_source_module_id.take() {
-                let _ = crate::discovery_and_os::pactl_command().args(["unload-module", &id]).output();
-            }
-            if let Some(id) = self.pactl_mic_module_id.take() {
-                let _ = crate::discovery_and_os::pactl_command().args(["unload-module", &id]).output();
-            }
+            cleanup_linux_virtual_mic_setup(
+                self.prev_default_source.take(),
+                self.pactl_mic_source_module_id.take(),
+                self.pactl_mic_module_id.take(),
+            );
         }
     }
 }
@@ -2795,6 +3486,19 @@ fn reset_replay_window_on_idle_standby(replay_window: &mut ReplayWindow) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn phone_mic_config_seq_rejects_replays_regardless_of_source_addr() {
+        use super::should_accept_phone_mic_config;
+        assert!(!should_accept_phone_mic_config(0, 0));
+        assert!(should_accept_phone_mic_config(1, 0));
+        assert!(!should_accept_phone_mic_config(1, 1));
+        assert!(!should_accept_phone_mic_config(1, 5));
+        assert!(should_accept_phone_mic_config(6, 5));
+        // Wraparound across u32::MAX -> 1 stays monotonic.
+        assert!(should_accept_phone_mic_config(1, u32::MAX));
+        assert!(!should_accept_phone_mic_config(u32::MAX, 1));
+    }
+
     use super::*;
     use audioshare_protocol::lpc_lossless::{
         encode_lossless_pcm24_subframe, encode_lossless_subframe, encode_vbr_subframe,
@@ -3870,6 +4574,7 @@ mod tests {
             // reports STATUS_PRIMARY_LOSSLESS and packet 1 reports STATUS_HEALED_BY_FEC.
             let mut mic_gate = audioshare_protocol::sync_and_eq::MicRumbleAndNoiseGate::new();
             let mut voice_processor = PhoneMicVoiceProcessor::new();
+            let mut bleed_ducker = SpeakerBleedDucker::new(audioshare_protocol::SAMPLE_RATE as f32);
             let mut limiter = TruePeakLimiter::new(0.0);
             let mut resampler = ClockDriftResampler::new();
             let mut resampled_out = [0.0f32; SUBFRAME_STEREO_SAMPLES * 2];
@@ -3886,9 +4591,14 @@ mod tests {
                     PhoneRxRoutingMode::PlayOnPcSpeakers,
                     &mut sequencer,
                     &mut mic_gate,
+                    MicPickupMode::Auto,
+                    MIC_GATE_THRESHOLD_DEFAULT_DB,
+                    MIC_INPUT_GAIN_DEFAULT_DB,
                     &mut voice_processor,
                     false,
                     false,
+                    false,
+                    &mut bleed_ducker,
                     false,
                     &mut limiter,
                     &mut resampler,
@@ -4522,5 +5232,958 @@ mod tests {
         assert!(rw.check_and_record(0));
         assert!(rw.check_and_record(1));
         assert!(!rw.check_and_record(0));
+    }
+
+    #[test]
+    fn test_rnnoise_post_gate_preserves_quiet_far_speech_vs_legacy_pre_gate() {
+        // Simulate a quiet room followed by -52 dBFS (0.0025) 300 Hz speech.
+        // New pipeline: HPF -> RNNoise -> post-RNNoise Auto gate + AGC.
+        // Legacy pipeline: -45 dBFS gate BEFORE RNNoise.
+        let mut new_gate = audioshare_protocol::sync_and_eq::MicRumbleAndNoiseGate::new();
+        let mut new_vp = PhoneMicVoiceProcessor::new();
+        let mut old_gate = audioshare_protocol::sync_and_eq::MicRumbleAndNoiseGate::new();
+        let mut old_vp = PhoneMicVoiceProcessor::new();
+
+        // Warm up quiet room floor for 1.2s (480 x 2.5ms subframes).
+        let mut quiet = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        for _ in 0..480 {
+            quiet.fill(0.0);
+            new_gate.process_highpass_only(&mut quiet);
+            new_vp.process_stereo_in_place(&mut quiet, true, false, false);
+            new_gate.process_gate_and_agc(
+                &mut quiet,
+                MicPickupMode::Auto,
+                MIC_GATE_THRESHOLD_DEFAULT_DB,
+                Some(new_vp.last_vad_prob()),
+            );
+        }
+
+        let phase_inc = std::f32::consts::TAU * 300.0 / 48_000.0;
+        let mut phase = 0.0f32;
+        let mut new_energy = 0.0f64;
+        let mut old_energy = 0.0f64;
+        for step in 0..200 {
+            let mut new_buf = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            let mut old_buf = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            for frame in 0..SUBFRAME_FRAMES {
+                let v = 0.0025 * phase.sin();
+                phase += phase_inc;
+                new_buf[frame * 2] = v;
+                new_buf[frame * 2 + 1] = v;
+                old_buf[frame * 2] = v;
+                old_buf[frame * 2 + 1] = v;
+            }
+
+            // New order: HPF -> RNNoise -> post-RNNoise adaptive gate + AGC
+            new_gate.process_highpass_only(&mut new_buf);
+            new_vp.process_stereo_in_place(&mut new_buf, true, false, false);
+            new_gate.process_gate_and_agc(
+                &mut new_buf,
+                MicPickupMode::Auto,
+                MIC_GATE_THRESHOLD_DEFAULT_DB,
+                Some(new_vp.last_vad_prob()),
+            );
+
+            // Legacy order: fixed -45 dBFS gate BEFORE RNNoise
+            old_gate.process_in_place(&mut old_buf);
+            old_vp.process_stereo_in_place(&mut old_buf, true, false, false);
+
+            if step >= 80 {
+                new_energy += new_buf.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>();
+                old_energy += old_buf.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>();
+            }
+        }
+        assert!(
+            new_energy > old_energy * 5.0 && new_energy > 1e-4,
+            "post-RNNoise Auto gate should preserve quiet -52 dBFS speech far better than legacy -45 dBFS pre-gate (new={new_energy:.6}, old={old_energy:.6})"
+        );
+    }
+
+    #[test]
+    fn test_mic_pickup_mode_and_threshold_constants() {
+        assert_eq!(MicPickupMode::from_u8(0), MicPickupMode::Auto);
+        assert_eq!(MicPickupMode::from_u8(1), MicPickupMode::Close);
+        assert_eq!(MicPickupMode::from_u8(2), MicPickupMode::Far);
+        assert_eq!(MicPickupMode::from_u8(3), MicPickupMode::Raw);
+        assert_eq!(MicPickupMode::from_u8(99), MicPickupMode::Auto);
+        assert_eq!(MIC_GATE_THRESHOLD_MIN_DB, -65);
+        assert_eq!(MIC_GATE_THRESHOLD_MAX_DB, -30);
+        assert_eq!(MIC_GATE_THRESHOLD_DEFAULT_DB, -45);
+        assert_eq!(MIC_INPUT_GAIN_MIN_DB, 0);
+        assert_eq!(MIC_INPUT_GAIN_MAX_DB, 24);
+        assert_eq!(MIC_INPUT_GAIN_DEFAULT_DB, 0);
+    }
+
+    #[test]
+    fn test_pre_rnnoise_input_boost_parity_preservation_and_limiter() {
+        // 1. 0 dB boost is bit-exact parity with the unboosted HPF -> RNNoise -> Gate chain.
+        let run_chain = |gain_db: i8, amp: f32, frames_total: usize| -> (f64, f32, f32) {
+            let mut gate = audioshare_protocol::sync_and_eq::MicRumbleAndNoiseGate::new();
+            let mut vp = PhoneMicVoiceProcessor::new();
+            let mut limiter = TruePeakLimiter::new(6.0);
+            let mut energy = 0.0f64;
+            let mut peak = 0.0f32;
+            let mut max_vad = 0.0f32;
+            let mut phase = 0.0f32;
+            let mut sample_idx = 0usize;
+            while sample_idx < frames_total {
+                let mut frame = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+                for i in 0..SUBFRAME_FRAMES {
+                    let t = (sample_idx + i) as f32 / 48_000.0;
+                    // Multi-harmonic speech-like waveform with 5 Hz syllable modulation.
+                    let env = 0.55 + 0.45 * (2.0 * std::f32::consts::PI * 5.0 * t).sin();
+                    let s = amp
+                        * env
+                        * (0.55 * phase.sin()
+                            + 0.25 * (phase * 2.0).sin()
+                            + 0.12 * (phase * 3.0).sin()
+                            + 0.08 * (phase * 5.0).sin());
+                    phase += 2.0 * std::f32::consts::PI * 165.0 / 48_000.0;
+                    frame[i * 2] = s;
+                    frame[i * 2 + 1] = s;
+                }
+                gate.process_highpass_only(&mut frame);
+                apply_mic_input_gain_in_place(&mut frame, gain_db);
+                vp.process_stereo_in_place(&mut frame, true, false, false);
+                let vad = vp.last_vad_prob();
+                if vad > max_vad {
+                    max_vad = vad;
+                }
+                gate.process_gate_and_agc(
+                    &mut frame,
+                    MicPickupMode::Auto,
+                    MIC_GATE_THRESHOLD_DEFAULT_DB,
+                    Some(vad),
+                );
+                limiter.process_in_place(&mut frame);
+                if sample_idx >= 48_000 / 5 {
+                    for &s in &frame {
+                        energy += (s as f64) * (s as f64);
+                        if s.abs() > peak {
+                            peak = s.abs();
+                        }
+                    }
+                }
+                sample_idx += SUBFRAME_FRAMES;
+            }
+            (energy, peak, max_vad)
+        };
+
+        // -42 dBFS quiet speech (~0.008 linear peak/RMS scale)
+        let quiet_amp = 10.0f32.powf(-42.0 / 20.0);
+        let (e0, p0, _vad0) = run_chain(0, quiet_amp, 48_000);
+        let (e_neg, p_neg, _vad_neg) = run_chain(-6, quiet_amp, 48_000);
+        assert_eq!(e0.to_bits(), e_neg.to_bits());
+        assert_eq!(p0.to_bits(), p_neg.to_bits());
+
+        let (e18, _p18, vad18) = run_chain(18, quiet_amp, 48_000);
+        assert!(
+            e18 > e0 * 10.0,
+            "pre-RNNoise +18 dB boost must substantially lift quiet -42 dBFS speech (e18={e18:.6}, e0={e0:.6}, vad18={vad18:.3})"
+        );
+
+        // 2. Sudden loud transient with +24 dB boost stays safely limited (<= 1.0).
+        let (_e_hot, p_hot, _vad_hot) = run_chain(24, 0.85, 24_000);
+        assert!(
+            p_hot.is_finite() && p_hot <= 1.0,
+            "TruePeakLimiter(6.0) must keep boosted loud transients unclipped (peak={p_hot:.4})"
+        );
+    }
+
+    #[test]
+    fn test_pre_rnnoise_soft_limit_prevents_brickwall_clipping() {
+        // 1. Bit-exact identity for quiet/normal signals |s| <= 0.75 (including -0.0).
+        let quiet = [-0.0f32, 0.0, 0.25, -0.5, 0.75, -0.75];
+        let mut buf = quiet;
+        soft_limit_pre_rnnoise_in_place(&mut buf);
+        for (a, b) in buf.iter().zip(quiet.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+
+        // 2. Hot boosted speech (amp = 0.25 at +24 dB) is smoothly soft-limited below 0.99
+        //    with zero flat-top brickwall saturation at ±1.0.
+        let mut smoother = MicInputGainSmoother::new();
+        let mut peak_pre_rnnoise = 0.0f32;
+        let mut brickwall_hits = 0usize;
+        let mut phase = 0.0f32;
+        for sf in 0..40usize {
+            let mut frame = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            for i in 0..SUBFRAME_FRAMES {
+                let t = (sf * SUBFRAME_FRAMES + i) as f32 / 48_000.0;
+                let env = 0.65 + 0.35 * (2.0 * core::f32::consts::PI * 5.0 * t).sin();
+                let s = 0.25
+                    * env
+                    * (0.60 * phase.sin() + 0.25 * (phase * 2.0).sin() + 0.15 * (phase * 3.0).sin());
+                phase += 2.0 * core::f32::consts::PI * 180.0 / 48_000.0;
+                frame[i * 2] = s;
+                frame[i * 2 + 1] = s;
+            }
+            smoother.apply_in_place(&mut frame, 24);
+            soft_limit_pre_rnnoise_in_place(&mut frame);
+            for &s in &frame {
+                assert!(s.is_finite());
+                if s.abs() > peak_pre_rnnoise {
+                    peak_pre_rnnoise = s.abs();
+                }
+                if s.abs() >= 0.9999 {
+                    brickwall_hits += 1;
+                }
+            }
+        }
+        assert!(
+            peak_pre_rnnoise > 0.75 && peak_pre_rnnoise <= 0.99,
+            "pre-RNNoise soft-limited peak must be in (0.75, 0.99], got {peak_pre_rnnoise:.5}"
+        );
+        assert_eq!(
+            brickwall_hits, 0,
+            "hot +24 dB boosted speech must not brickwall-clip at ±1.0"
+        );
+
+        // 3. End-to-end through push_one_subframe with RNNoise ON at +24 dB:
+        //    output stays finite and strictly free of flat-top ±1.0 clipping.
+        let mut seq = ZeroJitterSequencer::new();
+        let mut mic_gate = audioshare_protocol::sync_and_eq::MicRumbleAndNoiseGate::new();
+        let mut vp = PhoneMicVoiceProcessor::new();
+        let mut ducker = SpeakerBleedDucker::new(audioshare_protocol::SAMPLE_RATE as f32);
+        let mut limiter = TruePeakLimiter::new(6.0);
+        let mut resampler = ClockDriftResampler::new();
+        let mut resampled_out = [0.0f32; SUBFRAME_STEREO_SAMPLES * 2];
+        let mic_fifo = BurstDecouplerRing::new();
+        let mut opus_decoder = None;
+        let mut opus_ring = vec![OpusPacketSlot::EMPTY; RING_SLOTS];
+        let mut opus_stream_active = false;
+        let peak = AtomicU64::new(0);
+        let chirp = AtomicU64::new(0);
+        let mut next_seq = 0u16;
+        let mut rng = 1u32;
+        let mut e2e_brickwall_hits = 0usize;
+        phase = 0.0;
+        for sf in 0..40u16 {
+            let mut frame = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            for i in 0..SUBFRAME_FRAMES {
+                let s = 0.25 * phase.sin();
+                phase += 2.0 * core::f32::consts::PI * 220.0 / 48_000.0;
+                frame[i * 2] = s;
+                frame[i * 2 + 1] = s;
+            }
+            seq.push_primary(sf, &frame);
+            mic_fifo.clear_when_quiescent();
+            push_one_subframe(
+                &mut next_seq,
+                sf,
+                PhoneRxRoutingMode::VirtualMicForCalls,
+                &mut seq,
+                &mut mic_gate,
+                MicPickupMode::Raw,
+                MIC_GATE_THRESHOLD_DEFAULT_DB,
+                24,
+                &mut vp,
+                true,
+                false,
+                false,
+                &mut ducker,
+                false,
+                &mut limiter,
+                &mut resampler,
+                &mut resampled_out,
+                &mic_fifo,
+                &mut opus_decoder,
+                &mut opus_ring,
+                &mut opus_stream_active,
+                &peak,
+                &chirp,
+            );
+            let mut out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            if mic_fifo.pop_exact_or_dither(&mut out, &mut rng) {
+                for &s in &out {
+                    assert!(s.is_finite());
+                    if s.abs() >= 0.9999 {
+                        e2e_brickwall_hits += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(e2e_brickwall_hits, 0);
+    }
+
+    #[test]
+    fn test_push_one_subframe_input_boost_step_no_click() {
+        let make_sine = |start_frame: usize| -> [f32; SUBFRAME_STEREO_SAMPLES] {
+            let mut out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            for i in 0..SUBFRAME_FRAMES {
+                let phase =
+                    2.0 * core::f32::consts::PI * 440.0 * ((start_frame + i) as f32) / 48_000.0;
+                let s = 0.05 * phase.sin();
+                out[i * 2] = s;
+                out[i * 2 + 1] = s;
+            }
+            out
+        };
+
+        // Baseline unsmoothed jump at subframe boundary for comparison.
+        let sf0_raw = make_sine(0);
+        let mut sf1_raw = make_sine(SUBFRAME_FRAMES);
+        apply_mic_input_gain_in_place(&mut sf1_raw, 18);
+        let unsmoothed_delta = (sf1_raw[0] - sf0_raw[(SUBFRAME_FRAMES - 1) * 2]).abs();
+
+        // Run through push_one_subframe (Raw mode, RNNoise off) stepping 0 dB -> +18 dB.
+        let mut seq = ZeroJitterSequencer::new();
+        let mut mic_gate = audioshare_protocol::sync_and_eq::MicRumbleAndNoiseGate::new();
+        let mut vp = PhoneMicVoiceProcessor::new();
+        let mut ducker = SpeakerBleedDucker::new(audioshare_protocol::SAMPLE_RATE as f32);
+        let mut limiter = TruePeakLimiter::new(6.0);
+        let mut resampler = ClockDriftResampler::new();
+        let mut resampled_out = [0.0f32; SUBFRAME_STEREO_SAMPLES * 2];
+        let mic_fifo = BurstDecouplerRing::new();
+        let mut opus_decoder = None;
+        let mut opus_ring = vec![OpusPacketSlot::EMPTY; RING_SLOTS];
+        let mut opus_stream_active = false;
+        let peak = AtomicU64::new(0);
+        let chirp = AtomicU64::new(0);
+        let mut next_seq = 0u16;
+        let mut rng = 1u32;
+
+        let mut prev_tail = 0.0f32;
+        let mut smoothed_boundary_delta = 0.0f32;
+        for sf in 0..8u16 {
+            let tone = make_sine(sf as usize * SUBFRAME_FRAMES);
+            let boost_db = if sf < 4 { 0 } else { 18 };
+            seq.push_primary(sf, &tone);
+            mic_fifo.clear_when_quiescent();
+            push_one_subframe(
+                &mut next_seq,
+                sf,
+                PhoneRxRoutingMode::VirtualMicForCalls,
+                &mut seq,
+                &mut mic_gate,
+                MicPickupMode::Raw,
+                MIC_GATE_THRESHOLD_DEFAULT_DB,
+                boost_db,
+                &mut vp,
+                false,
+                false,
+                false,
+                &mut ducker,
+                false,
+                &mut limiter,
+                &mut resampler,
+                &mut resampled_out,
+                &mic_fifo,
+                &mut opus_decoder,
+                &mut opus_ring,
+                &mut opus_stream_active,
+                &peak,
+                &chirp,
+            );
+            let mut out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            assert!(mic_fifo.pop_exact_or_dither(&mut out, &mut rng));
+            if sf == 4 {
+                smoothed_boundary_delta = (out[0] - prev_tail).abs();
+            }
+            prev_tail = out[(SUBFRAME_FRAMES - 1) * 2];
+        }
+        assert!(
+            smoothed_boundary_delta < unsmoothed_delta * 0.25,
+            "push_one_subframe 0->+18 dB step must ramp without click (smooth={smoothed_boundary_delta:.5}, raw={unsmoothed_delta:.5})"
+        );
+    }
+
+    #[test]
+    fn test_stream_epoch_instant_reconnect_accepts_seq_zero_and_rejects_same_epoch_replays() {
+        let mut rw = ReplayWindow::default();
+        let mut initialized = false;
+        let mut last_epoch: u8 = 0;
+
+        let mut accept_pkt = |epoch: u8, seq: u16| -> bool {
+            if should_reset_for_stream_epoch(
+                PhoneRxRoutingMode::VirtualMicForCalls,
+                initialized,
+                last_epoch,
+                epoch,
+            ) {
+                reset_replay_window_on_idle_standby(&mut rw);
+                last_epoch = epoch;
+            }
+            let ok = rw.check_and_record(seq);
+            if ok {
+                initialized = true;
+                last_epoch = epoch;
+            }
+            ok
+        };
+
+        // Session A (epoch 42): accept seq 1000..=1002.
+        assert!(accept_pkt(42, 1000));
+        assert!(accept_pkt(42, 1001));
+        assert!(accept_pkt(42, 1002));
+        // Replay within the same epoch MUST be rejected.
+        assert!(!accept_pkt(42, 1000));
+        assert!(!accept_pkt(42, 0));
+
+        // Rapid <100 ms stop->restart as Session B (epoch 99) starting at seq=0.
+        // Zero dropped packets: seq=0, 1, 2 accepted immediately without waiting 1.5 s.
+        assert!(accept_pkt(99, 0));
+        assert!(accept_pkt(99, 1));
+        assert!(accept_pkt(99, 2));
+        // Replays inside Session B MUST still be rejected.
+        assert!(!accept_pkt(99, 0));
+        assert!(!accept_pkt(99, 1));
+    }
+
+    #[test]
+    fn test_stream_epoch_legacy_zero_and_speaker_mode_behavior() {
+        // Legacy sender (epoch == 0) never triggers an epoch reset.
+        assert!(!should_reset_for_stream_epoch(
+            PhoneRxRoutingMode::VirtualMicForCalls,
+            true,
+            0,
+            0
+        ));
+        assert!(!should_reset_for_stream_epoch(
+            PhoneRxRoutingMode::VirtualMicForCalls,
+            true,
+            42,
+            0
+        ));
+        // Uninitialized receiver does not trigger a redundant reset.
+        assert!(!should_reset_for_stream_epoch(
+            PhoneRxRoutingMode::VirtualMicForCalls,
+            false,
+            0,
+            42
+        ));
+        // PlayOnPcSpeakers uses stream_id for group-sync delay, never epoch resets.
+        assert!(!should_reset_for_stream_epoch(
+            PhoneRxRoutingMode::PlayOnPcSpeakers,
+            true,
+            42,
+            99
+        ));
+        // Legacy fallback still accepts seq=0 after explicit 1.5 s idle standby reset.
+        let mut rw = ReplayWindow::default();
+        assert!(rw.check_and_record(500));
+        assert!(!rw.check_and_record(0));
+        reset_replay_window_on_idle_standby(&mut rw);
+        assert!(rw.check_and_record(0));
+    }
+
+    #[test]
+    fn test_w1_h6_1_vad_prob_does_not_drop_to_zero_between_rnnoise_frames() {
+        // Stereo mode: feed 80 120-frame subframes of a 1 kHz voice-band tone.
+        // Once VAD rises above 0.5, NONE of the subsequent subframes may drop to 0.0.
+        let mut stereo_proc = PhoneMicVoiceProcessor::new();
+        let mut seen_high_stereo = false;
+        let mut sample_idx = 0usize;
+        for sf in 0..80 {
+            let mut frame = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            for ch in frame.as_chunks_mut::<2>().0 {
+                let phase = 2.0 * core::f32::consts::PI * 1000.0 * (sample_idx as f32)
+                    / SAMPLE_RATE as f32;
+                let v = phase.sin() * 0.35;
+                ch[0] = v;
+                ch[1] = v;
+                sample_idx += 1;
+            }
+            stereo_proc.process_stereo_in_place(&mut frame, true, false, false);
+            let vad = stereo_proc.last_vad_prob();
+            if vad > 0.5 {
+                seen_high_stereo = true;
+            }
+            if seen_high_stereo {
+                assert!(
+                    vad > 0.0,
+                    "stereo last_vad_prob dropped to 0.0 at subframe {sf} after rising above 0.5"
+                );
+            }
+        }
+        assert!(
+            seen_high_stereo,
+            "expected stereo RNNoise VAD to rise above 0.5 on 1 kHz tone"
+        );
+
+        // Mono mode: same invariant across all 4 subframes per 10 ms RNNoise block.
+        let mut mono_proc = PhoneMicVoiceProcessor::new();
+        let mut seen_high_mono = false;
+        sample_idx = 0;
+        for sf in 0..80 {
+            let mut frame = [0.0f32; SUBFRAME_FRAMES];
+            for s in frame.iter_mut() {
+                let phase = 2.0 * core::f32::consts::PI * 1000.0 * (sample_idx as f32)
+                    / SAMPLE_RATE as f32;
+                *s = phase.sin() * 0.35;
+                sample_idx += 1;
+            }
+            mono_proc.process_mono_in_place(&mut frame, true, false, false);
+            let vad = mono_proc.last_vad_prob();
+            if vad > 0.5 {
+                seen_high_mono = true;
+            }
+            if seen_high_mono {
+                assert!(
+                    vad > 0.0,
+                    "mono last_vad_prob dropped to 0.0 at subframe {sf} after rising above 0.5"
+                );
+            }
+        }
+        assert!(
+            seen_high_mono,
+            "expected mono RNNoise VAD to rise above 0.5 on 1 kHz tone"
+        );
+    }
+
+    #[test]
+    fn test_w1_h6_2_superseded_epoch_replay_dropped_without_reset() {
+        let mut rw = ReplayWindow::default();
+        let mut initialized = false;
+        let mut last_epoch: u8 = 0;
+        let mut superseded = SupersededEpochRing::new();
+        let mut resets = 0usize;
+
+        fn accept_pkt(
+            epoch: u8,
+            seq: u16,
+            rw: &mut ReplayWindow,
+            initialized: &mut bool,
+            last_epoch: &mut u8,
+            superseded: &mut SupersededEpochRing,
+            resets: &mut usize,
+        ) -> bool {
+            match classify_stream_epoch(
+                PhoneRxRoutingMode::VirtualMicForCalls,
+                *initialized,
+                *last_epoch,
+                epoch,
+                superseded,
+            ) {
+                StreamEpochAction::Continue => {}
+                StreamEpochAction::DropSuperseded => return false,
+                StreamEpochAction::ResetAndSwitch => {
+                    superseded.record(*last_epoch);
+                    reset_replay_window_on_idle_standby(rw);
+                    *last_epoch = epoch;
+                    *resets += 1;
+                }
+            }
+            let ok = rw.check_and_record(seq);
+            if ok {
+                *initialized = true;
+                *last_epoch = epoch;
+            }
+            ok
+        }
+
+        // (epoch=42, seq=100) initializes session A.
+        assert!(accept_pkt(42, 100, &mut rw, &mut initialized, &mut last_epoch, &mut superseded, &mut resets));
+        assert_eq!(resets, 0);
+        assert_eq!(last_epoch, 42);
+
+        // (epoch=99, seq=0) switches cleanly to session B (1 reset) and records 42 as superseded.
+        assert!(accept_pkt(99, 0, &mut rw, &mut initialized, &mut last_epoch, &mut superseded, &mut resets));
+        assert_eq!(resets, 1);
+        assert_eq!(last_epoch, 99);
+        assert!(superseded.contains(42));
+
+        // Replay of (epoch=42, seq=100) MUST be dropped with 0 additional resets
+        // and last_stream_epoch still 99.
+        assert!(!accept_pkt(42, 100, &mut rw, &mut initialized, &mut last_epoch, &mut superseded, &mut resets));
+        assert_eq!(resets, 1);
+        assert_eq!(last_epoch, 99);
+
+        // (epoch=99, seq=1) continues seamlessly with 0 additional resets.
+        assert!(accept_pkt(99, 1, &mut rw, &mut initialized, &mut last_epoch, &mut superseded, &mut resets));
+        assert_eq!(resets, 1);
+        assert_eq!(last_epoch, 99);
+
+        // Clearing (idle standby / key rotation) allows epoch 42 to be used again later.
+        superseded.clear();
+        reset_replay_window_on_idle_standby(&mut rw);
+        initialized = false;
+        last_epoch = 0;
+        assert!(accept_pkt(42, 100, &mut rw, &mut initialized, &mut last_epoch, &mut superseded, &mut resets));
+        assert_eq!(last_epoch, 42);
+    }
+
+    #[test]
+    fn test_w1_h6_4_ptt_release_freezes_gain_without_rnnoise() {
+        // In Far pickup mode with RNNoise disabled, warm up AGC/gate on a quiet
+        // voice-band tone so the active gain differs substantially from 1.0
+        // (either boosted >1.2x or attenuated <0.8x). Then release PTT and check
+        // the very first fade-out subframe does NOT jump back to unity gain (1.0).
+        let mut seq = ZeroJitterSequencer::new();
+        let mut mic_gate = audioshare_protocol::sync_and_eq::MicRumbleAndNoiseGate::new();
+        let mut vp = PhoneMicVoiceProcessor::new();
+        let mut ducker = SpeakerBleedDucker::new(BLEED_DUCK_DEFAULT_DB);
+        let mut limiter = TruePeakLimiter::new(0.0);
+        let mut resampler = ClockDriftResampler::new();
+        let mut resampled_out = [0.0f32; SUBFRAME_STEREO_SAMPLES + 16];
+        let mic_fifo = BurstDecouplerRing::new();
+        let mut opus_decoder = None;
+        let mut opus_ring = vec![OpusPacketSlot::EMPTY; RING_SLOTS];
+        let mut opus_stream_active = false;
+        let peak = AtomicU64::new(0);
+        let chirp = AtomicU64::new(0);
+        let mut next_seq: u16 = 0;
+        let mut rng: u32 = 1;
+
+        let make_tone = |start_idx: usize, amp: f32| -> [f32; SUBFRAME_STEREO_SAMPLES] {
+            let mut buf = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            for i in 0..SUBFRAME_FRAMES {
+                let phase = 2.0 * core::f32::consts::PI * 500.0 * ((start_idx + i) as f32)
+                    / SAMPLE_RATE as f32;
+                let v = phase.sin() * amp;
+                buf[i * 2] = v;
+                buf[i * 2 + 1] = v;
+            }
+            buf
+        };
+
+        let amp = 0.02f32;
+        let mut last_active_rms = 0.0f32;
+        // Run 40 active subframes (100 ms) so Far-mode AGC boosts well above unity.
+        for sf in 0..40u16 {
+            let tone = make_tone(sf as usize * SUBFRAME_FRAMES, amp);
+            seq.push_primary(sf, &tone);
+            mic_fifo.clear_when_quiescent();
+            push_one_subframe(
+                &mut next_seq,
+                sf,
+                PhoneRxRoutingMode::VirtualMicForCalls,
+                &mut seq,
+                &mut mic_gate,
+                MicPickupMode::Far,
+                MIC_GATE_THRESHOLD_DEFAULT_DB,
+                MIC_INPUT_GAIN_DEFAULT_DB,
+                &mut vp,
+                false, // rnnoise_enabled == false
+                true,  // ptt_mode_enabled == true
+                true,  // ptt_active == true
+                &mut ducker,
+                false,
+                &mut limiter,
+                &mut resampler,
+                &mut resampled_out,
+                &mic_fifo,
+                &mut opus_decoder,
+                &mut opus_ring,
+                &mut opus_stream_active,
+                &peak,
+                &chirp,
+            );
+            let mut out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            assert!(mic_fifo.pop_exact_or_dither(&mut out, &mut rng));
+            last_active_rms = rms_of(&out);
+        }
+
+        let input_rms = amp * core::f32::consts::FRAC_1_SQRT_2;
+        assert!(
+            last_active_rms > input_rms * 1.3,
+            "expected Far-mode AGC to boost active RMS above 1.3x input: last_active_rms={last_active_rms:.5}, input_rms={input_rms:.5}"
+        );
+
+        // Now release PTT (`ptt_active = false`). During the 240-frame half-cosine
+        // fade-out, the first 120 frames average gain ~0.75 of the frozen gain, NOT
+        // ~0.75 of unity (1.0).
+        let sf = 40u16;
+        let tone = make_tone(sf as usize * SUBFRAME_FRAMES, amp);
+        seq.push_primary(sf, &tone);
+        mic_fifo.clear_when_quiescent();
+        push_one_subframe(
+            &mut next_seq,
+            sf,
+            PhoneRxRoutingMode::VirtualMicForCalls,
+            &mut seq,
+            &mut mic_gate,
+            MicPickupMode::Far,
+            MIC_GATE_THRESHOLD_DEFAULT_DB,
+            MIC_INPUT_GAIN_DEFAULT_DB,
+            &mut vp,
+            false, // rnnoise_enabled == false
+            true,  // ptt_mode_enabled == true
+            false, // ptt_active == false (released!)
+            &mut ducker,
+            false,
+            &mut limiter,
+            &mut resampler,
+            &mut resampled_out,
+            &mic_fifo,
+            &mut opus_decoder,
+            &mut opus_ring,
+            &mut opus_stream_active,
+            &peak,
+            &chirp,
+        );
+        let mut fade_out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        assert!(mic_fifo.pop_exact_or_dither(&mut fade_out, &mut rng));
+        let fade_rms = rms_of(&fade_out);
+        // Without apply_frozen_gain, fade_rms drops toward ~0.75 * input_rms.
+        // With apply_frozen_gain, fade_rms stays ~0.75 * last_active_rms.
+        assert!(
+            fade_rms > input_rms * 1.1,
+            "PTT release with RNNoise off must apply frozen gain instead of jumping to 1.0: fade_rms={fade_rms:.5}, last_active_rms={last_active_rms:.5}, input_rms={input_rms:.5}"
+        );
+    }
+
+    fn rms_of(samples: &[f32]) -> f32 {
+        let sum_sq: f32 = samples.iter().map(|&s| s * s).sum();
+        (sum_sq / samples.len().max(1) as f32).sqrt()
+    }
+
+    #[test]
+    fn speaker_bleed_ducking_attenuates_bleed_during_silence() {
+        let sr = 48_000.0;
+        let mut ducker = SpeakerBleedDucker::new(sr);
+        // -24 dBFS peak ~= 0.0631 RMS (square/constant amplitude for deterministic RMS).
+        let bleed_amp = 10.0f32.powf(-24.0 / 20.0);
+        let mut buf = [bleed_amp; 960]; // 10 ms stereo @ 48 kHz
+        // Run 40 ms so the 5 ms exponential attack reaches steady-state floor.
+        for _ in 0..4 {
+            buf.fill(bleed_amp);
+            ducker.process_stereo_in_place(&mut buf, true, 0.25, Some(0.05));
+        }
+        let out_rms = rms_of(&buf);
+        let atten_db = 20.0 * (bleed_amp / out_rms).log10();
+        assert!(
+            (12.0..=16.0).contains(&atten_db),
+            "expected ~15 dB attenuation (>= 12 dB), got {atten_db:.2} dB"
+        );
+    }
+
+    #[test]
+    fn speaker_bleed_ducking_releases_speech_under_10ms() {
+        let sr = 48_000.0;
+        let mut ducker = SpeakerBleedDucker::new(sr);
+        // Pre-duck to steady-state -15 dB floor using -24 dBFS bleed.
+        let bleed_amp = 10.0f32.powf(-24.0 / 20.0);
+        let mut buf = [bleed_amp; 960];
+        for _ in 0..5 {
+            buf.fill(bleed_amp);
+            ducker.process_stereo_in_place(&mut buf, true, 0.25, Some(0.0));
+        }
+        assert!(ducker.current_gain() < 0.20);
+
+        // -14 dBFS near-end speech onset: must recover to >= -1 dB (0.8913) within < 10 ms.
+        let speech_amp = 10.0f32.powf(-14.0 / 20.0);
+        let mut frame = [speech_amp; 2];
+        let mut frames_to_minus_1db = None;
+        for f in 1..=480 {
+            frame.fill(speech_amp);
+            let g = ducker.process_stereo_in_place(&mut frame, true, 0.25, Some(0.9));
+            if g >= 10.0f32.powf(-1.0 / 20.0) {
+                frames_to_minus_1db = Some(f);
+                break;
+            }
+        }
+        let release_ms = frames_to_minus_1db.expect("must recover to >= -1 dB within 10 ms") as f32 / (sr * 0.001);
+        assert!(
+            release_ms < 10.0,
+            "expected release < 10 ms, got {release_ms:.2} ms"
+        );
+    }
+
+    #[test]
+    fn speaker_bleed_ducking_disabled_is_bit_exact_passthrough() {
+        let mut ducker = SpeakerBleedDucker::new(48_000.0);
+        let orig = [0.05f32, -0.05, 0.1234567, -0.7654321, 0.0, 0.0001];
+        let mut buf = orig;
+        let g = ducker.process_stereo_in_place(&mut buf, false, 0.8, Some(0.0));
+        assert_eq!(g.to_bits(), 1.0f32.to_bits());
+        for (a, b) in buf.iter().zip(orig.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+    }
+
+    #[test]
+    fn speaker_bleed_ducking_nan_inf_negative_fail_safe_to_unity() {
+        let mut ducker = SpeakerBleedDucker::new(48_000.0);
+        let mut buf = [0.05f32; 480];
+        // Pre-duck first so non-finite/negative PC RMS must release toward 1.0.
+        ducker.process_stereo_in_place(&mut buf, true, 0.3, Some(0.0));
+        assert!(ducker.current_gain() < 0.9);
+
+        for bad_rms in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.5] {
+            assert!(!SpeakerBleedDucker::should_duck(bad_rms, Some(0.0), 0.01));
+            let mut tmp = [0.05f32; 960];
+            for _ in 0..4 {
+                tmp.fill(0.05);
+                let g = ducker.process_stereo_in_place(&mut tmp, true, bad_rms, Some(f32::NAN));
+                assert!(g.is_finite() && g >= ducker.min_gain() && g <= 1.0);
+            }
+            assert!(ducker.current_gain() > 0.99);
+        }
+
+        // Lock-free publisher sanitizes non-finite/negative/over-unity inputs.
+        set_pc_loopback_rms(f32::NAN);
+        assert_eq!(pc_loopback_rms(), 0.0);
+        set_pc_loopback_rms(-1.0);
+        assert_eq!(pc_loopback_rms(), 0.0);
+        set_pc_loopback_rms(f32::INFINITY);
+        assert_eq!(pc_loopback_rms(), 0.0);
+        set_pc_loopback_rms(2.5);
+        assert_eq!(pc_loopback_rms(), 1.0);
+        set_pc_loopback_rms(0.0);
+    }
+
+    #[test]
+    fn soft_limit_pre_rnnoise_sanitizes_non_finite_samples() {
+        let mut buf = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.5, 2.0, -2.0];
+        soft_limit_pre_rnnoise_in_place(&mut buf);
+        assert_eq!(buf[0], 0.0);
+        assert_eq!(buf[1], 0.0);
+        assert_eq!(buf[2], 0.0);
+        assert_eq!(buf[3], 0.5);
+        assert!(buf[4] > 0.75 && buf[4] < 0.985);
+        assert!(buf[5] < -0.75 && buf[5] > -0.985);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_superseded_epoch_ring_never_resets() {
+        let e1: u8 = kani::any();
+        let e2: u8 = kani::any();
+        let incoming: u8 = kani::any();
+        let last_epoch: u8 = kani::any();
+        kani::assume(e1 != 0 && e1 != last_epoch);
+        kani::assume(e2 != 0 && e2 != last_epoch);
+
+        let mut ring = SupersededEpochRing::new();
+        ring.record(e1);
+        ring.record(e2);
+        ring.record(0);
+        kani::assert(!ring.contains(0), "epoch 0 must never be marked superseded");
+        kani::assert(ring.contains(e1), "recorded e1 must remain in ring");
+        kani::assert(ring.contains(e2), "recorded e2 must remain in ring");
+
+        let mut current_epoch = last_epoch;
+        let action = classify_stream_epoch(
+            PhoneRxRoutingMode::VirtualMicForCalls,
+            true,
+            current_epoch,
+            incoming,
+            &ring,
+        );
+        if ring.contains(incoming) && incoming != current_epoch {
+            kani::assert(
+                action == StreamEpochAction::DropSuperseded,
+                "superseded epoch must be dropped without resetting",
+            );
+        }
+        if action == StreamEpochAction::ResetAndSwitch {
+            kani::assert(
+                !ring.contains(incoming),
+                "reset must never be triggered by a superseded epoch",
+            );
+            current_epoch = incoming;
+        }
+        if ring.contains(incoming) && incoming != last_epoch {
+            kani::assert(
+                current_epoch == last_epoch,
+                "last_stream_epoch must never be overwritten by a superseded epoch",
+            );
+        }
+    }
+
+    #[kani::proof]
+    fn verify_should_reset_for_stream_epoch_contract() {
+        let mode_is_mic: bool = kani::any();
+        let mode = if mode_is_mic {
+            PhoneRxRoutingMode::VirtualMicForCalls
+        } else {
+            PhoneRxRoutingMode::PlayOnPcSpeakers
+        };
+        let initialized: bool = kani::any();
+        let last_epoch: u8 = kani::any();
+        let incoming_epoch: u8 = kani::any();
+
+        let reset = should_reset_for_stream_epoch(mode, initialized, last_epoch, incoming_epoch);
+
+        if !mode_is_mic || !initialized || incoming_epoch == 0 || incoming_epoch == last_epoch {
+            assert!(!reset);
+        } else {
+            assert!(reset);
+        }
+
+        // Verify that after an epoch reset, any fresh starting sequence is accepted
+        // and an immediate replay of the same sequence in the same epoch is rejected.
+        if reset {
+            let mut rw = ReplayWindow::default();
+            let old_seq: u16 = kani::any();
+            let new_seq: u16 = kani::any();
+            assert!(rw.check_and_record(old_seq));
+            reset_replay_window_on_idle_standby(&mut rw);
+            assert!(rw.check_and_record(new_seq));
+            assert!(!should_reset_for_stream_epoch(
+                mode,
+                true,
+                incoming_epoch,
+                incoming_epoch
+            ));
+            assert!(!rw.check_and_record(new_seq));
+        }
+    }
+
+    #[kani::proof]
+    fn verify_speaker_bleed_ducker_bounds() {
+        let duck_db: f32 = kani::any();
+        let prev_gain: f32 = kani::any();
+        let pc_rms: f32 = kani::any();
+        let near_rms: f32 = kani::any();
+        let has_vad: bool = kani::any();
+        let vad_val: f32 = kani::any();
+        let vad_prob = if has_vad { Some(vad_val) } else { None };
+
+        let mut ducker = SpeakerBleedDucker {
+            min_gain: 10.0f32.powf(
+                -(if duck_db.is_finite() {
+                    duck_db.clamp(BLEED_DUCK_MIN_DB, BLEED_DUCK_MAX_DB)
+                } else {
+                    BLEED_DUCK_DEFAULT_DB
+                }) / 20.0,
+            ),
+            attack_coeff: 0.99,
+            release_coeff: 0.99,
+            current_gain: prev_gain,
+        };
+        let min_gain = ducker.min_gain();
+        kani::assert(
+            min_gain.is_finite() && min_gain >= 0.01 && min_gain <= 1.0,
+            "min_gain must be finite in [0.01, 1.0]",
+        );
+
+        let target = if SpeakerBleedDucker::should_duck(pc_rms, vad_prob, near_rms) {
+            min_gain
+        } else {
+            1.0
+        };
+        let next = ducker.step_gain(target);
+        kani::assert(
+            next.is_finite() && next >= min_gain && next <= 1.0,
+            "step_gain must stay strictly finite in [min_gain, 1.0]",
+        );
+    }
+}
+
+
+
+#[cfg(kani)]
+mod kani_soft_limiter_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn kani_soft_limit_pre_rnnoise_nonfinite_and_knee_identity() {
+        let bits: u32 = kani::any();
+        let s = f32::from_bits(bits);
+        kani::assume(!s.is_finite() || s.abs() <= PRE_RNNOISE_SOFT_KNEE);
+        let mut buf = [s];
+        soft_limit_pre_rnnoise_in_place(&mut buf);
+        if !s.is_finite() {
+            assert!(buf[0].to_bits() == 0.0f32.to_bits());
+        } else {
+            assert!(buf[0].to_bits() == s.to_bits());
+            assert!(buf[0].is_finite() && buf[0] >= -1.0 && buf[0] <= 1.0);
+        }
     }
 }

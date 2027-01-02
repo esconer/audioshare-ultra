@@ -8,7 +8,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use audioshare_client_engine::sim_internals::{
-    configured_wifi_floor, hal_burst_margin_for_link, is_usb_link,
+    configured_wifi_floor, is_usb_link,
 };
 use audioshare_host_engine::sim_internals::{
     datagram_fits, encode_fec_subframe, encode_lossless_pcm24_subframe, encode_lossless_subframe,
@@ -217,6 +217,7 @@ pub struct ReplayConfig {
     pub bt_coex: bool,
     pub encrypted: bool,
     pub capture_wavs: bool,
+    pub gaming: bool,
 }
 
 impl Default for ReplayConfig {
@@ -229,6 +230,7 @@ impl Default for ReplayConfig {
             bt_coex: false,
             encrypted: true,
             capture_wavs: false,
+            gaming: false,
         }
     }
 }
@@ -556,13 +558,15 @@ pub fn replay_trace(records: &[TracePacketRecord], config: &ReplayConfig) -> Rep
     }
 
     let mut rx = ClientRxState::new(config.out_rate_hz, target_buffer_subframes, bt_active, t0);
+    rx.gaming_mode_hard_lock = config.gaming;
+    rx.core.gaming_lock = rx.gaming_mode_hard_lock;
     let hal_frames = ((config.hal_period_ms * config.out_rate_hz as f64) / 1000.0)
         .round()
         .max(1.0) as usize;
     let hal_period_ms = hal_frames as f64 * 1000.0 / config.out_rate_hz as f64;
     let hal_burst_samples = hal_frames * 2;
     let hal_burst_sf_fixed = rx.samples_to_subframes(hal_burst_samples);
-    let hal_margin_sf_fixed = hal_burst_margin_for_link(hal_burst_sf_fixed, usb_link);
+    let hal_margin_sf_fixed = audioshare_client_engine::sim_internals::hal_burst_margin_for_mode(hal_burst_sf_fixed, usb_link, rx.gaming_mode_hard_lock);
 
     let mut hal_out = vec![0.0f32; hal_burst_samples];
     let mut out_frames: Vec<(f32, f32, f64, Option<f64>)> = Vec::new();

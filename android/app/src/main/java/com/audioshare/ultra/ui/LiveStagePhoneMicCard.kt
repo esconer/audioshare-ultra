@@ -74,7 +74,6 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -210,25 +209,25 @@ internal fun TargetPcSelectorBar(
 
 @Composable
 private fun WirelessMicVuBar(
-    telemetryFlow: StateFlow<TelemetrySnapshot>,
+    vuStateFlow: StateFlow<TelemetryVuState>,
     sharePhoneMic: Boolean,
     isMicMuted: Boolean,
     modifier: Modifier = Modifier
 ) {
     val tokens = LocalStudioTokens.current
     val micVu = if (sharePhoneMic && !isMicMuted) {
-        val vu by remember(telemetryFlow) {
-            telemetryFlow
-                .map { ((it.partyPacked ushr 40) and 0xFFL).toInt().coerceIn(0, 100) }
+        val vu by remember(vuStateFlow) {
+            vuStateFlow
+                .map { it.partyVu }
                 .distinctUntilChanged()
         }.collectAsState(
-            initial = ((telemetryFlow.value.partyPacked ushr 40) and 0xFFL).toInt().coerceIn(0, 100)
+            initial = vuStateFlow.value.partyVu
         )
         vu
     } else {
         0
     }
-    // Deferred State<Float> read inside Canvas so only this tiny leaf collects 16 Hz telemetry
+    // Deferred State<Float> read inside Canvas so only this tiny leaf collects 16 Hz VU state
     val smoothMicState: State<Float> = animateFloatAsState(
         targetValue = if (sharePhoneMic && !isMicMuted) micVu / 100f else 0f,
         animationSpec = spring(stiffness = Spring.StiffnessMedium),
@@ -251,7 +250,7 @@ private fun WirelessMicVuBar(
 
 @Composable
 internal fun WirelessMicCard(
-    telemetryFlow: StateFlow<TelemetrySnapshot>,
+    vuStateFlow: StateFlow<TelemetryVuState>,
     hostLabel: String,
     hostAddress: String,
     isConnected: Boolean,
@@ -268,7 +267,14 @@ internal fun WirelessMicCard(
     sidetoneGainPct: Int = 50,
     headsetConnected: Boolean = false,
     onSetSidetoneEnabled: (Boolean) -> Unit = {},
-    onSetSidetoneGainPct: (Int) -> Unit = {}
+    onSetSidetoneGainPct: (Int) -> Unit = {},
+    micPickupMode: Int = 0,
+    micGateThresholdDb: Int = -45,
+    micRnnoiseEnabled: Boolean = false,
+    onSelectMicPickupMode: (Int) -> Unit = {},
+    onMicGateThresholdChange: (Int) -> Unit = {},
+    onMicGateThresholdCommit: (Int) -> Unit = {},
+    onToggleMicRnnoise: (Boolean) -> Unit = {}
 ) {
     val tokens = LocalStudioTokens.current
     val haptic = LocalHapticFeedback.current
@@ -276,6 +282,7 @@ internal fun WirelessMicCard(
     // false = Hold Mute (temporarily muted, restore live mic on release).
     var pttRestoreMuteState by remember { mutableStateOf<Boolean?>(null) }
     var isDjDucking by remember { mutableStateOf(false) }
+    var advancedMicOpen by rememberSaveable { mutableStateOf(false) }
     val latestIsMicMuted by rememberUpdatedState(isMicMuted)
     val latestOnSetMicMuted by rememberUpdatedState(onSetMicMuted)
     val latestOnDjDuckStart by rememberUpdatedState(onDjDuckStart)
@@ -367,7 +374,7 @@ internal fun WirelessMicCard(
         ) {
             // Scoped 16 Hz leaf composable so card chrome & buttons skip 16 Hz recomposition
             WirelessMicVuBar(
-                telemetryFlow = telemetryFlow,
+                vuStateFlow = vuStateFlow,
                 sharePhoneMic = sharePhoneMic,
                 isMicMuted = isMicMuted
             )
@@ -479,11 +486,227 @@ internal fun WirelessMicCard(
                             fontWeight = FontWeight.Bold,
                             color = when {
                                 isPttTalking -> tokens.onAccent
-                                isHoldMuting -> Color(0xFF1A1000)
+                                isHoldMuting -> tokens.onWarn
                                 else -> tokens.textPrimary
                             },
                             maxLines = 1
                         )
+                    }
+                }
+            }
+
+            // Tier 1: Compact 1-line Pickup Mode strip (Auto | Close | Far | Raw)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = "Pickup",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = tokens.textSecondary
+                )
+                val pickupModes = remember {
+                    listOf(
+                        0 to "Auto",
+                        1 to "Close",
+                        2 to "Far",
+                        3 to "Raw"
+                    )
+                }
+                pickupModes.forEach { (modeId, label) ->
+                    val isSelected = micPickupMode == modeId
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (isSelected) tokens.accentSoft else tokens.surface2,
+                        border = BorderStroke(
+                            1.dp,
+                            if (isSelected) tokens.accent else tokens.borderHair
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .semantics(mergeDescendants = true) {
+                                role = Role.RadioButton
+                                selected = isSelected
+                                contentDescription = "Mic pickup mode $label"
+                            }
+                            .clickable(enabled = sharePhoneMic) {
+                                if (!isSelected) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onSelectMicPickupMode(modeId)
+                                }
+                            }
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = label,
+                                fontSize = 11.sp,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                color = if (isSelected) tokens.accent else tokens.textSecondary,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Tier 2: Collapsible Advanced Mic Processing drawer (collapsed by default)
+            val advSummary = remember(micRnnoiseEnabled, micPickupMode, micGateThresholdDb) {
+                val parts = mutableListOf<String>()
+                if (micRnnoiseEnabled) parts.add("RNNoise")
+                if (micPickupMode == 1) parts.add("Gate ${micGateThresholdDb.coerceIn(-65, -30)} dB")
+                if (parts.isEmpty()) "Default" else parts.joinToString(" · ")
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable { advancedMicOpen = !advancedMicOpen }
+                    .padding(vertical = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(
+                        imageVector = if (advancedMicOpen) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                        contentDescription = null,
+                        tint = tokens.textSecondary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = "Advanced Mic Processing",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = tokens.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = tokens.surface2,
+                    border = BorderStroke(1.dp, tokens.borderHair)
+                ) {
+                    Text(
+                        text = advSummary,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = tokens.textMuted,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                        maxLines = 1
+                    )
+                }
+            }
+
+            AnimatedVisibility(visible = advancedMicOpen) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = tokens.surface1,
+                    border = BorderStroke(1.dp, tokens.borderHair),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        val modeHint = when (micPickupMode) {
+                            1 -> "Close: strict desk gate to block nearby voices; tune threshold below."
+                            2 -> "Far: relaxed -62 dBFS gate + speech-only AGC (+15 dB max) for leaning back."
+                            3 -> "Raw: gate & AGC bypassed (80 Hz rumble filter only) for Discord/OBS."
+                            else -> "Auto: adapts gate to room noise floor (+8 dB) with gentle speech AGC (+12 dB)."
+                        }
+                        Text(
+                            text = modeHint,
+                            fontSize = 10.sp,
+                            color = tokens.textMuted
+                        )
+
+                        if (micPickupMode == 1) {
+                            val gateThresholdDb = micGateThresholdDb.coerceIn(-65, -30)
+                            var latestGateDb by remember(gateThresholdDb) { mutableIntStateOf(gateThresholdDb) }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = "Gate",
+                                    fontSize = 10.sp,
+                                    color = tokens.textSecondary
+                                )
+                                StudioSlider(
+                                    value = gateThresholdDb.toFloat(),
+                                    onValueChange = {
+                                        val next = it.roundToInt().coerceIn(-65, -30)
+                                        latestGateDb = next
+                                        onMicGateThresholdChange(next)
+                                    },
+                                    onValueChangeFinished = {
+                                        onMicGateThresholdCommit(latestGateDb)
+                                    },
+                                    enabled = sharePhoneMic,
+                                    valueRange = -65f..-30f,
+                                    accentColor = tokens.accent,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .semantics { contentDescription = "Manual noise gate threshold" }
+                                )
+                                Text(
+                                    text = "${micGateThresholdDb.coerceIn(-65, -30)} dB",
+                                    fontSize = 10.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = tokens.textPrimary
+                                )
+                            }
+                        }
+
+                        HorizontalDivider(color = tokens.borderHair)
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "RNNoise AI Voice Denoiser",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = tokens.textPrimary
+                                )
+                                Text(
+                                    text = "Runs on PC to suppress fan, keyboard & room noise",
+                                    fontSize = 10.sp,
+                                    color = tokens.textMuted
+                                )
+                            }
+                            StudioToggleSwitch(
+                                checked = micRnnoiseEnabled,
+                                enabled = sharePhoneMic,
+                                onCheckedChange = onToggleMicRnnoise,
+                                modifier = Modifier.semantics {
+                                    contentDescription = if (micRnnoiseEnabled) {
+                                        "Disable RNNoise AI voice denoiser"
+                                    } else {
+                                        "Enable RNNoise AI voice denoiser"
+                                    }
+                                }
+                            )
+                        }
                     }
                 }
             }
@@ -533,7 +756,7 @@ internal fun WirelessMicCard(
                         Icon(
                             imageVector = Icons.Rounded.Mic,
                             contentDescription = null,
-                            tint = if (isDjDucking) Color(0xFF1A1000) else tokens.accent,
+                            tint = if (isDjDucking) tokens.onWarn else tokens.accent,
                             modifier = Modifier.size(16.dp)
                         )
                         Spacer(Modifier.width(6.dp))
@@ -541,7 +764,7 @@ internal fun WirelessMicCard(
                             text = if (isDjDucking) "DJ Ducking Active (-12 dB)" else "Hold DJ Talk-Over (-12 dB)",
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Bold,
-                            color = if (isDjDucking) Color(0xFF1A1000) else tokens.accent,
+                            color = if (isDjDucking) tokens.onWarn else tokens.accent,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -603,11 +826,14 @@ internal fun WirelessMicCard(
                             fontSize = 10.sp,
                             color = tokens.textSecondary
                         )
-                        Slider(
+                        StudioSlider(
                             value = sidetoneGainPct.coerceIn(0, 100).toFloat(),
                             onValueChange = { onSetSidetoneGainPct(it.roundToInt().coerceIn(0, 100)) },
                             valueRange = 0f..100f,
-                            modifier = Modifier.weight(1f)
+                            accentColor = tokens.party,
+                            modifier = Modifier
+                                .weight(1f)
+                                .semantics { contentDescription = "Microphone sidetone level" }
                         )
                         Text(
                             text = "${sidetoneGainPct.coerceIn(0, 100)}%",

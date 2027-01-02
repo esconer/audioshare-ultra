@@ -35,6 +35,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -78,6 +79,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
@@ -158,6 +160,97 @@ private data class HeroCardTelemetrySlice(
     val lossTenthsPct: Int
 )
 
+@Immutable
+private data class HeroLatencyBudgetSlice(
+    val packetMs: Int,
+    val bufferMs: Int,
+    val dacMs: Int,
+    val btMs: Int
+)
+
+private fun TelemetrySnapshot.toLatencyBudgetSlice(): HeroLatencyBudgetSlice =
+    HeroLatencyBudgetSlice(
+        packetMs = (packetizationUs.coerceAtLeast(0L) / 1000f).roundToInt(),
+        bufferMs = (bufferedUs.coerceAtLeast(0L) / 1000f).roundToInt(),
+        dacMs = dacMs.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt(),
+        btMs = btMs.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+    )
+
+@Composable
+private fun HeroLatencyBudgetBar(
+    telemetryFlow: StateFlow<TelemetrySnapshot>,
+    tokens: StudioThemeTokens
+) {
+    val budget by remember(telemetryFlow) {
+        telemetryFlow
+            .map { it.toLatencyBudgetSlice() }
+            .distinctUntilChanged()
+    }.collectAsState(initial = telemetryFlow.value.toLatencyBudgetSlice())
+
+    val pktMs = budget.packetMs.toFloat().coerceAtLeast(0.5f)
+    val bufMs = budget.bufferMs.toFloat().coerceAtLeast(0.5f)
+    val dacMs = budget.dacMs.toFloat().coerceAtLeast(0.5f)
+    val btMs = budget.btMs.toFloat().coerceAtLeast(0f)
+    val sumMs = (pktMs + bufMs + dacMs + btMs).coerceAtLeast(1f)
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(7.dp)
+                .clip(RoundedCornerShape(4.dp))
+                .background(tokens.phoneBg)
+                .border(1.dp, tokens.borderHair, RoundedCornerShape(4.dp))
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .weight((pktMs / sumMs).coerceAtLeast(0.04f))
+                    .background(tokens.accent2)
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .weight((bufMs / sumMs).coerceAtLeast(0.06f))
+                    .background(tokens.accent)
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .weight((dacMs / sumMs).coerceAtLeast(0.05f))
+                    .background(tokens.party)
+            )
+            if (btMs > 0f) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .weight((btMs / sumMs).coerceAtLeast(0.08f))
+                        .background(tokens.warn)
+                )
+            }
+        }
+        val budgetText = buildString {
+            append("PKT ").append(budget.packetMs).append("ms")
+            append(" · BUF ").append(budget.bufferMs).append("ms")
+            append(" · DAC ").append(budget.dacMs).append("ms")
+            if (budget.btMs > 0) append(" · BT ").append(budget.btMs).append("ms")
+        }
+        Text(
+            text = budgetText,
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontSize = 10.sp,
+                fontFamily = FontFamily.Monospace,
+                fontFeatureSettings = "tnum"
+            ),
+            color = tokens.textMuted,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
 private fun TelemetrySnapshot.toHeroCardSlice(): HeroCardTelemetrySlice {
     val totalFrames = (rxPackets + wsolaPlc).coerceAtLeast(1L)
     val lossPct = if (rxPackets == 0L) 0.0 else (wsolaPlc.toDouble() / totalFrames.toDouble()) * 100.0
@@ -171,7 +264,7 @@ private fun TelemetrySnapshot.toHeroCardSlice(): HeroCardTelemetrySlice {
         groupDelayMs = groupDelayMs,
         hostVolumePct = hostVolumePct.coerceIn(0L, 100L),
         prebufferReady = prebufferReady != 0L,
-        authRejected = authErrors > 5L,
+        authRejected = authErrors > AUTH_ERROR_WARNING_THRESHOLD,
         hostSilenceSecShown = if (hostSilenceSec >= 3L) hostSilenceSec else 0L,
         lossTenthsPct = lossTenths
     )
@@ -179,7 +272,7 @@ private fun TelemetrySnapshot.toHeroCardSlice(): HeroCardTelemetrySlice {
 
 @Composable
 private fun HeroHaloVisualizerLayer(
-    telemetryFlow: StateFlow<TelemetrySnapshot>,
+    vuStateFlow: StateFlow<TelemetryVuState>,
     haloColor: Color,
     accent2: Color,
     isConnected: Boolean,
@@ -188,15 +281,15 @@ private fun HeroHaloVisualizerLayer(
     codecMode: Long
 ) {
     val vuPair = if (isConnected && !isLocallyMuted && !isDtxSilent) {
-        val pair by remember(telemetryFlow) {
-            telemetryFlow
+        val pair by remember(vuStateFlow) {
+            vuStateFlow
                 .map {
                     it.stereoVuLeft.toInt().coerceIn(0, 100) to
                         it.stereoVuRight.toInt().coerceIn(0, 100)
                 }
                 .distinctUntilChanged()
         }.collectAsState(
-            initial = telemetryFlow.value.let {
+            initial = vuStateFlow.value.let {
                 it.stereoVuLeft.toInt().coerceIn(0, 100) to
                     it.stereoVuRight.toInt().coerceIn(0, 100)
             }
@@ -254,21 +347,21 @@ private fun HeroHaloVisualizerLayer(
 
 @Composable
 private fun HeroStereoVuStrip(
-    telemetryFlow: StateFlow<TelemetrySnapshot>,
+    vuStateFlow: StateFlow<TelemetryVuState>,
     isConnected: Boolean,
     isLocallyMuted: Boolean,
     isDtxSilent: Boolean
 ) {
     val vuPair = if (isConnected && !isLocallyMuted && !isDtxSilent) {
-        val pair by remember(telemetryFlow) {
-            telemetryFlow
+        val pair by remember(vuStateFlow) {
+            vuStateFlow
                 .map {
                     it.stereoVuLeft.toInt().coerceIn(0, 100) to
                         it.stereoVuRight.toInt().coerceIn(0, 100)
                 }
                 .distinctUntilChanged()
         }.collectAsState(
-            initial = telemetryFlow.value.let {
+            initial = vuStateFlow.value.let {
                 it.stereoVuLeft.toInt().coerceIn(0, 100) to
                     it.stereoVuRight.toInt().coerceIn(0, 100)
             }
@@ -298,6 +391,7 @@ private fun HeroStereoVuStrip(
 @Composable
 internal fun HeroAudioHaloCard(
     telemetryFlow: StateFlow<TelemetrySnapshot>,
+    vuStateFlow: StateFlow<TelemetryVuState>,
     isConnected: Boolean,
     isLocallyMuted: Boolean,
     gamingLock: Boolean,
@@ -309,8 +403,7 @@ internal fun HeroAudioHaloCard(
     onOpenSpatial: () -> Unit,
     onClearLocalMute: () -> Unit,
     onSwitchToUsbDirect: () -> Unit,
-    onOpenManualPin: () -> Unit,
-    auraRgb: Int? = null
+    onOpenManualPin: () -> Unit
 ) {
     val tokens = LocalStudioTokens.current
     val slice by remember(telemetryFlow) {
@@ -354,7 +447,6 @@ internal fun HeroAudioHaloCard(
         !isConnected -> tokens.textMuted
         isLocallyMuted -> tokens.warn
         slice.authRejected -> tokens.danger
-        auraRgb != null -> Color(auraRgb or (0xFF shl 24))
         else -> tokens.accent
     }
     val useSecondaryHaloColor = isConnected && !isLocallyMuted && !slice.authRejected
@@ -469,7 +561,7 @@ internal fun HeroAudioHaloCard(
             contentAlignment = Alignment.Center
         ) {
             HeroHaloVisualizerLayer(
-                telemetryFlow = telemetryFlow,
+                vuStateFlow = vuStateFlow,
                 haloColor = haloColor,
                 accent2 = if (useSecondaryHaloColor) tokens.accent2 else haloColor,
                 isConnected = isConnected,
@@ -591,9 +683,17 @@ internal fun HeroAudioHaloCard(
             }
         }
 
+        // Stacked Latency Budget Bar (PKT · BUF · DAC · BT) — isolated leaf collector
+        if (isConnected) {
+            HeroLatencyBudgetBar(
+                telemetryFlow = telemetryFlow,
+                tokens = tokens
+            )
+        }
+
         // Dual Stereo Precision VU Strip (isolated 16.6 Hz leaf collector)
         HeroStereoVuStrip(
-            telemetryFlow = telemetryFlow,
+            vuStateFlow = vuStateFlow,
             isConnected = isConnected,
             isLocallyMuted = isLocallyMuted,
             isDtxSilent = slice.isDtxSilent
@@ -666,7 +766,7 @@ internal fun HeroAudioHaloCard(
                                     text = "Enter PIN",
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Bold,
-                                    color = Color(0xFF1A1000),
+                                    color = tokens.onWarn,
                                     maxLines = 1
                                 )
                             }
@@ -719,7 +819,7 @@ internal fun HeroAudioHaloCard(
                         onClick = onClearLocalMute,
                         colors = ButtonDefaults.buttonColors(
                             containerColor = tokens.warn,
-                            contentColor = Color(0xFF1A1000)
+                            contentColor = tokens.onWarn
                         ),
                         shape = RoundedCornerShape(10.dp),
                         modifier = Modifier

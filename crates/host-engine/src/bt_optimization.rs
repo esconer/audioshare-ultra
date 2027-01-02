@@ -3,7 +3,7 @@
 #[cfg(target_os = "linux")]
 use std::process::Command;
 #[cfg(target_os = "linux")]
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 use std::sync::Mutex;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -65,10 +65,6 @@ fn parse_sink_info(text: &str, target_sink: &str) -> Option<LinuxSinkInfo> {
                 info.card_idx = Some(card.trim().to_string());
             } else if let Some(port) = trimmed.strip_prefix("Active Port: ") {
                 info.active_port = Some(port.trim().to_string());
-            } else if info.card_idx.is_none() {
-                if let Some(card) = trimmed.strip_prefix("alsa.card = \"") {
-                    info.card_idx = Some(card.trim_end_matches('"').to_string());
-                }
             }
         }
     }
@@ -88,17 +84,33 @@ fn parse_default_sink_card_and_port(text: &str, default_sink: &str) -> Option<(S
 }
 
 #[cfg(target_os = "linux")]
+const DEFAULT_LIPSYNC_CMD_TIMEOUT: Duration = Duration::from_millis(1_000);
+#[cfg(target_os = "linux")]
+const MAX_LIPSYNC_SINKS_STDOUT_BYTES: usize = 256 * 1024;
+
+#[cfg(target_os = "linux")]
 fn resolve_linux_lipsync_targets() -> Vec<LinuxSinkInfo> {
-    let Ok(sinks_out) = crate::discovery_and_os::pactl_command().args(["list", "sinks"]).output() else {
+    let Some(text) = run_linux_command_bounded_with_opts(
+        "pactl",
+        &["list", "sinks"],
+        DEFAULT_LIPSYNC_CMD_TIMEOUT,
+        MAX_LIPSYNC_SINKS_STDOUT_BYTES,
+        true,
+    ) else {
         return Vec::new();
     };
-    let text = String::from_utf8_lossy(&sinks_out.stdout);
     let mut targets = Vec::new();
     if let Some(virt) = parse_sink_info(&text, "AudioShare_Ultra") {
         targets.push(virt);
     }
-    if let Ok(def) = crate::discovery_and_os::pactl_command().arg("get-default-sink").output() {
-        let default_sink = String::from_utf8_lossy(&def.stdout).trim().to_string();
+    if let Some(def) = run_linux_command_bounded_with_opts(
+        "pactl",
+        &["get-default-sink"],
+        DEFAULT_LIPSYNC_CMD_TIMEOUT,
+        16 * 1024,
+        true,
+    ) {
+        let default_sink = def.trim().to_string();
         if !default_sink.is_empty() && default_sink != "AudioShare_Ultra" {
             if let Some(info) = parse_sink_info(&text, &default_sink) {
                 targets.push(info);
@@ -114,35 +126,50 @@ fn resolve_linux_lipsync_targets() -> Vec<LinuxSinkInfo> {
 /// cancels earlier queued work by clobbering the desired value to `u16::MAX`.
 #[cfg(target_os = "linux")]
 struct LipsyncCoalescer {
-    latest_requested: AtomicU16,
-    pending: AtomicBool,
+    // Bit 16: pending flag. Low 16 bits: latest requested delay in ms (u16::MAX = unset).
+    // Packing both into a single AtomicU32 makes request(), record_sync(), and take_pending()
+    // strictly linearizable with zero tearing window between value and pending flag.
+    state: AtomicU32,
 }
 
 #[cfg(target_os = "linux")]
 impl LipsyncCoalescer {
+    const PENDING_BIT: u32 = 1 << 16;
+    const DELAY_MASK: u32 = 0xFFFF;
+
     const fn new() -> Self {
         Self {
-            latest_requested: AtomicU16::new(u16::MAX),
-            pending: AtomicBool::new(false),
+            state: AtomicU32::new(u16::MAX as u32),
         }
     }
 
     fn request(&self, bt_delay_ms: u16) -> bool {
-        if self.latest_requested.swap(bt_delay_ms, Ordering::AcqRel) == bt_delay_ms {
-            return false;
+        let mut cur = self.state.load(Ordering::Acquire);
+        loop {
+            if (cur & Self::DELAY_MASK) as u16 == bt_delay_ms {
+                return false;
+            }
+            let next = Self::PENDING_BIT | (bt_delay_ms as u32);
+            match self.state.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
         }
-        self.pending.store(true, Ordering::Release);
-        true
     }
 
     fn record_sync(&self, bt_delay_ms: u16) {
-        self.latest_requested.store(bt_delay_ms, Ordering::Release);
-        self.pending.store(false, Ordering::Release);
+        self.state.store(bt_delay_ms as u32, Ordering::Release);
     }
 
     fn take_pending(&self) -> Option<u16> {
-        if self.pending.swap(false, Ordering::AcqRel) {
-            let val = self.latest_requested.load(Ordering::Acquire);
+        let prev = self.state.fetch_and(!Self::PENDING_BIT, Ordering::AcqRel);
+        if (prev & Self::PENDING_BIT) != 0 {
+            let val = (prev & Self::DELAY_MASK) as u16;
             if val != u16::MAX {
                 return Some(val);
             }
@@ -151,7 +178,7 @@ impl LipsyncCoalescer {
     }
 
     fn latest(&self) -> u16 {
-        self.latest_requested.load(Ordering::Acquire)
+        (self.state.load(Ordering::Acquire) & Self::DELAY_MASK) as u16
     }
 }
 
@@ -254,22 +281,28 @@ fn apply_linux_lipsync_now(bt_delay_ms: u16) {
         let mut pw_applied = false;
         let mut pw_ok: Option<bool> = None;
         if let Some(ref node_id) = sink.node_id {
-            let ok = Command::new("pw-cli")
-                .args(["s", node_id, "ProcessLatency", &prop])
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false);
+            let ok = run_linux_command_bounded_with_opts(
+                "pw-cli",
+                &["s", node_id, "ProcessLatency", &prop],
+                DEFAULT_LIPSYNC_CMD_TIMEOUT,
+                16 * 1024,
+                false,
+            )
+            .is_some();
             pw_applied = ok;
             pw_ok = Some(ok);
         }
         let mut pa_ok: Option<bool> = None;
         if !pw_applied || bt_delay_ms == 0 {
             if let (Some(ref card), Some(ref port)) = (&sink.card_idx, &sink.active_port) {
-                let ok = crate::discovery_and_os::pactl_command()
-                    .args(["set-port-latency-offset", card, port, &us_str])
-                    .output()
-                    .map(|o| o.status.success())
-                    .unwrap_or(false);
+                let ok = run_linux_command_bounded_with_opts(
+                    "pactl",
+                    &["set-port-latency-offset", card, port, &us_str],
+                    DEFAULT_LIPSYNC_CMD_TIMEOUT,
+                    16 * 1024,
+                    true,
+                )
+                .is_some();
                 pa_ok = Some(ok);
             }
         }
@@ -474,6 +507,104 @@ fn select_best_mpris_player(candidates: &[MprisPlayerCandidate]) -> Option<&str>
 }
 
 #[cfg(target_os = "linux")]
+const DEFAULT_MPRIS_CONTROL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(400);
+
+#[cfg(target_os = "linux")]
+fn run_linux_command_bounded(
+    program: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> Option<String> {
+    run_linux_command_bounded_with_opts(program, args, timeout, 16 * 1024, false)
+}
+
+#[cfg(target_os = "linux")]
+fn run_linux_command_bounded_with_opts(
+    program: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+    max_stdout_bytes: usize,
+    c_locale: bool,
+) -> Option<String> {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let mut cmd = Command::new(program);
+    if c_locale {
+        cmd.env("LC_ALL", "C").env("LANG", "C");
+    }
+    let mut child = cmd
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    unsafe {
+        let fd = stdout.as_raw_fd();
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 {
+            let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+    let deadline = Instant::now() + timeout;
+    let mut buf = Vec::with_capacity(256);
+    let mut chunk = [0u8; 1024];
+    let mut drain = |stdout: &mut std::process::ChildStdout, buf: &mut Vec<u8>| {
+        loop {
+            if Instant::now() >= deadline {
+                break;
+            }
+            match stdout.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if buf.len() < max_stdout_bytes {
+                        let keep = n.min(max_stdout_bytes - buf.len());
+                        buf.extend_from_slice(&chunk[..keep]);
+                    }
+                }
+                Err(ref e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+    };
+    loop {
+        drain(&mut stdout, &mut buf);
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                drain(&mut stdout, &mut buf);
+                return status
+                    .success()
+                    .then(|| String::from_utf8_lossy(&buf).into_owned());
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn run_dbus_call(
     backend: DbusMprisBackend,
     dest: &str,
@@ -482,19 +613,19 @@ fn run_dbus_call(
     gdbus_extra: &[&str],
     dbus_send_extra: &[&str],
 ) -> Option<String> {
-    let out = match backend {
-        DbusMprisBackend::Gdbus => Command::new("gdbus")
-            .args(["call", "--session", "--dest", dest, "--object-path", path, "--method", method])
-            .args(gdbus_extra)
-            .output()
-            .ok()?,
-        DbusMprisBackend::DbusSend => Command::new("dbus-send")
-            .args(["--session", &format!("--dest={dest}"), "--type=method_call", "--print-reply", path, method])
-            .args(dbus_send_extra)
-            .output()
-            .ok()?,
-    };
-    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    match backend {
+        DbusMprisBackend::Gdbus => {
+            let mut args = vec!["call", "--session", "--dest", dest, "--object-path", path, "--method", method];
+            args.extend_from_slice(gdbus_extra);
+            run_linux_command_bounded("gdbus", &args, DEFAULT_MPRIS_CONTROL_TIMEOUT)
+        }
+        DbusMprisBackend::DbusSend => {
+            let dest_arg = format!("--dest={dest}");
+            let mut args = vec!["--session", dest_arg.as_str(), "--type=method_call", "--print-reply", path, method];
+            args.extend_from_slice(dbus_send_extra);
+            run_linux_command_bounded("dbus-send", &args, DEFAULT_MPRIS_CONTROL_TIMEOUT)
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -596,12 +727,9 @@ fn dispatch_remote_media_command_now(cmd: RemoteMediaCommand) {
         RemoteMediaCommand::PrevTrack => ("previous", "Previous", "XF86AudioPrev"),
         RemoteMediaCommand::None => return,
     };
-    // 1. Try playerctl first if installed.
-    let playerctl_ok = Command::new("playerctl")
-        .arg(action)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+    // 1. Try playerctl first if installed (bounded timeout so D-Bus stalls never hang).
+    let playerctl_ok =
+        run_linux_command_bounded("playerctl", &[action], DEFAULT_MPRIS_CONTROL_TIMEOUT).is_some();
     if playerctl_ok {
         return;
     }
@@ -610,13 +738,10 @@ fn dispatch_remote_media_command_now(cmd: RemoteMediaCommand) {
     if dispatch_mpris_dbus(mpris_method) {
         return;
     }
-    // 3. Restrict xdotool fallback to X11 sessions only.
+    // 3. Restrict xdotool fallback to X11 sessions only (bounded timeout).
     let xdotool_ok = if std::env::var("XDG_SESSION_TYPE").as_deref() != Ok("wayland") {
-        Command::new("xdotool")
-            .args(["key", xdotool_key])
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
+        run_linux_command_bounded("xdotool", &["key", xdotool_key], DEFAULT_MPRIS_CONTROL_TIMEOUT)
+            .is_some()
     } else {
         false
     };
@@ -734,6 +859,60 @@ Sink #2
             parse_default_sink_card_and_port(listing, "alsa_output.usb-Corsair"),
             Some(("4".to_string(), "analog-output".to_string()))
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn w2_h5_3_parse_sink_info_ignores_alsa_card_when_pulse_card_absent() {
+        let listing = "\
+Sink #9
+\tName: alsa_output.pci-0000_00_1f.3
+\talsa.card = \"7\"
+\tActive Port: analog-output-speaker
+";
+        assert_eq!(parse_sink_info(listing, "alsa_output.pci-0000_00_1f.3"), None);
+        assert_eq!(
+            parse_default_sink_card_and_port(listing, "alsa_output.pci-0000_00_1f.3"),
+            None
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn w2_h5_2_bounded_lipsync_command_enforces_timeout_locale_and_stdout_cap() {
+        let started = Instant::now();
+        let hung = run_linux_command_bounded_with_opts(
+            "sleep",
+            &["5"],
+            Duration::from_millis(80),
+            16 * 1024,
+            true,
+        );
+        assert!(hung.is_none(), "hung subprocess must be killed on timeout");
+        assert!(
+            started.elapsed() < Duration::from_millis(1_000),
+            "bounded helper must not wait for full sleep duration"
+        );
+
+        let locale_out = run_linux_command_bounded_with_opts(
+            "sh",
+            &["-c", "printf %s \"$LC_ALL:$LANG\""],
+            Duration::from_millis(500),
+            16 * 1024,
+            true,
+        )
+        .expect("sh must succeed");
+        assert_eq!(locale_out, "C:C");
+
+        let large_out = run_linux_command_bounded_with_opts(
+            "sh",
+            &["-c", "head -c 24576 /dev/zero | tr \"\\0\" \"a\""],
+            Duration::from_millis(500),
+            MAX_LIPSYNC_SINKS_STDOUT_BYTES,
+            false,
+        )
+        .expect("large stdout must succeed");
+        assert_eq!(large_out.len(), 24_576);
     }
 
     #[test]
