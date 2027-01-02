@@ -132,8 +132,13 @@ pub fn install_crash_hook(crash_log_path: std::path::PathBuf) {
 mod tests {
     use super::*;
 
+    /// Serialize tests that share the process-global diagnostic ring buffer so
+    /// `test_diagnostics_ring_buffer_is_bounded` cannot evict entries mid-test.
+    static DIAG_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn test_diagnostics_ring_buffer_exports_events() {
+        let _guard = DIAG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let report = export_report("Test: ring buffer");
         assert!(report.contains("OS/Arch"));
         assert!(report.contains("Test: ring buffer"));
@@ -144,6 +149,7 @@ mod tests {
 
     #[test]
     fn test_diagnostics_ring_buffer_is_bounded() {
+        let _guard = DIAG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for i in 0..MAX_LOG_ENTRIES + 32 {
             info("flood", format!("entry {i}"));
         }
@@ -156,6 +162,7 @@ mod tests {
 
     #[test]
     fn test_crash_hook_captures_history_and_panic_atomically() {
+        let _guard = DIAG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let marker = "pre-crash-state-transition-marker";
         info("crash-test", marker);
 
