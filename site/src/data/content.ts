@@ -227,31 +227,31 @@ export const DESKTOP_SHOTS: ScreenshotItem[] = [
     id: "pc-2",
     src: "./assets/screenshots/pc-2.webp",
     label: "Receive (RX)",
-    short: "Phone Mic & Party RX",
-    title: "Studio Console v4 — Receive (RX) & Phone Mic",
+    short: "EQ, Role & Drift Scope",
+    title: "Studio Console v4 — Receive, EQ & Drift Scope",
     caption:
-      "Receive Android microphone audio with RNNoise, lock-free speaker-bleed ducking, and instant virtual mic routing for Discord or OBS.",
-    badge: "DESKTOP · RECEIVE RX",
+      "Listen Receiver with 3-band parametric EQ, speaker channel role selector, WSOLA sequencer counters, and live ASRC clock-drift scope.",
+    badge: "DESKTOP · LISTEN RX & DSP",
   },
   {
     id: "pc-3",
     src: "./assets/screenshots/pc-3.webp",
-    label: "QR & Pair",
-    short: "Zero-typing LAN join",
-    title: "Studio Console v4 — Instant QR Pairing",
+    label: "Phone Mic",
+    short: "Calls & Phone → Speakers",
+    title: "Studio Console v4 — Wireless Mic & Phone Audio",
     caption:
-      "Scan once from Android to pair IP, port, and encryption credentials automatically with zero manual IP typing.",
-    badge: "DESKTOP · QR PAIRING",
+      "Route Android microphone audio into PC calls for Discord, Zoom, or OBS, or play phone media straight through PC speakers with Acoustic Sonar.",
+    badge: "DESKTOP · PHONE MIC & SPEAKERS",
   },
   {
     id: "pc-4",
     src: "./assets/screenshots/pc-4.webp",
-    label: "Pro Engine",
-    short: "Transport & Wire v3",
-    title: "Studio Console v4 — Pro Engine & USB Bridge",
+    label: "Network",
+    short: "PIN, Firewall & Hotspot",
+    title: "Studio Console v4 — Encrypted LAN & Direct Hotspot",
     caption:
-      "Fine-tune Dual-Tier TX, USB ADB & USB Tethering transport health, adaptive RED thresholds, and per-app capture.",
-    badge: "DESKTOP · PRO ENGINE",
+      "Manage PIN encryption, network interfaces, 1-click OS firewall setup, and direct 1-hop Wi-Fi hotspot mode.",
+    badge: "DESKTOP · NETWORK & SECURITY",
   },
 ];
 
@@ -289,12 +289,12 @@ export const ANDROID_SHOTS: ScreenshotItem[] = [
   {
     id: "phone-4",
     src: "./assets/screenshots/phone-4.webp",
-    label: "2D Room Stage",
-    short: "Speaker role & 1 kHz ping",
-    title: "2D Room Stage — Multi-Device Spatial Sync",
+    label: "Pro Engine",
+    short: "Codec, Focus & Wire v3",
+    title: "Pro Engine & Safeguards — Wire v3",
     caption:
-      "Assign Left, Right, Surround, or Sub roles across multiple phones with acoustic distance alignment and 1 kHz test ping.",
-    badge: "ANDROID · ROOM 2D",
+      "Configure Material You Obsidian theme, lossless or Opus RLD bitrate tiers, exclusive audio focus, headset-disconnect safety, and lock-screen controls.",
+    badge: "ANDROID · PRO ENGINE",
   },
   {
     id: "phone-5",
@@ -319,12 +319,12 @@ export const ANDROID_SHOTS: ScreenshotItem[] = [
   {
     id: "phone-7",
     src: "./assets/screenshots/phone-7.webp",
-    label: "Pro Engine",
-    short: "MMAP, Codec & Wire v3",
-    title: "Pro Engine — AAudio MMAP & Wire v3",
+    label: "2D Room Stage",
+    short: "Speaker role & 1 kHz ping",
+    title: "2D Spatial Room Stage — Multi-Device Sync",
     caption:
-      "Configure AAudio MMAP exclusive low-latency mode, USB ADB / Tethering priority, codec preference, and AES-128-GCM / ChaCha20 security.",
-    badge: "ANDROID · PRO ENGINE",
+      "Assign Stereo, Left, Right, Center Vocal, or Rear Surround roles across multiple phones with 1 kHz acoustic speaker ping.",
+    badge: "ANDROID · ROOM 2D",
   },
 ];
 
