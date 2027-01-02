@@ -141,7 +141,7 @@ export function DownloadsSection(props: DownloadsSectionProps) {
           </div>
         </div>
 
-        {/* 30-Second Quick-Start Strip (v1.2.0 stable baseline preserved) */}
+        {/* 30-Second Quick-Start Strip */}
         <div class="grid grid-cols-1 md:grid-cols-3 divide-y md:divide-y-0 md:divide-x divide-[var(--line)] border-b border-[var(--line)] bg-[var(--surface-solid)] font-mono text-xs">
           <div class="px-5 sm:px-8 py-3.5 flex items-center gap-3">
             <span class="text-[var(--signal)] font-bold">01</span>
@@ -160,7 +160,7 @@ export function DownloadsSection(props: DownloadsSectionProps) {
           <div class="px-5 sm:px-8 py-3.5 flex items-center gap-3">
             <span class="text-[var(--phosphor)] font-bold">03</span>
             <span class="text-[var(--ink-muted)]">
-              Stream <strong class="text-[var(--ink)]">&lt;17 ms</strong> or flip{" "}
+              Stream <strong class="text-[var(--ink)]">~17.5–30 ms USB</strong> or flip{" "}
               <strong class="text-[var(--ink)]">RNNoise Mic</strong>
             </span>
           </div>
@@ -421,8 +421,9 @@ export function DownloadsSection(props: DownloadsSectionProps) {
                 {(rel) => {
                   const matched = matchPlatformAssets(rel);
                   const win = matched.bySlot["win-gui"];
-                  const deb = matched.bySlot["linux-deb"];
                   const appImg = matched.bySlot["linux-appimage"];
+                  const rpm = matched.bySlot["linux-rpm"];
+                  const deb = matched.bySlot["linux-deb"];
                   const apk = matched.bySlot["android-apk"];
                   const isActive = () => activeRelease()?.tagName === rel.tagName;
                   return (
@@ -474,18 +475,6 @@ export function DownloadsSection(props: DownloadsSectionProps) {
                             </a>
                           )}
                         </Show>
-                        <Show when={deb}>
-                          {(a) => (
-                            <a
-                              href={a().url}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              class="px-2.5 py-1.5 border border-[var(--line-strong)] hover:border-[var(--signal)] transition"
-                            >
-                              LINUX .DEB ↓
-                            </a>
-                          )}
-                        </Show>
                         <Show when={appImg}>
                           {(a) => (
                             <a
@@ -495,6 +484,30 @@ export function DownloadsSection(props: DownloadsSectionProps) {
                               class="px-2.5 py-1.5 border border-[var(--line-strong)] hover:border-[var(--signal)] transition"
                             >
                               APPIMAGE ↓
+                            </a>
+                          )}
+                        </Show>
+                        <Show when={rpm}>
+                          {(a) => (
+                            <a
+                              href={a().url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              class="px-2.5 py-1.5 border border-[var(--line-strong)] hover:border-[var(--signal)] transition"
+                            >
+                              LINUX .RPM ↓
+                            </a>
+                          )}
+                        </Show>
+                        <Show when={deb}>
+                          {(a) => (
+                            <a
+                              href={a().url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              class="px-2.5 py-1.5 border border-[var(--line-strong)] hover:border-[var(--signal)] transition"
+                            >
+                              LINUX .DEB ↓
                             </a>
                           )}
                         </Show>

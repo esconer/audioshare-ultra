@@ -210,14 +210,16 @@ describe("resolveReleaseArtifactsForOS", () => {
     });
     const rows = resolveReleaseArtifactsForOS(rel, "linux");
     expect(rows.map((r) => r.key)).toEqual([
-      "linux-deb",
       "linux-appimage",
       "linux-rpm",
+      "linux-deb",
       "extra-audioshare-ultra-linux-x86_64-bundle.tar.gz",
       "extra-audioshare-ultra-cli-linux-x86_64",
     ]);
-    expect(rows[0].format).toBe("amd64 .deb");
-    expect(rows[0].sizeLabel).toBe("3.8 MB");
+    expect(rows[0].format).toBe("x86_64 .AppImage");
+    expect(rows[0].sizeLabel).toBe("7.6 MB");
+    expect(rows[2].format).toBe("amd64 .deb");
+    expect(rows[2].sizeLabel).toBe("3.8 MB");
   });
 
   it("returns empty rows when release has no assets instead of fabricating ghost matrix (#16)", () => {
@@ -594,20 +596,31 @@ describe("asset filename validation and safe shell command resolution", () => {
           size: 100,
           sizeLabel: "100 B",
         },
+        {
+          name: "audioshare-ultra-1.2.3-1.x86_64.rpm",
+          url: "https://github.com/esconer/audioshare-ultra/releases/download/v1.2.3/audioshare-ultra-1.2.3-1.x86_64.rpm",
+          size: 100,
+          sizeLabel: "100 B",
+        },
       ],
     });
     const matched = matchPlatformAssets(release);
     const cmds = resolvePlatformCommands(PLATFORM_DOWNLOADS.linux.commands, matched, false);
     expect(cmds).toEqual([
       {
-        id: "cmd-linux-deb",
-        label: "Install .deb Package",
-        cmd: "sudo apt install './audioshare-ultra_1.2.3_amd64.deb'",
+        id: "cmd-linux-appimage",
+        label: "Run Portable AppImage (Any Distro)",
+        cmd: "chmod +x 'audioshare-ultra-gui-1.2.3-x86_64.AppImage' && './audioshare-ultra-gui-1.2.3-x86_64.AppImage'",
       },
       {
-        id: "cmd-linux-appimage",
-        label: "Run Portable AppImage",
-        cmd: "chmod +x 'audioshare-ultra-gui-1.2.3-x86_64.AppImage' && './audioshare-ultra-gui-1.2.3-x86_64.AppImage'",
+        id: "cmd-linux-rpm",
+        label: "Install .rpm Package (Fedora / RHEL)",
+        cmd: "sudo dnf install './audioshare-ultra-1.2.3-1.x86_64.rpm'",
+      },
+      {
+        id: "cmd-linux-deb",
+        label: "Install .deb Package (Ubuntu / Debian)",
+        cmd: "sudo apt install './audioshare-ultra_1.2.3_amd64.deb'",
       },
     ]);
 

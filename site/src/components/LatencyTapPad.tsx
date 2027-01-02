@@ -26,11 +26,11 @@ export function LatencyTapPad() {
     const m = mode();
 
     if (m === "compare" || m === "ultra") {
-      if (soundEnabled()) dspEngine.triggerLatencyClick(16.4, true);
+      if (soundEnabled()) dspEngine.triggerLatencyClick(17.5, true);
       schedule(() => {
         setUltraLit(true);
         schedule(() => setUltraLit(false), 120);
-      }, 16);
+      }, 18);
     }
 
     if (m === "compare" || m === "bt") {
@@ -48,10 +48,10 @@ export function LatencyTapPad() {
         <div class="min-w-0">
           <div class="flex flex-wrap items-center gap-2 font-mono text-[10px] tracking-[0.14em]">
             <span class="text-[var(--signal)] font-bold">INTERACTIVE LATENCY FEEL TEST</span>
-            <span class="text-[var(--ink-dim)]">// Δ +163.6 ms DRIFT (~10 FRAMES @ 60 FPS)</span>
+            <span class="text-[var(--ink-dim)]">// Δ +162.5 ms DRIFT (~10 FRAMES @ 60 FPS)</span>
           </div>
           <p class="mt-1 text-xs text-[var(--ink-muted)]">
-            Tap the trigger pad to see and hear <strong class="text-[var(--ink)]">16.4 ms USB</strong> fire instantly vs <strong class="text-[var(--ink)]">180 ms Bluetooth</strong> lagging behind.
+            Tap the trigger pad to hear <strong class="text-[var(--ink)]">17.5 ms best-case USB</strong> (typical <strong class="text-[var(--ink)]">17.5–30 ms</strong> depending on phone &amp; HAL) vs <strong class="text-[var(--ink)]">180 ms Bluetooth</strong>.
           </p>
         </div>
 
@@ -59,8 +59,8 @@ export function LatencyTapPad() {
           {(
             [
               ["compare", "BOTH"],
-              ["ultra", "16.4ms ONLY"],
-              ["bt", "180ms ONLY"],
+              ["ultra", "17.5ms USB"],
+              ["bt", "180ms BT"],
             ] as const
           ).map(([id, label]) => (
             <button
@@ -96,7 +96,7 @@ export function LatencyTapPad() {
           <span class="opacity-80 text-[10px]">TAPS: {tapCount()}</span>
         </button>
 
-        {/* Channel A: AudioShare Ultra 16.4 ms */}
+        {/* Channel A: AudioShare Ultra USB (17.5–30 ms typical) */}
         <div
           id="latency-lamp-ultra"
           class={`md:col-span-4 px-4 py-3 border font-mono transition-colors duration-75 flex items-center justify-between ${
@@ -107,7 +107,7 @@ export function LatencyTapPad() {
         >
           <div>
             <div class="text-[10px] text-[var(--usb)] font-bold">CH-A · AUDIOSHARE ULTRA</div>
-            <div class="text-xs font-bold mt-0.5">16.4 ms · INSTANT LOCK</div>
+            <div class="text-xs font-bold mt-0.5">17.5 ms · TYP. 17.5–30 ms USB</div>
           </div>
           <span
             class={`w-3.5 h-3.5 border transition-all duration-75 ${

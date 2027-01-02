@@ -12,8 +12,8 @@ Stable release consolidating all `v1.3.0-beta.1` and `v1.3.0-beta.2` upgrades al
 - **Wake Rebind DTX Gating & Mixed-BT Scan-Shield:** Gated Android wake socket rebinds on RX staleness (`1500 ms` DTX threshold with drain deferral via `pending_wake_rebind_seq` to prevent double rebinds), fixed mixed-BT `scan_shield` behavior, and kept live telemetry/timestamps accurate across rebinds.
 - **AP Clump Absorption & Jitter-Gated Smart Auto:** Absorbed low-loss `sf=2` AP clumps in deep-cushion trim slack (`wifi_ap_clump_184` trims halved `4 → 2`, `session4_sf2_clump_regression` passes with `trims=0, xruns=0`), calibrated 4-sf jitter thresholds for Smart Auto Lossless probes, and tightened WSOLA Cauchy-Schwarz early-exit threshold (`1/1.002`).
 
-### Cinema Mode, Desktop GUI & Android Polish
-- **Cinema Mode RTT/2 & Coalesced VLC HTTP Bridge:** Switched Cinema Mode delay estimation to live `RTT/2` (with `20 ms` / `2× packet_interval` echo dwell guard and 3 s freshness tracking cleared on `BYE`/silence), smoothed capture delay with an EMA, coalesced `VlcHttpBridge` updates with a shared `last_sent_ms` handle, early HTTP status validation + timeout handling, and a `10 Hz` background ticker (`VLC_SHUTDOWN_WAIT = 1300 ms`).
+### Cinema Mode *(Experimental)*, Desktop GUI & Android Polish
+- **Cinema Mode RTT/2 & Coalesced VLC HTTP Bridge *(Experimental)*:** Switched Cinema Mode delay estimation to live `RTT/2` (with `20 ms` / `2× packet_interval` echo dwell guard and 3 s freshness tracking cleared on `BYE`/silence), smoothed capture delay with an EMA, coalesced `VlcHttpBridge` updates with a shared `last_sent_ms` handle, early HTTP status validation + timeout handling, and a `10 Hz` background ticker (`VLC_SHUTDOWN_WAIT = 1300 ms`). *(Experimental feature — results vary with player and audio output path.)*
 - **Session 5 Core, GUI, Android & Site Fixes:** Resolved Linux virtual speaker restart storms, UI stalls, config PIN/whitespace handling, Android teardown `NetworkCallback` leaks, deferred connect resets, package-scoped `shouldRelaxIdleDtxWifi` for JVM tests, and `site/` shell/UI hardening (`42/42` Bun tests passing).
 
 ### Security, CI & Verification
