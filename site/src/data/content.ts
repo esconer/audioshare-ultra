@@ -323,7 +323,7 @@ export const ANDROID_SHOTS: ScreenshotItem[] = [
     short: "MMAP, Codec & Wire v3",
     title: "Pro Engine — AAudio MMAP & Wire v3",
     caption:
-      "Configure AAudio MMAP exclusive low-latency mode, USB ADB / Tethering priority, codec preference, and ChaCha20 security.",
+      "Configure AAudio MMAP exclusive low-latency mode, USB ADB / Tethering priority, codec preference, and AES-128-GCM / ChaCha20 security.",
     badge: "ANDROID · PRO ENGINE",
   },
 ];

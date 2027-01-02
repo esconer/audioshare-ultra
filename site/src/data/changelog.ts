@@ -4,6 +4,42 @@ const REPO_RELEASES = "https://github.com/esconer/audioshare-ultra/releases/tag"
 
 export const FALLBACK_RELEASES: ReleaseRecord[] = [
   {
+    tagName: "v1.3.0",
+    name: "v1.3.0 (Stable)",
+    publishedAt: "2027-01-02T00:00:00Z",
+    prerelease: false,
+    draft: false,
+    htmlUrl: `${REPO_RELEASES}/v1.3.0`,
+    assets: [],
+    sha256Map: {},
+    body: [
+      "### Audio, Bluetooth & OnePlus Field Hardening",
+      "- **AAudio Callback Stall Watchdog (`client-engine`):** Detects stalled AAudio output callbacks and preserves unexpired cooldowns across non-stall reopens.",
+      "- **Bluetooth Route-Change Skip & Precedence:** One-shot `750 ms` post-disconnect BT reopen skip and explicit Android **`A2DP > BLE > Hearing-Aid > SCO`** route precedence (`selectPreferredBluetoothRoute`).",
+      "- **Wake Rebind DTX Gating & AP Clump Absorption:** `1500 ms` DTX wake-rebind gating with drain deferral, `sf=2` deep-cushion AP-clump absorption (`wifi_ap_clump_184` trims halved `4 → 2`), and jitter-gated Smart Auto probes.",
+      "",
+      "### Cinema Mode, Security & Verification",
+      "- **Cinema Mode `RTT/2` & Coalesced VLC HTTP Bridge:** Live `RTT/2` delay tracking, EMA capture smoothing, coalesced HTTP updates, and a `10 Hz` background ticker.",
+      "- **Zero Actionable CVEs:** Bumped `zbus 5.19.2` & `zvariant 5.15.2`, clearing all 3 actionable RustSec/OSV DoS advisories.",
+      "- **Release Verification:** `1,404/1,404` Rust tests (`1,381` default + `23` ignored), `42/42` Bun tests, `86` Kani proofs, `21` sim suites, and `0` xruns / `0` major clicks / `0` clips across all `29/29` `sim_probe` presets.",
+    ].join("\n"),
+  },
+  {
+    tagName: "v1.3.0-beta.2",
+    name: "v1.3.0-beta.2 (Pre-release)",
+    publishedAt: "2026-12-29T00:00:00Z",
+    prerelease: true,
+    draft: false,
+    htmlUrl: `${REPO_RELEASES}/v1.3.0-beta.2`,
+    assets: [],
+    sha256Map: {},
+    body: [
+      "### Bug Fixes & Stability",
+      "- **Issue #5 (`Muxamed241`) Fix:** Bounded live-edge PLC anchor offset, reused `OpusStreamDecoder` in place across backlog trims, and completed resampler reset hygiene.",
+      "- **Windows USB Tethering & Android Telemetry:** Detected randomized-subnet USB tethering while rejecting USB Wi-Fi dongles, closed the `16 Hz` disconnect telemetry race, and throttled numeric UI readouts to `~3 Hz`.",
+    ].join("\n"),
+  },
+  {
     tagName: "v1.3.0-beta.1",
     name: "v1.3.0-beta.1 (Pre-release)",
     publishedAt: "2026-12-27T00:00:00Z",
