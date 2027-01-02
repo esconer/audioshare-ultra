@@ -430,6 +430,14 @@ export function resolvePlatformCommands(
         ...c,
         cmd: c.cmd.replaceAll("./audioshare-ultra_*_amd64.deb", () => quoted),
       });
+    } else if (c.id === "cmd-linux-rpm") {
+      const rpm = bySlot["linux-rpm"];
+      if (!rpm || !isSafeAssetFilename(rpm.name)) continue;
+      const quoted = posixShellQuote(`./${rpm.name}`);
+      out.push({
+        ...c,
+        cmd: c.cmd.replaceAll("./audioshare-ultra-*.x86_64.rpm", () => quoted),
+      });
     } else if (c.id === "cmd-linux-appimage") {
       const appImg = bySlot["linux-appimage"];
       if (!appImg || !isSafeAssetFilename(appImg.name)) continue;

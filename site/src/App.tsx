@@ -53,18 +53,18 @@ const LATENCY_BENCHMARKS = [
   {
     id: "usb",
     label: "AUDIOSHARE ULTRA — USB ADB / TETHER",
-    ms: "16.4 ms",
-    note: "24-BIT LOSSLESS · ZERO LIP-SYNC DRIFT",
-    widthPct: 9,
+    ms: "17.5–30 ms",
+    note: "MEASURED TYPICAL · VARIES BY PHONE & AUDIO HAL",
+    widthPct: 14,
     color: "var(--usb)",
     solid: true,
   },
   {
     id: "wifi",
-    label: "AUDIOSHARE ULTRA — 5 GHZ WI-FI OPUS RLD",
-    ms: "18.6 ms",
-    note: "ADAPTIVE RED(2,6) · GAME-READY",
-    widthPct: 12,
+    label: "AUDIOSHARE ULTRA — WI-FI (2.4 / 5 GHZ)",
+    ms: "26 ms+",
+    note: "AS LOW AS ~26 MS · DEPENDS ON WI-FI & PHONE LINK",
+    widthPct: 20,
     color: "var(--phosphor)",
     solid: true,
   },
@@ -272,9 +272,9 @@ export function App() {
 
   const liveLatencyMs = createMemo(() => {
     if (usbPlugged()) {
-      return preset() === "gaming" ? "16.4 ms" : preset() === "audiophile" ? "16.9 ms" : "16.8 ms";
+      return preset() === "gaming" ? "17.5–30 ms" : preset() === "audiophile" ? "20–30 ms" : "18–30 ms";
     }
-    return preset() === "gaming" ? "18.6 ms" : preset() === "audiophile" ? "26.4 ms" : "24.2 ms";
+    return preset() === "gaming" ? "26 ms+ Wi-Fi" : preset() === "audiophile" ? "32 ms+ Wi-Fi" : "28 ms+ Wi-Fi";
   });
 
   const liveTransportLabel = createMemo(() =>
@@ -651,7 +651,7 @@ export function App() {
                   <div class="p-2 border border-[var(--line)] bg-[var(--surface-solid)]">
                     <div class="text-[var(--ink-dim)] text-[9.5px]">VERIFIED</div>
                     <div class="text-sm sm:text-base font-bold text-[var(--phosphor)] mt-0.5">
-                      11 KANI
+                      86 KANI
                     </div>
                   </div>
                 </div>
@@ -721,7 +721,7 @@ export function App() {
                 >
                   {usbPlugged()
                     ? "✂ YANK USB CABLE (TEST FAILOVER)"
-                    : "⚡ RE-PLUG USB (SNAP TO < 17ms)"}
+                    : "⚡ RE-PLUG USB (SNAP TO 17.5–30 ms)"}
                 </button>
               </div>
 
@@ -788,12 +788,12 @@ export function App() {
                   02 // MEASURED END-TO-END LATENCY BENCHMARK
                 </div>
                 <h2 class="mt-1.5 font-display text-3xl sm:text-5xl font-extrabold uppercase tracking-[-0.035em] leading-[0.95]">
-                  10× faster than Bluetooth.
+                  6–10× faster than Bluetooth.
                 </h2>
               </div>
               <p class="text-sm text-[var(--ink-muted)] max-w-md">
-                Zero kernel drivers, zero heap allocations on the audio thread, and sub-frame USB
-                loopback keep audio locked to every frame of video and gameplay.
+                Zero kernel drivers and zero heap allocations on the audio thread. Real-world latency
+                shifts with your phone&rsquo;s audio HAL, USB mode, Wi-Fi band (2.4 vs 5 GHz), and link stability.
               </p>
             </div>
 
@@ -870,17 +870,17 @@ export function App() {
                   <span class="font-mono text-[10px] text-[var(--ink-dim)]">CRYPTO + PROOFS</span>
                   <div class="mt-3">
                     <div class="font-display text-2xl sm:text-3xl font-extrabold text-[var(--ink)]">
-                      11 KANI
+                      86 KANI
                     </div>
                     <div class="mt-1 font-mono text-[11px] text-[var(--ink-muted)]">
-                      ChaCha20-Poly1305
+                      AES-128-GCM / ChaCha20
                     </div>
                   </div>
                 </div>
               </div>
             </div>
 
-            {/* Interactive 16.4 ms vs 180 ms Latency Tap Pad */}
+            {/* Interactive 17.5 ms USB vs 180 ms Bluetooth Latency Tap Pad */}
             <LatencyTapPad />
           </div>
         </section>
