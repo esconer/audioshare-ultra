@@ -2,6 +2,25 @@
 
 All notable changes to **AudioShare Ultra** are documented in this file.
 
+## [1.3.0] — `2027-01-02` (Android `versionCode 34`)
+
+Stable release consolidating all `v1.3.0-beta.1` and `v1.3.0-beta.2` upgrades alongside Session 5 hardening, Cinema Sync RTT/2 + VLC HTTP bridge, wake-rebind gating, OnePlus AAudio/Bluetooth resilience, dependency security bumps, and Windows release CI acceleration.
+
+### Audio, Bluetooth & OnePlus Field Hardening
+- **AAudio Callback Stall Watchdog (`client-engine`):** Detects stalled AAudio output callbacks and triggers a cooldown-guarded reopen while preserving unexpired cooldowns across non-stall reopens.
+- **Bluetooth Route-Change Reopen Skip & Precedence:** Tightened the post-disconnect BT route-change reopen skip window to a one-shot `750 ms` guard (`last_disconnected_reopen = None` once consumed), gated `scan_shield` telemetry cleanly, and enforced explicit Android route precedence **`A2DP > BLE > Hearing-Aid > SCO`** via a top-level JVM-testable helper (`selectPreferredBluetoothRoute`).
+- **Wake Rebind DTX Gating & Mixed-BT Scan-Shield:** Gated Android wake socket rebinds on RX staleness (`1500 ms` DTX threshold with drain deferral via `pending_wake_rebind_seq` to prevent double rebinds), fixed mixed-BT `scan_shield` behavior, and kept live telemetry/timestamps accurate across rebinds.
+- **AP Clump Absorption & Jitter-Gated Smart Auto:** Absorbed low-loss `sf=2` AP clumps in deep-cushion trim slack (`wifi_ap_clump_184` trims halved `4 → 2`, `session4_sf2_clump_regression` passes with `trims=0, xruns=0`), calibrated 4-sf jitter thresholds for Smart Auto Lossless probes, and tightened WSOLA Cauchy-Schwarz early-exit threshold (`1/1.002`).
+
+### Cinema Mode, Desktop GUI & Android Polish
+- **Cinema Mode RTT/2 & Coalesced VLC HTTP Bridge:** Switched Cinema Mode delay estimation to live `RTT/2` (with `20 ms` / `2× packet_interval` echo dwell guard and 3 s freshness tracking cleared on `BYE`/silence), smoothed capture delay with an EMA, coalesced `VlcHttpBridge` updates with a shared `last_sent_ms` handle, early HTTP status validation + timeout handling, and a `10 Hz` background ticker (`VLC_SHUTDOWN_WAIT = 1300 ms`).
+- **Session 5 Core, GUI, Android & Site Fixes:** Resolved Linux virtual speaker restart storms, UI stalls, config PIN/whitespace handling, Android teardown `NetworkCallback` leaks, deferred connect resets, package-scoped `shouldRelaxIdleDtxWifi` for JVM tests, and `site/` shell/UI hardening (`42/42` Bun tests passing).
+
+### Security, CI & Verification
+- **Zero Actionable CVEs:** Bumped `zbus` to `5.19.2` and `zvariant` to `5.15.2`, clearing all 3 actionable RustSec/OSV DoS advisories.
+- **Faster Windows Release CI:** Updated `.github/workflows/release.yml` to run Windows workspace tests with `--release --locked` (cutting Windows release runtime from `~21 m` to `~11–16 m` with zero relaxed gates, enabling `gate_hotpath_cpu_budgets` on Windows).
+- **86 Kani Proofs, 21 Sim Suites & 1,404 Rust Tests:** Expanded formal verification to **`86` `#[kani::proof]` harnesses** (`41` `protocol`, `20` `host-engine`, `23` `client-engine`, `2` `android-jni`), **`21` sim integration suites** (adding `session4_sf2_clump_regression`), **`1,381` default + `23` `#[ignore]` = `1,404` total workspace tests** (`0` failures, `0` `clippy -D warnings`), **`42/42` Bun tests**, and **`0` xruns / `0` major clicks / `0` clips / `0` switch clicks** across all `29/29` `sim_probe` presets (`partial_xruns` `287`, `click_micro` `4`, mean `tSNR` `19.70 dB`).
+
 ## [1.3.0-beta.2] — `2026-12-29` (Android `versionCode 33`, Pre-release)
 
 ### Bug Fixes & Stability

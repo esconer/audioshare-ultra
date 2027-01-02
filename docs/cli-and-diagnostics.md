@@ -182,13 +182,13 @@ Common flags: `--list`, `--preset <ID>` / `--scenario <ID>`, `--codec <MODE>`, `
 
 ## 7. Workspace Test & Formal Verification Commands
 
-The workspace contains **`1,345` tests** (`1,322` default + `23` `#[ignore]`: `20` microbenches in `audioshare-protocol`, `1` microbench in `audioshare-client-engine`, and `2` long stress simulations in `audioshare-sim-tests`) plus **`77` `#[cfg(kani)]` formal verification harnesses** (`41` in `protocol`, `15` in `host-engine`, `19` in `client-engine`, `2` in `android-jni`):
+The workspace contains **`1,404` tests** (`1,381` default + `23` `#[ignore]`: `20` microbenches in `audioshare-protocol`, `1` microbench in `audioshare-client-engine`, and `2` long stress simulations in `audioshare-sim-tests`) plus **`86` `#[cfg(kani)]` formal verification harnesses** (`41` in `protocol`, `20` in `host-engine`, `23` in `client-engine`, `2` in `android-jni`):
 
 ```bash
-# Run all 1,322 default workspace tests
+# Run all 1,381 default workspace tests
 cargo test --workspace
 
-# Run all 20 sim-test integration suites + unit tests + 2 long #[ignore] stress sims (133 crate tests)
+# Run all 21 sim-test integration suites + unit tests + 2 long #[ignore] stress sims (135 crate tests)
 cargo test -p audioshare-sim-tests -- --include-ignored
 
 # Run the 23 release-blocking CI quality gates
@@ -200,11 +200,11 @@ cargo clippy --workspace --all-targets -- -D warnings
 # List all 29 sim_probe scenarios (use --scenario <ID> --csv to run a scenario)
 cargo run --release -p audioshare-sim-tests --bin sim_probe -- --list
 
-# Run Kani formal verification harnesses (77 proofs total across 4 crates; requires cargo-kani)
+# Run Kani formal verification harnesses (86 proofs total across 4 crates; requires cargo-kani)
 cargo kani -Z stubbing -p audioshare-protocol      # 41 proofs
-cargo kani -p audioshare-host-engine   # 15 proofs
-cargo kani -Z stubbing -p audioshare-client-engine # 19 proofs
-cargo kani -p audioshare-android-jni   #  2 proofs
+cargo kani -p audioshare-host-engine               # 20 proofs
+cargo kani -Z stubbing -p audioshare-client-engine # 23 proofs
+cargo kani -p audioshare-android-jni               #  2 proofs
 ```
 
 ---

@@ -1,6 +1,6 @@
 # AudioShare Ultra Roadmap (`v1.0.0` → `v2.0`)
 
-Consolidated engineering roadmap for **AudioShare Ultra** (`esconer/audioshare-ultra`), tracking shipped baselines (`v1.0.0` → `v1.1.1`), **stable `v1.2.0` (`87aa453`, Android `versionCode 31` — released on `main`, incorporating all `v1.2-dev`, `v1.3-dev`, and completed `v1.4` prep work below)**, planned future backlog items, `v2.0`, and explicitly rejected designs.
+Consolidated engineering roadmap for **AudioShare Ultra** (`esconer/audioshare-ultra`), tracking shipped baselines (`v1.0.0` → `v1.2.0`), **stable `v1.3.0` (Android `versionCode 34` — released on `main`, incorporating `exp/audio-peak`, `v1.3.0-beta.1`/`beta.2`, Session 5, Cinema Mode RTT/2 + VLC HTTP bridge, wake-rebind gating, OnePlus AAudio/BT hardening, and `0` actionable CVEs)**, planned future backlog items, `v2.0`, and explicitly rejected designs.
 
 ---
 
@@ -163,8 +163,20 @@ Derived from the full 3-branch `--release` benchmark sweep and Round 4 security/
 - [x] **Ephemeral QR Token for `WebListenerHub` (`ebf4fc6`, `0662d2c`):** Generates a 64-bit OS CSPRNG `?token=<16-hex-char>` per listener start validated via `subtle::ConstantTimeEq` (`ct_eq_bytes`) on `GET /`, `/index.html`, and `/ws`, with `Referrer-Policy: no-referrer`, `Connection: close` on errors, and no tokenless fallback URLs in GUI/CLI.
 
 ### Cross-Platform CI & Quality Gates
-- [ ] **Android JVM & `aarch64` NEON CI Coverage:** Add Gradle JVM unit tests for `MainActivity.isValidDeepLinkHostPort`, `QrScannerDialog`, and `AudioEngineService` host-state transitions, plus an ARM64/NEON test job so Kotlin and NEON WSOLA/sinc paths are continuously verified alongside Linux `x86_64`.
+- [x] **Android JVM Unit Tests & Faster Windows Release CI (`6bebb8b`, `cc7ecc3`):** Wired `:app:testDebugUnitTest` into `android-kotlin-check` CI and switched Windows release tests to `--release --locked` (~`11–16 m` vs `~21 m`, full gates intact). *(ARM64/NEON hardware CI test execution remains open.)*
 - [ ] **Automated Benchmark & `sim_probe` CI Thresholds:** Wire `as-ultra benchmark --json` and `sim_probe --csv` into CI to assert CPU `µs/frame`, `click_major == 0`, `xruns == 0`, and p95 latency ceilings against silent regressions.
+
+---
+
+## `v1.3.0` — Hardware Crypto, Cinema Sync RTT/2, OnePlus/BT Hardening & Zero CVEs (**Released on `main`, Android `versionCode 34`**)
+
+Everything shipped across `exp/audio-peak`, `v1.3.0-beta.1` (`versionCode 32`), `v1.3.0-beta.2` (`versionCode 33`), Session 5 audits, Cinema Mode RTT/2 + coalesced VLC HTTP bridge, wake-rebind gating, and OnePlus AAudio/Bluetooth field hardening is released as stable **`v1.3.0`** on `main`:
+
+- [x] **`AES-128-GCM` (`ASULCAP1`), Adaptive `0xB3` Bundling, `OpusComplexity` Tiers & Batched Sockets (`recvmmsg`/`SO_TIMESTAMPNS`, `sendmmsg`, `ADPF`, `10 ms` USB floor).**
+- [x] **Issue #5 (`Muxamed241`) & Session 4 AP-Clump Fixes:** Bounded live-edge PLC anchor offset, in-place Opus trim reuse, `sf=2` deep-cushion clump absorption (`wifi_ap_clump_184` trims halved `4 → 2`, `session4_sf2_clump_regression` `trims=0, xruns=0`), jitter-gated Smart Auto probes, and `usb_coalesce_stall` / `wifi_track_switch_short_gap` cleanups (`0` xruns / `0` major clicks / `0` clips across all `29/29` `sim_probe` presets).
+- [x] **Cinema Mode RTT/2 & VLC HTTP Bridge:** Live `RTT/2` estimation with dwell guard + 3 s freshness tracking, EMA capture smoothing, coalesced `VlcHttpBridge`, and `10 Hz` background ticker.
+- [x] **OnePlus AAudio Stall Watchdog, BT Reopen Skip & Route Precedence:** Cooldown-preserving callback stall watchdog, one-shot `750 ms` BT route-change reopen skip, explicit **`A2DP > BLE > Hearing-Aid > SCO`** precedence (`selectPreferredBluetoothRoute`), and `1500 ms` DTX wake-rebind gating with drain deferral.
+- [x] **Zero Actionable CVEs & Verification Gate:** Bumped `zbus 5.19.2` & `zvariant 5.15.2` (`0` actionable CVEs); verified **`1,381` default + `23` `#[ignore]` = `1,404` total Rust tests**, **`42/42` Bun tests**, **`86` Kani proofs** (`41` `protocol`, `20` `host-engine`, `23` `client-engine`, `2` `android-jni`), and **`21` sim integration suites**.
 
 ---
 
@@ -213,7 +225,7 @@ Derived from the full 3-branch `--release` benchmark sweep and Round 4 security/
 
 ## Related Documentation
 
-- **[Changelog](../CHANGELOG.md)** — Verified release notes for **`v1.2.0` (released on `main`, `87aa453`)**, prior `v1.2.0-beta.1`/`beta.2` pre-releases, and `v1.1.1`.
+- **[Changelog](../CHANGELOG.md)** — Verified release notes for **stable `v1.3.0` (`versionCode 34`)**, `v1.3.0-beta.1`/`beta.2`, `v1.2.0`, and `v1.1.1`.
 - **[Architecture & Audio Engine](architecture.md)** — `wire v3`, Dual-Tier TX, resilience engines, Studio DSP, and security model.
 - **[CLI & Diagnostics Reference](cli-and-diagnostics.md)** — `as-ultra` flags, telemetry summaries, and CI gates.
 - **[v1.1-exp Experiments Log](v1.1-exp-experiments.md)** — Verified Cycles 1–12 benchmarks, sim gates, and reverted hypotheses.

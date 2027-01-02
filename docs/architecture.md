@@ -65,17 +65,17 @@ Both the Desktop RX client and Android JNI engine share `RxCore`:
 
 ## 4. Verification, Formal Proofs & Simulation Architecture
 
-- **Workspace Test Suite (`1,345` total: `1,322` default + `23` `#[ignore]`):**
-  - `audioshare-protocol`: `358` default (`343` lib + `9` `property_bug_regressions` + `4` `swarm_w1_regression` + `2` `swarm_w2_regression`) + `20` `#[ignore]` microbenches (`378`)
-  - `audioshare-host-engine`: `330` (`329` lib + `1` `zero_alloc_hotpath`)
-  - `audioshare-client-engine`: `238` default (`237` lib + `1` `zero_alloc_rx_hotpath`) + `1` `#[ignore]` microbench (`239`)
-  - `audioshare-desktop-gui`: `129`
-  - `audioshare-android-jni`: `100`
+- **Workspace Test Suite (`1,404` total: `1,381` default + `23` `#[ignore]`):**
+  - `audioshare-protocol`: `360` default (`345` lib + `9` `property_bug_regressions` + `4` `swarm_w1_regression` + `2` `swarm_w2_regression`) + `20` `#[ignore]` microbenches (`380`)
+  - `audioshare-host-engine`: `353` (`352` lib + `1` `zero_alloc_hotpath`)
+  - `audioshare-client-engine`: `257` default (`256` lib + `1` `zero_alloc_rx_hotpath`) + `1` `#[ignore]` microbench (`258`)
+  - `audioshare-desktop-gui`: `141`
+  - `audioshare-android-jni`: `101`
   - `audioshare-cli`: `36`
-  - `audioshare-sim-tests`: `131` default + `2` `#[ignore]` stress sims (`133`, including `20` integration suites, `23` release-blocking CI quality gates, property-based engine invariants, real-world Wi-Fi/BT trace replay, and the `sim_probe` 29-scenario CSV regression harness).
-- **Formal Verification (`77` `#[cfg(kani)]` Harnesses Across 4 Crates):**
+  - `audioshare-sim-tests`: `133` default + `2` `#[ignore]` stress sims (`135`, including `21` integration suites, `23` release-blocking CI quality gates, property-based engine invariants, real-world Wi-Fi/BT trace replay, `session4_sf2_clump_regression`, and the `sim_probe` 29-scenario CSV regression harness).
+- **Formal Verification (`86` `#[cfg(kani)]` Harnesses Across 4 Crates):**
   - `crates/protocol` (`41` proofs): `wire.rs` (replay, jump bitmap, watermark, DTX partition, `WireHeader` roundtrip, panic-free `ParsedPacket::parse`), `bundle.rs` (subframe bundle framing & loss-gate bounds), `lpc_lossless.rs` (ADPCM/VBR/ZigZag bit-exactness), `crypto.rs` (cipher & AEAD invariants), `sequencer.rs`, and `dsp.rs`.
-  - `crates/host-engine` (`15` proofs): bundle loss-gate hysteresis, `LossGovernor` / `SmartAutoProbeGate`, Dual-Tier & virtual-mic / control-plane safety invariants.
-  - `crates/client-engine` (`19` proofs): `clock_sync.rs` PLL freeze/bounds, live-edge PLC anchor bounds, Gaming Lock cushion clamp, USB floor recovery, rebind exponential backoff, and `ZeroJitterSequencer` / RX invariants.
+  - `crates/host-engine` (`20` proofs): bundle loss-gate hysteresis, `LossGovernor` / `SmartAutoProbeGate`, Dual-Tier & virtual-mic / control-plane safety invariants.
+  - `crates/client-engine` (`23` proofs): `clock_sync.rs` PLL freeze/bounds, live-edge PLC anchor bounds, Gaming Lock cushion clamp, USB floor recovery, rebind exponential backoff, and `ZeroJitterSequencer` / RX invariants.
   - `crates/android-jni` (`2` proofs): collision-free `next_unique_stream_epoch` bijection and sidetone/mic TX bounds.
 - See [`crates/sim-tests/README.md`](../crates/sim-tests/README.md) for the full simulation suite inventory.
